@@ -308,4 +308,81 @@ target.
 
 ## Results
 
-(none yet: waiting on the int4 checkpoint and its server gate)
+### 2026-12-04 baseline (int4 RTN checkpoint, this branch at 889a7cb; prefill rows path under repair elsewhere)
+
+**Context: the prefill bug.** The int4 chain (`~/agent-work/qwen4-int4/chain-20261204-054801`) found that the prefill
+rows path scores prompts badly: ppl 14,466 against decode rows 6.4.
+
+- The state after a prefill continues correctly: the handoff gate passes.
+- Short chat prompts decode coherent text.
+- Long prompts, reasoning and tool calls fail.
+
+So the decode numbers below use prompts under ~60 tokens, and prefill speed waits for the fix.
+
+**Capacity** (window `gw-w1`, `launch-q4.sh`, k4v4, 8 slots x 262,144, `--reserve 2`, vision on). **2M target met at
+load:**
+
+- KV pool 2,097,152 tokens: 7.56 GiB per card with the MTP layer, 6.88 without it.
+- Hot experts 10,240 of 10,240 on both cards.
+- VRAM free per card at the end of the load: MTP 1.15 GiB, DFlash 2 2.57 GiB, no drafter 4.29 GiB. That counts all
+  bound-bucket graphs up to 262K tokens: 227 graphs (2.05 GiB) with MTP, 93 with DFlash. The 27B measured ~0.8 GiB of
+  runtime growth past warm-up, so the MTP setup keeps ~0.35 GiB.
+- The pool has not yet been filled (that needs prefill).
+
+**Decode per request** (server, `q4bench.py decode`, greedy, thinking off, 512 tokens; tok/s with tokens per step in
+parentheses):
+
+| category | raw | MTP self (depth 3) | DFlash 2 (tree 7, seqs 2) |
+|---|---:|---:|---:|
+| code | 133.9 | 173.2 (2.57) | 179.5 (2.44) |
+| prose | 132.2 | 131.2 (1.59) | 145.6 (1.63) |
+| math | 134.8 | 180.3 (2.88) | 201.6 (4.06) |
+| json | 138.1 | 252.1 (2.96) | 161.4 (3.08) |
+| edit (repeat a line) | 141.0 | 290.3 (3.04) | 413.8 (5.55) |
+| chat | 132.6 | 178.5 (2.10) | 204.7 (2.32) |
+| 4 concurrent, per request (mean) | 93.9 | 104.7 | 91.5 |
+
+**Step costs.**
+
+- Raw step: GPU span 6.52 ms per card (`XEN_DEC_PROFILE`), host wall ~7.4 ms.
+- MTP, from `probe mtp` on the decode path (correct context):
+  - verify of 4 rows 9.2-9.4 ms, drafter 2.75 ms (pass 1 0.95 + two chain passes 0.87 each), step 12.0-12.2 ms;
+  - acceptance per draft position: code 0.89 / 0.50 / 0.14, json 0.94 / 0.63 / 0.25, prose 0.61 / 0.20 / 0.04.
+- The DFlash 2 acceptance is well below its card: code 2.44 here against HumanEval 4.93. The card measured with thinking
+  on; it is under check (host-reference gate, feature shift).
+
+**Raw step by part** (card 0, ms; the floor is bytes at 400 GB/s):
+
+| part | ms | floor | note |
+|---|---:|---:|---|
+| hyper-connection mixers | 1.22 | 0.86 | 81 mixers, ~15 µs each |
+| PLE block | 0.42-0.56 | ~0.05 | the host gather and upload are on the step's path |
+| QSA attention | 0.72 | 0.41 | projections 0.27, prep 0.12, attention 0.12, o_proj + sum 0.18 |
+| GDN | 1.86 | 1.43 | incl. the 63 MB state read + write |
+| MoE | 1.77-1.93 | 0.81 | router 0.16, route 0.50, gate_up 0.63, down 0.35, combine + all-reduce 0.39-0.53 (int4 gate gate-probe split) |
+| lm_head + pick | 0.52 | 0.64 | |
+| span | 6.52 | 4.14 | |
+
+**Kernel audit against QFN.** Eager trace (`SYCL_UR_TRACE=2`), one 64-token greedy request; `kagg.py` counts launches
+by kernel name.
+
+- Totals: Qwen4 1,313 launches per token over both cards, QFN Coder 1,652. That is 16.4 per layer per card against
+  17.2.
+- Every decode op takes the same fast kernel as QFN:
+
+| op | Qwen4 kernel | QFN kernel |
+|---|---|---|
+| dense projections | `DenseM4<4, int4, 16 / 8 / 4 / 2>` | same family |
+| HC norm | `HcNormReg<true, 256>` | `HcNormReg<true, 320>` |
+| HC up-mix | `HcUpMix<4, int4, 2, 4>` | same |
+| MoE | `MoeRouteK<4, 32, false>`, `MoeGateUpK<4, 8>`, `MoeDownK<4, 2, ..., 64>`, `MoeCombineK<4, sum>`, one `PairReduceK` per layer | same, with `MoeRouteK<..., true>` + `MoeCpuWaitK` |
+| GDN | `GdnCoreK<4, ..., 4>` | same |
+| QSA | `QsaPrepK<k4v4>`, `QsaAttnK<k4v4, 8 heads per KV head>`, `QsaMergeK` | `QsaPrepK<int8-v4>`, `QsaAttnK<int8-v4, 12>` |
+| lm_head | `PickChunks` + `PickMerge` | same |
+
+- The only route difference: Qwen4 holds all its experts hot, so it has no CPU-expert wait. QFN keeps a cold tail on
+  the host.
+- Nothing falls back.
+- For the prefill phase, the 33-token prompt prefill took `MrGateUp8` + `PfPipeA8R`, where QFN takes
+  `MrGateUp8Blk<20, 2>` + `PfDirectA8R` / `PfDirectA8RKs`. Check this once the rows path is repaired: it may be a shape
+  pick (inter 256 vs 320) or a missed fast path.
