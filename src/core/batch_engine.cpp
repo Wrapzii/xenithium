@@ -2403,6 +2403,10 @@ void BatchEngine::loop() {
         const size_t depth = r.prefilled;
         const size_t end = r.prefilled + static_cast<size_t>(n);
         const int32_t next = end < r.prompt.size() ? r.prompt[end] : -1;
+        // the next call's tokens (at most a chunk), so the model can read ahead what they need while this call runs
+        if (grp.empty() && end < r.prompt.size())
+          m_.prefill_ahead(r.slot, r.prompt.data() + r.prefilled, n, r.prompt.data() + end,
+                           static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, m_.prefill_chunk())), r.prompt.size() - end)));
         // while others decode, a prompt prefilled in this one call (a short prompt) whose call
         // is predicted longer than prefill_part_ms runs in parts of whole layers, a decode step between
         // them (bit-identical to one call). Longer prompts keep their stall-budget calls whole.

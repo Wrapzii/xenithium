@@ -77,6 +77,12 @@ class StepModel {
   // prefill_logits read the row of the last of them. next: the prompt token after these n (-1 =
   // they end the prompt); a drafter needs it for the call's last row.
   virtual void prefill(int slot, const int32_t *tokens, int n, int32_t next) = 0;
+  // A hint before a prefill call of slot's tokens cur[0..n_cur): the slot's prompt goes on with ahead[0..n_ahead) in its
+  // next call(s). A model may start reading what those tokens need from slow storage (the n-gram table) while the call
+  // runs. Changes no state and no result: the default ignores it.
+  virtual void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) {
+    (void)slot, (void)cur, (void)n_cur, (void)ahead, (void)n_ahead;
+  }
   // The same with every row's logits (prompt logprobs): on_rows(row0, rows, logits [rows][vocab])
   // for consecutive groups of rows, row0 counted from tokens[0]. Only when prompt_logprobs().
   using RowsFn = std::function<void(int row0, int rows, const float *logits)>;

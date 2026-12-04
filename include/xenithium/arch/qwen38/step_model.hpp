@@ -44,6 +44,7 @@ class StepModelAdapter final : public core::StepModel {
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
+  void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
   int prefill_layers() const override { return m_.config().layers; }
   // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
   // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.

@@ -452,8 +452,32 @@ void Model::pf_ple_rows() {
   std::vector<int64_t> ids(static_cast<size_t>(m) * ple_tab_->heads());
   std::vector<uint8_t> codes(ids.size() * ple_tab_->row_bytes());
   ple_tab_->ids(toks.data(), m, sq.ple_ctx, ids.data());
-  ple_tab_->read(ids.data(), m, codes.data());
+  // the rows the previous call's hint read ahead (prefill_ahead), when they are this call's; else read now
+  static const bool log = util::env_flag("XEN_PF_LOG");
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ahead = ple_tab_->take_ahead(ids.data(), m, codes.data());
+  const size_t read = ahead ? 0 : ple_tab_->read(ids.data(), m, codes.data());
+  if (log) {
+    const auto st = ple_tab_->ahead_stats();
+    std::fprintf(stderr, "pf-ple %d rows: %s %.1f ms (%zu of %zu distinct rows read now; ahead taken %llu missed %llu dropped %llu, waited %.0f ms in all)\n", m,
+                 ahead ? "read ahead" : "read", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), read, ids.size(),
+                 static_cast<unsigned long long>(st.taken), static_cast<unsigned long long>(st.missed), static_cast<unsigned long long>(st.dropped), st.wait_ms);
+  }
   ple_tab_->dequant(codes.data(), m, pf_ple_);
+}
+
+void Model::prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) {
+  if (!ple_tab_ || slot < 0 || slot >= slots() || n_cur < 0 || n_ahead < 1) return;
+  // the n-gram context after this call's tokens, as pf_ple_rows will have advanced it (an image position: its pad token)
+  kernels::PleContext ctx = seqs_[static_cast<size_t>(slot)].ple_ctx;
+  const int32_t vocab = cfg_.vocab;
+  auto tok = [&](int32_t t) -> int64_t { return vis_ && t >= vocab ? vis_->pad_token(t) : t; };
+  const kernels::PleLayout &L = ple_tab_->layout();
+  for (int r = 0; r < n_cur; ++r) ctx.push(L, tok(cur[r]));
+  std::vector<int64_t> toks(static_cast<size_t>(n_ahead)), ids(static_cast<size_t>(n_ahead) * ple_tab_->heads());
+  for (int r = 0; r < n_ahead; ++r) toks[static_cast<size_t>(r)] = tok(ahead[r]);
+  ple_tab_->ids(toks.data(), n_ahead, ctx, ids.data());
+  ple_tab_->read_ahead(ids.data(), n_ahead);
 }
 
 int Model::pf_lane_count(int m) const {

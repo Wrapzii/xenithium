@@ -148,7 +148,7 @@ struct ModelOptions {
   int64_t hot = -1;                   // hot experts per card; -1 = measured from free VRAM
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
   int threads = 16;                   // load threads (dense + expert packing)
-  int ple_threads = 32;               // PLE table row readers
+  int ple_threads = 64;               // PLE table row readers (and as many again for the read-ahead)
   bool verify_experts = false;        // hash every expert blob at load and verify after
   std::vector<double> hot_rank;       // routing counts [layer][expert] for the hot placement; empty = even split
   // The hot-expert ranking recorded while serving (model/route_record.hpp). Read at load when it exists (the placement,
@@ -554,6 +554,10 @@ class Model {
   // each slice's pass.
   void prefill(const int32_t *tokens, int n, const std::function<void(int, int)> &on_rows = {}, int32_t next_after = -1);
   int prefill_chunk() const { return opt_.prefill_chunk; }
+  // A hint (core::StepModel::prefill_ahead): slot's next call reads ahead[0..n_ahead) after this call's cur[0..n_cur).
+  // Their n-gram table rows are read in the background (PleTable::read_ahead) while this call runs; the next call's
+  // gather takes them when its row ids are the same (else it reads as before). Changes no state.
+  void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead);
   // One prefill call in parts: prefill_begin(tokens, n <= prefill_chunk, next_after) on the
   // current slot, then prefill_advance(layers) runs that many more layers (at least 1) and, once all
   // layers ran, the head (and the drafter's pass 1): it returns true and the call is complete, exactly

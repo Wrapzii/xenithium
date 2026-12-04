@@ -103,6 +103,37 @@ void test_layout_and_reads(const m::Checkpoint &ck, const q38::Config &cfg, q38:
   tab.dequant(codes.data(), 40, emb.data());
   expect(fnv(emb.data(), emb.size() * 2) == kEmbHash, "dequantised rows (code table) == bf16(e4m3) * bf16(scale) of the reference");
 
+  // A prompt-sized read (distinct rows read once, copied to their repeats) and the read-ahead == the reader's plain
+  // gather of the same ids, byte for byte.
+  {
+    const int n = 600;  // tokens: 9,600 row ids, a repeated phrase so rows repeat
+    std::vector<int64_t> toks(n);
+    std::mt19937_64 rng(11);
+    for (int t = 0; t < n; ++t) toks[t] = t % 50 < 25 ? kToks[t % 40] : static_cast<int64_t>(rng() % 200000);
+    std::vector<int64_t> pids(static_cast<size_t>(n) * L.heads);
+    k::PleContext pc;
+    pc.reset(L);
+    tab.ids(toks.data(), n, pc, pids.data());
+    const size_t rb = tab.row_bytes(), total = pids.size();
+    std::vector<uint8_t> want(total * rb), got(total * rb, 0), ah(total * rb, 0);
+    tab.reader().gather(pids.data(), total, want.data());
+    const size_t distinct = tab.read(pids.data(), n, got.data());
+    expect(got == want && distinct < total, "a " + std::to_string(total) + "-row read reads " + std::to_string(distinct) + " distinct rows once each, same bytes as the plain gather");
+    tab.read_ahead(pids.data(), n);
+    const bool first = tab.take_ahead(pids.data(), n / 2, ah.data());  // a call shorter than the hint: its prefix
+    expect(first && std::equal(ah.begin(), ah.begin() + static_cast<std::ptrdiff_t>(total / 2 * rb), want.begin()) &&
+               std::all_of(ah.begin() + static_cast<std::ptrdiff_t>(total / 2 * rb), ah.end(), [](uint8_t v) { return v == 0; }),
+           "read-ahead taken by a call of the hint's first half: those rows' bytes, nothing past them");
+    expect(!tab.take_ahead(pids.data(), n, ah.data()), "a taken read-ahead is spent (the next take misses)");
+    tab.read_ahead(pids.data() + L.heads, n - 1);  // ids that do not start where the call does
+    expect(!tab.take_ahead(pids.data(), n, ah.data()), "read-ahead of other ids: not taken");
+    tab.read_ahead(pids.data(), n);
+    std::fill(ah.begin(), ah.end(), 0);
+    expect(tab.take_ahead(pids.data(), n, ah.data()) && ah == want, "read-ahead queued after a stale one: taken whole, same bytes");
+    const auto st = tab.ahead_stats();
+    expect(st.queued == 3 && st.taken == 2, "read-ahead counts: 3 queued, 2 taken (the stale one dropped by the later take)");
+  }
+
   // The reader against direct reads of the shard tensors, at random ids and every shard edge.
   {
     const std::string E = q38::ple_prefix(cfg.ple_layer) + "ngram_embedding.";

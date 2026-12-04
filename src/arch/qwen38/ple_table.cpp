@@ -3,7 +3,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -86,7 +89,20 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, int threads) 
   }
   if (rows != L_.padded_rows)
     throw std::runtime_error("ple: the shards hold " + std::to_string(rows) + " rows, the layout wants " + std::to_string(L_.padded_rows));
+  segs_ = segs;
+  threads_ = threads;
+  const char *ah = std::getenv("XEN_PLE_AHEAD");
+  ahead_on_ = !(ah && std::strcmp(ah, "0") == 0);
   reader_ = std::make_unique<model::RowReader>(std::move(segs), row_bytes_, threads);
+}
+
+PleTable::~PleTable() {
+  {
+    std::lock_guard<std::mutex> lk(ahead_mu_);
+    ahead_stop_ = true;
+  }
+  ahead_cv_.notify_all();
+  if (ahead_thread_.joinable()) ahead_thread_.join();
 }
 
 void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const {
@@ -96,7 +112,138 @@ void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64
   }
 }
 
-void PleTable::read(const int64_t *ids, int n, uint8_t *codes) { reader_->gather(ids, static_cast<size_t>(n) * L_.heads, codes); }
+namespace {
+// From this many row ids a read reads each distinct row once: a prompt chunk repeats its common n-grams (and every
+// head of a repeated token pair). Below it (decode steps) the sort costs more than the few repeats save.
+constexpr size_t kDedupMin = 256;
+
+// Rows of ids [total] -> codes, each distinct row read once (row id << 24 | place, sorted: equal rows side by side; a
+// run's row is read once and copied to its other places). Returns the rows read.
+size_t gather_distinct(model::RowReader &rd, size_t row_bytes, const int64_t *ids, size_t total, uint8_t *codes) {
+  if (total < kDedupMin || total >= (size_t{1} << 24)) {
+    rd.gather(ids, total, codes);
+    return total;
+  }
+  std::vector<uint64_t> key(total);
+  for (size_t i = 0; i < total; ++i) key[i] = static_cast<uint64_t>(ids[i]) << 24 | i;
+  std::sort(key.begin(), key.end());
+  std::vector<int64_t> uniq;
+  uniq.reserve(total);
+  std::vector<uint32_t> run_of(total);  // place -> its row's index in uniq
+  for (size_t i = 0; i < total; ++i) {
+    const int64_t id = static_cast<int64_t>(key[i] >> 24);
+    if (uniq.empty() || uniq.back() != id) uniq.push_back(id);
+    run_of[key[i] & 0xFFFFFFu] = static_cast<uint32_t>(uniq.size() - 1);
+  }
+  if (uniq.size() == total) {  // nothing repeats: read in place
+    rd.gather(ids, total, codes);
+    return total;
+  }
+  std::vector<uint8_t> rows(uniq.size() * row_bytes);
+  rd.gather(uniq.data(), uniq.size(), rows.data());
+  for (size_t i = 0; i < total; ++i) std::memcpy(codes + i * row_bytes, rows.data() + static_cast<size_t>(run_of[i]) * row_bytes, row_bytes);
+  return uniq.size();
+}
+}  // namespace
+
+size_t PleTable::read(const int64_t *ids, int n, uint8_t *codes) {
+  return gather_distinct(*reader_, row_bytes_, ids, static_cast<size_t>(n) * L_.heads, codes);
+}
+
+void PleTable::read_ahead(const int64_t *ids, int n) {
+  if (!ahead_on_ || n < 1) return;
+  auto job = std::make_shared<AheadJob>();
+  job->ids.assign(ids, ids + static_cast<size_t>(n) * L_.heads);
+  {
+    std::lock_guard<std::mutex> lk(ahead_mu_);
+    if (!ahead_thread_.joinable()) {
+      ahead_reader_ = std::make_unique<model::RowReader>(segs_, row_bytes_, threads_);
+      ahead_thread_ = std::thread([this] { ahead_work(); });
+    }
+    // the oldest reads not yet started give way (a prompt that was cancelled, or calls cut shorter than a chunk)
+    while (ahead_q_.size() >= kAheadMax && ahead_q_.front() != ahead_running_) {
+      ahead_q_.pop_front();
+      ++ahead_st_.dropped;
+    }
+    ahead_q_.push_back(std::move(job));
+    ++ahead_st_.queued;
+  }
+  ahead_cv_.notify_all();
+}
+
+void PleTable::ahead_work() {
+  for (;;) {
+    std::shared_ptr<AheadJob> job;
+    {
+      std::unique_lock<std::mutex> lk(ahead_mu_);
+      ahead_cv_.wait(lk, [&] {
+        if (ahead_stop_) return true;
+        for (const auto &j : ahead_q_)
+          if (!j->done) return true;
+        return false;
+      });
+      if (ahead_stop_) return;
+      for (const auto &j : ahead_q_)
+        if (!j->done) {
+          job = j;
+          break;
+        }
+      ahead_running_ = job;
+    }
+    std::vector<uint8_t> codes;
+    bool failed = false;
+    try {
+      codes.resize(job->ids.size() * row_bytes_);
+      gather_distinct(*ahead_reader_, row_bytes_, job->ids.data(), job->ids.size(), codes.data());
+    } catch (...) {
+      failed = true;  // the step's own read reads them (and reports the error)
+    }
+    {
+      std::lock_guard<std::mutex> lk(ahead_mu_);
+      job->codes = std::move(codes);
+      job->failed = failed;
+      job->done = true;
+      ahead_running_.reset();
+    }
+    ahead_done_cv_.notify_all();
+  }
+}
+
+bool PleTable::take_ahead(const int64_t *ids, int n, uint8_t *codes) {
+  const size_t total = static_cast<size_t>(n) * L_.heads;
+  std::unique_lock<std::mutex> lk(ahead_mu_);
+  if (ahead_q_.empty()) return false;
+  size_t at = ahead_q_.size();
+  for (size_t j = 0; j < ahead_q_.size(); ++j) {
+    const AheadJob &a = *ahead_q_[j];
+    if (a.ids.size() >= total && std::equal(ids, ids + total, a.ids.begin())) {
+      at = j;
+      break;
+    }
+  }
+  if (at == ahead_q_.size()) {
+    ++ahead_st_.missed;
+    return false;
+  }
+  std::shared_ptr<AheadJob> job = ahead_q_[at];
+  const auto t0 = std::chrono::steady_clock::now();
+  ahead_done_cv_.wait(lk, [&] { return job->done; });
+  ahead_st_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  // this read and the ones queued before it are spent (a running read is never dropped: it is done here)
+  ahead_q_.erase(ahead_q_.begin(), ahead_q_.begin() + static_cast<std::ptrdiff_t>(at) + 1);
+  if (job->failed) {
+    ++ahead_st_.missed;
+    return false;
+  }
+  std::memcpy(codes, job->codes.data(), total * row_bytes_);
+  ++ahead_st_.taken;
+  return true;
+}
+
+PleTable::AheadStats PleTable::ahead_stats() const {
+  std::lock_guard<std::mutex> lk(ahead_mu_);
+  return ahead_st_;
+}
 
 void PleTable::dequant(const uint8_t *codes, int n, uint16_t *emb) const {
   const size_t rows = static_cast<size_t>(n) * L_.heads, hd = static_cast<size_t>(head_dim_);
