@@ -208,6 +208,44 @@ default candidate is the 27B's recipe:
 3. **Agentbench:** the full agentbench (tool calls, long context), pass rate within run-to-run noise of the FP8 build.
 4. The same three for any lossy table (4-bit) or KV (`int8-v4h`) choice, one change at a time.
 
+## Status: P1-P3 as built (branch feat/qwen4-moe)
+
+Qwen4 is served by the `qwen38` arch (`Config::Family::qwen4`, matched on `model_type` `qwen4_moe` / `qwen4_moe_text`
+or a `Qwen4Moe*` architecture). Every dimension comes from config.json. The size-dependent pieces were generalised:
+the HC register norm at hidden 2048 (rank 256), and the test shapes of the PLE, GDN and MoE gates. Flash-Next code paths
+are unchanged, and their test cases run next to the Qwen4 ones in the same binaries.
+
+- **H1** (`xenithium-test-qwen4-ref`, `XEN_QWEN4_GOLDEN=DIR` from `scripts/qwen4-golden.py`)
+  - **What it compares.** The qwen38 host references, composed as one forward pass, are checked against the fp32
+    forward of the tiny model. Transformers' own bf16 run is the yardstick: each module must be no further from fp32
+    than 1.25x the bf16 run's error, or within 2^-8 normwise.
+  - **Exact checks.** N-gram row ids must be identical. Routes and selected blocks must also be identical, except where
+    the reference has a bf16 tie. Greedy ids may miss no more often than transformers-bf16 does.
+  - **Result.** It passes, and every module is 3-15x closer to fp32 than transformers' bf16 chain. Within-one-step
+    counting is not used: it is meaningless near zero, and the bf16 chain's rounding points differ from the engine's.
+- **H2** (`XEN_QWEN4_REAL=golden.safetensors XEN_QWEN4_CKPT=DIR`)
+  - The reference comes from `scripts/qwen4-real-golden.py`, which streams transformers over the real FP8 checkpoint
+    one layer at a time. Experts are dequantised on the host, and table rows are gathered from the shards.
+- **W1** (`xenithium-probe w1 --model DIR [--dense-bytes 1|2]`)
+  - Every tensor of the dense plan, plus the MTP layer's, is checked on both cards against the file. Raw and host
+    slices must be byte-equal. int8 / bf16 matrices are run through the card's GEMM against a double reference of the
+    file's slice.
+  - It passes on the FP8 checkpoint in TP2. Both int8 (served) and bf16 dense: 707 tensors, 1413 of 1413
+    (tensor, card) slices; worst matrix relative error 3.3e-7 (int8) and 5.3e-7 (bf16).
+- **G3**
+  - Passed (TP2 window): `test-head` (HC 2048 / 256 rows and combine), `test-ple` (Qwen4 dims), `test-gdn` (16 / 32
+    heads, TP2 card dims, the tree core) and `test-moe` (256 experts, top-8, inter 512: one card, TP, rows, a8, rotated).
+  - The two-card GDN y check now uses the one-card k split, as the four-card check already did.
+- **Loader and serving**
+  - FP8 config (128 x 128 block scales).
+  - `--mtp self`: the MTP layer from the model's own checkpoint.
+  - `--ple-dir DIR`: the n-gram table from copies of its shard files, e.g. on an SSD. It is read in place, with
+    readahead off, retried reads and slow-gather logs.
+  - `xenithium-bake rtn` takes its dimensions from the config.
+  - Presets: `models/presets/qwen4-35b-a3b{,.tp2}.env`, with the Flash-Next Coder's served settings.
+  - Table placement: the FP8 table is in `model-00001` .. `model-00011-of-00033.safetensors`, 21.04 GB. File 11 also
+    holds other tensors. Copying those 11 files to an SSD directory and passing `--ple-dir` serves the table from there.
+
 ## Open questions
 
 1. **The n-gram table.** SSD in place (needs 20.5 GB of the 29 GB free there), or on the cards (10.24 GB per card, ~4
