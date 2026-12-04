@@ -566,3 +566,48 @@ pool; tok/s per request, aggregate including TTFT):
 - The drafters only help at 16 users once the steps are 32 rows.
 - VRAM free after the bound-bucket graphs: MTP 0.05 GiB (too tight to ship), DFlash 0.72, raw 4.0.
 - The gain over raw at 16 users is x1.04-1.19: the 16-row verify step costs ~24 ms against 6.9 ms at 1 row.
+
+## Windows 15-19: FP8 control, int8-v4h, bench quick (2026-12-04)
+
+The user dropped k4v4 (quality against the FP8 reference). From here every serving number is int8-v4h (K int8 + a
+scale per token, V int4 rotated per 32 dims). The earlier probe numbers (ppl / KL, `probe dflash`, `probe mtp`,
+`probe seqs`) ran int8 KV (K and V int8): the probe's default; the server numbers (launch-q4.sh) ran k4v4.
+
+**DFlash 2 acceptance is not a quantization artifact** (`probe dflash`, greedy, thinking on, 384 tokens a prompt):
+
+| target | 17-prompt mix | GSM8K-style | HumanEval-style |
+|---|---|---|---|
+| int4 RTN (window 15) | 2.889 | 3.27 | 3.49 |
+| FP8 control (window 18) | 2.999 | 3.30 | 3.39 |
+
+- int4 at 1,536 tokens on the GSM8K-style set: 2.631 (the card's 5.80 is not a length effect either).
+- The FP8 control's lossless check failed on 2 of 17 prompts at token 0 (the FP8-expert prefill path; handed on).
+
+**int8-v4h capacity** (per card: 5,148 B a token with the MTP layer's KV, 4,680 B without; k4v4 3,872 / 3,520):
+
+| setup | pool | experts hot | VRAM free before / after the bound-bucket graphs |
+|---|---|---|---|
+| 8 slots, MTP (window 19) | 1,572,864 | 10,240 of 10,240 | 3.25 / 1.40 GiB |
+| 8 slots, DFlash 2 (window 19) | 1,966,080 | 10,240 of 10,240 | 1.82 / 0.94 GiB |
+
+- The graphs past 64K took 1.47 GiB (MTP, 162 graphs) and 0.68 GiB (DFlash 2, 69). `--graphs-ahead-max` (default
+  65,536) now leaves those buckets to first use.
+- The PLE prefill scratch's emb and fp32 kv rows go in 1,024-row slices (`kPleRowsSub`): 0.13 GiB less a card at
+  4,096-row chunks, the same bits (test-ple runs 300 rows in 128-row slices).
+- The embedding is host-resident already (`Split::host`); the PLE table is read in place from the SSD.
+
+**Bench quick** (window 19, `xenithium-bench run --suite quick`, T 0.7 / top-p 0.95 / top-k 20, thinking default,
+seed 1, natural replies; 8 slots, int8-v4h; runs in `runs/bench/`):
+
+| metric | TP2 MTP | TP2 DFlash 2 | upstream B65 TP1 MTP |
+|---|---|---|---|
+| decode, benchmark mix | 208 | 214 | 171 |
+| 4 streams, total | 413 | 401 | 363 |
+| 8 streams, total | 520 | 479 | - |
+| prefill at 32K | 5,659 | 5,923 | 3,729 |
+| decode at 32K depth | 217 | 158 | 174 |
+| tokens per step (server) | 2.29 | 2.29 | 1.98 |
+| step (update gap), ms | 11.0-11.3 | 10.1-10.9 | - |
+
+- DFlash 2 at T 0.7 keeps 2.29 tokens a step, as MTP does; greedy it keeps 2.9-3.0. Its lead is the step (10.5 vs
+  11.1 ms), not acceptance.

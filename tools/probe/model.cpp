@@ -192,7 +192,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   for (const auto &st : sets)
     for (const auto &c : st) longest = std::max<int64_t>(longest, static_cast<int64_t>(c.size()));
   mo.context = std::max<int64_t>({context, longest, generate > 0 ? std::max<int64_t>(at, longest) + 16LL * generate + 64 : int64_t{0}});
-  mo.kv = probe_kv(kv_bytes);
+  mo.kv = probe_kv38(kv_bytes);
   mo.hot = hot;
   mo.threads = threads;
   mo.verify_experts = verify;
