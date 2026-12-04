@@ -585,6 +585,13 @@ int main() {
     test_trees(f, model, "model dims");
     for (int M : {1, 13, 300}) test_rows(f, small, "small", M);
     test_rows(f, model, "model dims", 64);
+    // Qwen4-35B-A3B: hidden 2048, n-gram embedding 16 x 128 = 2048
+    const Model qwen4 = make_model(2048, 2048, 5);
+    test_one(f, qwen4, "qwen4 dims (h 2048, E 2048)");
+    if (f.size() > 1) test_two(f, qwen4, "qwen4 dims");
+    test_segments(f, qwen4, "qwen4 dims");
+    test_trees(f, qwen4, "qwen4 dims");
+    for (int M : {1, 13, 64}) test_rows(f, qwen4, "qwen4 dims", M);
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

@@ -1409,6 +1409,15 @@ int main() {
     for (int M : {1, 37, 300}) test_rows(f, small, "small", M);
     test_rows(f, model, "model dims", 64);
     test_rows(f, model, "model dims", 1030);  // the 8 x 8 a | b blocks from 1,024 rows
+    {  // Qwen4-35B-A3B: hidden 2048, 16 key / 32 value heads (TP2: 8 / 16 per card), sigmoid gate
+      const Model qwen4 = make_model(2048, 16, 32, 41);
+      test_one(f, qwen4, "qwen4 dims (h 2048, 16 key / 32 value heads)");
+      if (f.size() > 1) test_cards(f, qwen4, "qwen4 dims");
+      test_segments(f, qwen4, "qwen4 dims");
+      test_rows8(f, qwen4, "qwen4 dims");
+      test_tree8(f, make_model(2048, 8, 16, 42), "qwen4 TP2 card dims (h 2048, 8 key / 16 value heads)");
+      for (int M : {1, 64, 300}) test_rows(f, qwen4, "qwen4 dims", M);
+    }
     if (loader.size() >= 4) {  // TP4 (4 key / 12 value heads per card)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       test_cards(f4, model, "model dims");
