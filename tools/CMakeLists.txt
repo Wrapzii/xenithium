@@ -99,6 +99,8 @@ xenithium_tool(xenithium-xrv-moe-rows SOURCES xrv/moe_rows_xpu.cpp LIBS xenithiu
 xenithium_tool(xenithium-xrv-moe-fused-emu HOST SOURCES xrv/moe_fused_emu.cpp LIBS xenithium_pack)
 # Can the combine take the expert outputs without the bf16 y round trip? Numerics of atomic / fixed-point sums, an L2 traffic model
 xenithium_tool(xenithium-xrv-moe-combine-emu HOST SOURCES xrv/moe_combine_emu.cpp)
+# EP2 for the prefill MoE: card balance per chunk (static, hot-replicated, dynamic placements) and ms per chunk against expert TP
+xenithium_tool(xenithium-xrv-moe-ep2-emu HOST SOURCES xrv/moe_ep2_emu.cpp)
 # Qwen4's hyper-connection mixer in prefill (hc_mixer_rows at 4 x 2048, rank 256): correctness and per-stage TFLOPS
 xenithium_tool(xenithium-xrv-hc-rows SOURCES xrv/hc_rows_xpu.cpp LIBS xenithium_kernels)
 # Qwen4's PLE block in prefill (ple_rows at 4 x 2048, emb 2048): call ms, kv GEMM TFLOPS, a host-chain check on sampled rows

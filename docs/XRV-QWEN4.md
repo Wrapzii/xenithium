@@ -216,22 +216,71 @@ back per layer?
   - y's bytes: EP2 halves them (134 MB per card);
   - combine fused into the next consumer: saves the fp32 partial's write and read, about 64 MB.
 
-### EP2 for prefill (design note only)
+### The combine fused into its consumer (`XEN_MOE_PF_OWNSUM=1`)
 
-- **Placement:** each card holds 128 whole experts (512 columns) instead of half of every expert.
-- **Per card:**
-  - half the assignments at twice the columns: the same DPAS and the same 192 MB of weights;
-  - half the y bytes (64 MB each way): a 0.28 ms per layer floor saving, about 11 ms per chunk (estimate);
-  - one h segment of 512 instead of two of 256 (a numerics change: the h scales differ);
-  - 32 gate|up tiles per work-group.
-- **The exchange:** the same as today's split mode (each card holds a partial for every row).
-- **The cost is balance:** a card's share is the sum of its experts' rows.
-  - Splitting the 4,096-row Zipf chunk by counts (greedy) balances it to 1.000; a random split reaches 1.16 at worst in
-    200 draws (CPU, measured on the synthetic routing).
-  - Real routing changes per chunk, so a static placement from route counts (model/route_counts) sits in between.
-- **Also costs:** a second blob layout, and the decode path's expert TP (EP2 would be prefill-only, a second copy of the
-  experts, or a new decode path).
-- **Verdict:** worth it only after the fused kernel is at its floor.
+- **Path today (two cards, split mode with sends):**
+  1. moe_rows' combine writes the card's fp32 partial for every row and sends the peer's rows.
+  2. `pair_split_finish` reads the owner's rows back, adds the peer's copy and the shared term, and writes bf16.
+- **With the flag:**
+  - moe_rows combines only the peer's rows (they must be sent).
+  - The owner's sum kernel (`PairSumYK`, comm/wire.cpp) combines its own rows from y itself: the row's experts in
+    ascending id, acc = y x w + acc from 0 (combine's chain), then + peer, then the shared term.
+  - The partial's own rows are never written or read: 16 MB each way per card per layer at a 4,096-row chunk, about
+    2.8 ms per chunk over 40 layers at 456 GB/s (estimate). It also saves one launch per layer.
+- **Bits:** the same chain as before. CPU check (`xenithium-xrv-moe-combine-emu`, measured): 512 rows on two cards, owner
+  halves, shuffled list: 0 of 1,048,576 outputs differ from combine -> partial -> sum.
+- **The device proof** is `xw4`: `--lp-out` dumps of kl.tok with and without the flag must be byte-identical (W4A16 and
+  W4A8).
+- **Scope:** two cards with the producers' sends only (prefill.cpp `own_sum`). The lanes, TP4 and the bf16 wire keep
+  today's path.
+
+### EP2 for prefill (design, CPU estimates; `xenithium-xrv-moe-ep2-emu`)
+
+- **What exists:**
+  - `--moe-tp 0` is a static EP2: whole-expert blobs (`expert_card_layout(..., tp = false)`, the full layout: gate|up in
+    the s4 order as [128-k group][64 tiles: 32 gate, 32 up][1 KB], down in the nibble order as [k / 128][128 tiles][1 KB]).
+  - Prefill there runs the decode kernels on 4-row slices.
+- **The fused kernel at 512 columns (design, not written).** Same structure as the TP kernel, with these changes:
+  - 32 gate|up tile pairs per tile, 2 per thread at 16 threads, so 32 rows (the accumulators of 32 rows x 32 columns x 2
+    are 128 GRF; 64 rows would not fit);
+  - h in four 128-k segments;
+  - down's 32-k piece g at codes + (g / 4) x 128 KB + t x 1 KB + (g % 4) x 256 (the full layout's blocks) instead of
+    the TP cut's 64-k pieces;
+  - SLM about 33 KB at 32 rows.
+- **The row exchange:** unchanged. Each card still produces an fp32 partial for every row (the sum over its experts),
+  and `pair_split_finish` (with the fused own-row sum above) sums the two cards' partials. Same bytes as today.
+- **Numerics:** each assignment's y becomes one bf16 of the whole down sum instead of two half-sums summed in fp32. That
+  is a numerics change and needs KL. `xw4` measures `--moe-tp 0`'s KL as a proxy (the decode kernels' EP numerics).
+- **Placement and balance per chunk:** per layer, card time = max(DPAS, DRAM). DPAS uses the tile model; DRAM is the
+  used experts' weights + bf16 y written and read + the fp32 partial at 456 GB/s, summed over 40 layers (estimates). The
+  routing is synthetic: Zipf S 1 A 20 per layer, with chunk drift sigma 0.7.
+
+| placement | ms per chunk | assignments max / mean (mean, worst) | VRAM per card |
+|---|---|---|---|
+| expert TP, fused (today's layout) | 43.7 | - | - |
+| EP2 static, by id | 32.7 | 1.060, 1.222 | an EP copy or EP decode |
+| EP2 static, greedy by calibration counts | 32.5 | 1.045, 1.189 | as above |
+| EP2 + the 16 hottest on both cards, greedy per chunk | 32.1 | 1.002, 1.006 | +0.98 GB |
+| EP2 + the 32 hottest | 32.0 | 1.001, 1.004 | +1.97 GB |
+| EP2 dynamic (every expert on both) | 32.0 | 1.000, 1.000 | +7.86 GB |
+
+- **Drift sensitivity:**
+  - At sigma 0 (stable routing): static-greedy 32.0 ms, worst imbalance 1.016.
+  - At sigma 1.5: static-greedy 32.9 ms, worst 1.40; hot-32 31.9 ms, worst 1.15.
+- **Why EP2 wins:** each card writes and reads back half of the y (134 instead of 268 MB per layer). The weights' bytes
+  per card are the same. Imbalance matters less than in the DPAS-only model, because the DRAM side carries the
+  weights, which do not depend on rows.
+- **Estimated gain:** about 11 ms per 4,096-row chunk (43.7 -> 32.5) on the routed experts. Real routing (`xw4`'s route
+  trace on PG-19) replaces the synthetic table.
+- **Costs:**
+  - VRAM: the decode keeps expert TP, so a prefill-only EP2 copy costs 7.7 GB per card unless decode moves to EP2 too
+    (it exists, `--moe-tp 0`; its decode speed is not measured here);
+  - the numerics change;
+  - the 512-column kernel;
+  - a per-layer owner map in `group()` (ids -> card) for the hot-R placement.
+- **Verdict:** worth building after the fused TP kernel and the KL bar, and only if EP decode is not slower or the 7.7 GB
+  can be spared. Static-greedy placement from route counts gets within 2 % of dynamic in this model; hot-16 replication
+  gets within 0.3 %.
 
 ## The XMX prefill kernel's failure: root cause
 
