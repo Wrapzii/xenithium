@@ -2,6 +2,7 @@
 // silu + up GEMM + gate mix in another. Same rounding points as the unfused kernels in hc.cpp;
 // the transcendental functions are the hardware ones (exp, sqrt), so the results stay within
 // the mixer bound of the host reference rather than bit-equal to the SYCL path.
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 #include <sycl/ext/intel/esimd.hpp>
@@ -416,10 +417,10 @@ inline esimd::simd<float, N> sigmoid_sycl_bits(esimd::simd<float, N> x) SYCL_ESI
   return s;
 }
 
-constexpr int kRowsMB = 32;  // rows per work-item (4 DPAS row blocks per widened weight call)
-constexpr int kRowsRB = 2;  // row blocks per work-group: work-group = 4 streams x 2 row blocks = 8 items, 64 rows
-
-template <DenseKind KIND>
+// MB rows per work-item (MB / 8 DPAS row blocks per widened weight call), RB row blocks per work-group: work-group = 4
+// streams x RB items, RB x MB rows. 32 x 2 (the default) or 64 x 1 (XEN_HC_ROWS64=1: half the weight widening and B
+// loads per DPAS; the A rows in 32-row halves and the mix rows loaded after the barrier, to stay in 128 GRF). Same bits.
+template <DenseKind KIND, int MB, int RB>
 class HcUpMixRows;
 
 // Work-group = one 16-column tile c of the hidden x 64 rows; item (stream st, row block rb) runs the up GEMM for the
@@ -428,14 +429,16 @@ class HcUpMixRows;
 // (the work-group's two row blocks of a stream share them through L1). The items load their mix rows of xn before the
 // k loop, leave sigmoid(gate) in SLM, and after one barrier mix rows over the streams in stream order with
 // hc_gate_mix16's arithmetic (fma from zero, / S).
-template <DenseKind KIND>
+template <DenseKind KIND, int kRowsMB = 32, int kRowsRB = 2>
 sycl::event up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseWeights &up, const bf16 *sv, const bf16 *xn, bf16 *out) {
   constexpr int kItems = kStreams * kRowsRB, kAcc = kRowsMB * kW, P = kRowsMB / kStreams;  // P mix rows per item
+  constexpr int kAH = kRowsMB > 32 ? 32 : kRowsMB;  // A rows per 2D load (the block height limit)
+  constexpr bool kLateX = kRowsMB > 32;             // the mix rows after the barrier (register room)
   const int H = s.hidden, R = s.lowrank, ctiles = H / kW, tiles = up.n / kW, full = R / kGroup, tail = (R % kGroup) / kKCall;
   const int rgs = (m + kRowsRB * kRowsMB - 1) / (kRowsRB * kRowsMB);
   const void *wp = up.w;
   const float *scale = up.scale;
-  return q.parallel_for<HcUpMixRows<KIND>>(
+  return q.parallel_for<HcUpMixRows<KIND, kRowsMB, kRowsRB>>(
       sycl::nd_range<2>({static_cast<size_t>(rgs), static_cast<size_t>(ctiles) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kStreams * kRowsRB * kAcc * sizeof(float)>();
         // a (row group, column tile) grid: the ids come from the launch, not from a division by the run-time tile count in every item
@@ -443,14 +446,17 @@ sycl::event up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseWeig
         const int st = lid / kRowsRB, rb = lid % kRowsRB;
         const int m0 = (rg * kRowsRB + rb) * kRowsMB, w0 = rg * kRowsRB * kRowsMB;
         esimd::simd<bf16, P * kStreams * kW> xp;  // mix row w0 + lid + i * kItems
+        auto load_x = [&]() SYCL_ESIMD_FUNCTION {
 #pragma unroll
-        for (int i = 0; i < P; ++i) {
-          const int r0 = w0 + lid + i * kItems, row = r0 < m ? r0 : m - 1;
+          for (int i = 0; i < P; ++i) {
+            const int r0 = w0 + lid + i * kItems, row = r0 < m ? r0 : m - 1;
 #pragma unroll
-          for (int ss = 0; ss < kStreams; ++ss)
-            xp.template select<kW, 1>((i * kStreams + ss) * kW) =
-                esimd::block_load<bf16, kW>(xn + (static_cast<size_t>(row) * kStreams + ss) * H + ct * kW);
-        }
+            for (int ss = 0; ss < kStreams; ++ss)
+              xp.template select<kW, 1>((i * kStreams + ss) * kW) =
+                  esimd::block_load<bf16, kW>(xn + (static_cast<size_t>(row) * kStreams + ss) * H + ct * kW);
+          }
+        };
+        if constexpr (!kLateX) load_x();
         if (m0 < m) {
           const uint8_t *wb = static_cast<const uint8_t *>(wp);
           const uint16_t *a16 = reinterpret_cast<const uint16_t *>(sv);
@@ -461,9 +467,6 @@ sycl::event up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseWeig
             const bool is_tail = g >= full;
             const int calls = is_tail ? tail : kDenseCalls;
             for (int j = 0; j < calls; ++j) {
-              esimd::simd<uint16_t, kRowsMB * kKCall> au =
-                  esimd::load_2d<uint16_t, kKCall, kRowsMB>(a16, sw, sh, sw, g * kGroup + j * kKCall, m0);
-              esimd::simd<bf16, kRowsMB * kKCall> av = au.template bit_cast_view<bf16>();
               const size_t e = is_tail ? static_cast<size_t>(full) * tiles * kDenseCalls * kCallElems +
                                              (static_cast<size_t>(tt) * tail + j) * kCallElems
                                        : ((static_cast<size_t>(g) * tiles + tt) * kDenseCalls + j) * kCallElems;
@@ -477,10 +480,16 @@ sycl::event up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseWeig
                 b = esimd::block_load<bf16, kCallElems>(reinterpret_cast<const bf16 *>(wb) + e);
               }
 #pragma unroll
-              for (int r = 0; r < kRowsMB / 8; ++r) {
-                auto cv = acc.template select<128, 1>(r * 8 * kW);
-                const esimd::simd<float, 128> c = cv;
-                cv = xmx::dpas<8, 8, float, float, bf16, bf16>(c, b, av.template select<128, 1>(r * 128).read());
+              for (int h = 0; h < kRowsMB / kAH; ++h) {
+                esimd::simd<uint16_t, kAH * kKCall> au =
+                    esimd::load_2d<uint16_t, kKCall, kAH>(a16, sw, sh, sw, g * kGroup + j * kKCall, m0 + h * kAH);
+                esimd::simd<bf16, kAH * kKCall> av = au.template bit_cast_view<bf16>();
+#pragma unroll
+                for (int r = 0; r < kAH / 8; ++r) {
+                  auto cv = acc.template select<128, 1>((h * kAH / 8 + r) * 8 * kW);
+                  const esimd::simd<float, 128> c = cv;
+                  cv = xmx::dpas<8, 8, float, float, bf16, bf16>(c, b, av.template select<128, 1>(r * 128).read());
+                }
               }
             }
           }
@@ -495,6 +504,7 @@ sycl::event up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseWeig
           esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>((st * kRowsRB + rb) * kAcc * sizeof(float)), acc);
         }
         esimd::barrier();
+        if constexpr (kLateX) load_x();
 #pragma unroll
         for (int i = 0; i < P; ++i) {
           const int rr = lid + i * kItems, row = w0 + rr;
@@ -517,6 +527,12 @@ sycl::event hc_up_mix_rows(sycl::queue &q, const HcShape &s, int m, const DenseW
   if (!hc_fast_supported(s) || !up.valid() || up.n != s.width() || up.k != s.lowrank || m < 1 ||
       (up.kind != DenseKind::i8 && up.kind != DenseKind::bf16))
     throw std::invalid_argument("hc_up_mix_rows: unsupported shape");
+  static const bool rows64 = [] {
+    const char *e = std::getenv("XEN_HC_ROWS64");
+    return e && std::atoi(e) == 1;
+  }();
+  if (rows64)
+    return up.kind == DenseKind::i8 ? up_mix_rows<DenseKind::i8, 64, 1>(q, s, m, up, sv, xn, out) : up_mix_rows<DenseKind::bf16, 64, 1>(q, s, m, up, sv, xn, out);
   return up.kind == DenseKind::i8 ? up_mix_rows<DenseKind::i8>(q, s, m, up, sv, xn, out) : up_mix_rows<DenseKind::bf16>(q, s, m, up, sv, xn, out);
 }
 
