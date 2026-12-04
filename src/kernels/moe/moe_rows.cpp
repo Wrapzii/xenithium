@@ -188,7 +188,9 @@ sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *l
 }
 
 // ---- 3: group by expert ---------------------------------------------------------------------------
-sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch &sc) {
+// blk_rows: the block list's rows per block. lpt (the fused W4A8 kernel's tiles): every full block first (by expert), then
+// the partial blocks by rows, descending (ties by expert), so the longest work-groups start first.
+sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch &sc, int blk_rows = kMoeBlkRows, bool lpt = false) {
   const int E = s.experts, K = s.topk, A = m * s.topk;
   const int32_t *ids = sc.ids;
   int32_t *slot = sc.slot, *row = sc.row, *seg = sc.seg, *seg_n = sc.seg_n;
@@ -197,6 +199,7 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
     sycl::local_accessor<int32_t, 1> cnt(sycl::range<1>(kMoeMaxExperts), h);
     sycl::local_accessor<int32_t, 1> off(sycl::range<1>(kMoeMaxExperts), h);
     sycl::local_accessor<int32_t, 1> cur(sycl::range<1>(kMoeMaxExperts), h);
+    sycl::local_accessor<int32_t, 1> rk(sycl::range<1>(kMoeMaxExperts), h);  // (lpt) each expert's partial block rows
     h.parallel_for<MrGroup>(sycl::nd_range<1>(kGroupItems, kGroupItems), [=](sycl::nd_item<1> it) {
       const int i = static_cast<int>(it.get_local_linear_id());
       using LA = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
@@ -219,16 +222,41 @@ sycl::event group(sycl::queue &q, const MoeShape &s, int m, const MoeRowsScratch
         sp[2] = sycl::min(kSeg, c - j * kSeg);
       }
       if (i == kGroupItems - 1) seg_n[0] = so + ns;
-      if (blk) {
-        const int nb = (c + kMoeBlkRows - 1) / kMoeBlkRows;
+      if (blk && !lpt) {
+        const int nb = (c + blk_rows - 1) / blk_rows;
         const int bo = sycl::exclusive_scan_over_group(it.get_group(), nb, sycl::plus<int>());
         for (int j = 0; j < nb; ++j) {
           int32_t *bp = blk + static_cast<size_t>(bo + j) * 4;
           bp[0] = i;
-          bp[1] = o + j * kMoeBlkRows;
-          bp[2] = sycl::min(kMoeBlkRows, c - j * kMoeBlkRows);
+          bp[1] = o + j * blk_rows;
+          bp[2] = sycl::min(blk_rows, c - j * blk_rows);
         }
         if (i == kGroupItems - 1) blk_n[0] = bo + nb;
+      } else if (blk) {
+        const int nf = c / blk_rows, rem = c % blk_rows;
+        const int fo = sycl::exclusive_scan_over_group(it.get_group(), nf, sycl::plus<int>());
+        const int F = sycl::reduce_over_group(it.get_group(), nf, sycl::plus<int>());
+        const int P = sycl::reduce_over_group(it.get_group(), rem > 0 ? 1 : 0, sycl::plus<int>());
+        for (int j = 0; j < nf; ++j) {
+          int32_t *bp = blk + static_cast<size_t>(fo + j) * 4;
+          bp[0] = i;
+          bp[1] = o + j * blk_rows;
+          bp[2] = blk_rows;
+        }
+        if (i < E) rk[i] = rem;
+        sycl::group_barrier(it.get_group());
+        if (rem > 0) {
+          int rank = 0;  // partial blocks with more rows, or as many and a lower expert
+          for (int x = 0; x < E; ++x) {
+            const int rx = rk[x];
+            rank += rx > 0 && (rx > rem || (rx == rem && x < i));
+          }
+          int32_t *bp = blk + static_cast<size_t>(F + rank) * 4;
+          bp[0] = i;
+          bp[1] = o + nf * blk_rows;
+          bp[2] = rem;
+        }
+        if (i == kGroupItems - 1) blk_n[0] = F + P;
       }
       sycl::group_barrier(it.get_group());
       for (int a = i; a < A; a += kGroupItems) {
@@ -703,7 +731,9 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   }
   const bool swiglu_early = shared_early && fuse && m > 0;
   if (!routed) ev.topk = swiglu_early ? topk_swiglu<32>(q, s, m, sc.logits, w.router.n, sc) : topk<32>(q, s, m, sc.logits, w.router.n, sc);
-  ev.route = group(q, s, m, sc);
+  // XEN_MOE_PF_FUSED (moe_rows_t8.cpp): the W4A8 blocks as one fused launch over 32- or 64-row tiles, longest first
+  const int fform = blocks8 && moe_rows_fused8_shape(s) ? moe_rows_fused_form() : 0;
+  ev.route = fform ? group(q, s, m, sc, moe_rows_fused_rows(fform), true) : group(q, s, m, sc);
   // The multi-segment cold experts read from a VRAM copy (the same bytes)
   MoeWeights ws = w;
   if (sc.stage_cap > 0 && w.cold && sc.stage && sc.tab2 && sc.stage_list && m >= sc.stage_min_rows && m > kSeg * (sc.stage_min_segs - 1)) {
@@ -720,7 +750,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       if (s.rot) moe_rot_quant_rows(q, m, s.hidden, s.hidden, x, sc.xq, sc.xs, kGroup, true);
       else quant_rows<kGroup>(q, m, s.hidden, x, sc.xq, sc.xs);
     }
-    if (blocks8) {  // h leaves gate_up quantised
+    if (fform) {  // gate_up, h and down in one launch (gate_up == down: the one event)
+      ev.gate_up = moe_rows_fused8(q, s, moe_rows_max_blks(s, m), ws, sc, fform);
+      ev.down = ev.gate_up;
+    } else if (blocks8) {  // h leaves gate_up quantised
       const int max_blks = moe_rows_max_blks(s, m);
       ev.gate_up = moe_rows_gate_up8_blk(q, s, max_blks, ws, sc);
       ev.down = moe_rows_down8_blk(q, s, max_blks, ws, sc);

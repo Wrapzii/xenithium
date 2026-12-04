@@ -168,5 +168,14 @@ bool moe_rows_blk8_shape(const MoeShape &s);
 int moe_rows_blk8_hsegs(const MoeShape &s);
 sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
+// The fused W4A8 expert kernel (moe_rows_t8.cpp, 256 GRF): gate_up -> SwiGLU -> int8 h -> down in one launch, a work-group
+// per tile of up to 32 or 64 list rows of one expert, the h in SLM; the same bits as the block pair above. 256 columns
+// per card (TP2 of 512). moe_rows uses it for its W4A8 blocks when XEN_MOE_PF_FUSED is set: 32 (32-row tiles, two down
+// tiles per pass), 64 (64 rows, one down tile) or 64w (64 rows, two down tiles); group() then lists the tiles
+// longest first in MoeRowsScratch:blk. moe_rows_fused_form: 0 (off), 1, 2 or 3; it reads the variable on every call.
+bool moe_rows_fused8_shape(const MoeShape &s);
+int moe_rows_fused_form();
+int moe_rows_fused_rows(int form);
+sycl::event moe_rows_fused8(sycl::queue &q, const MoeShape &s, int max_tiles, const MoeWeights &w, const MoeRowsScratch &sc, int form);
 
 }  // namespace xenithium:kernels

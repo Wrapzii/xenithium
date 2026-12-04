@@ -18,7 +18,11 @@
 // rel rms <= 4e-3, max |err| / row rms <= 1/32. W4A8 is lossy by design, so its error is reported against the same
 // reference with no bound.
 //
-// xenithium-xrv-moe-rows [--rows 4096] [--path w4a16|a8|both] [--blocks 1|0] [--zipf S A | --uniform] [--seed N]
+// --fused LIST (with the a8 path; default 32,64,64w; none = off): after the block pair, the fused W4A8 kernel
+// (moe_rows_t8.cpp, XEN_MOE_PF_FUSED) in each form: timed the same way (one launch: gate_up + down on one line), and its
+// expert sum must equal the block pair's bit for bit on every row.
+//
+// xenithium-xrv-moe-rows [--rows 4096] [--path w4a16|a8|both] [--blocks 1|0] [--fused LIST] [--zipf S A | --uniform] [--seed N]
 //                        [--warmup N] [--repeat N] [--check-rows N] [--device N]
 // xenithium-xrv-moe-rows --route [--seed N] [--device N]      the decode route launch, 8 rows with ties, vs the host
 #include <algorithm>
@@ -115,7 +119,7 @@ double ev_ms(const sycl::event &e) {
 
 struct Args {
   int rows = 4096, blocks = 1, warmup = 2, repeat = 10, check = 32, device = 0;
-  std::string path = "both";
+  std::string path = "both", fused = "32,64,64w";
   double zs = 1.0, za = 20;
   bool uniform = false, route = false;
   uint64_t seed = 7;
@@ -202,6 +206,7 @@ int main(int argc, char **argv) {
     if (f == "--rows") a.rows = std::atoi(next().c_str());
     else if (f == "--path") a.path = next();
     else if (f == "--blocks") a.blocks = std::atoi(next().c_str());
+    else if (f == "--fused") a.fused = next();
     else if (f == "--zipf") a.zs = std::atof(next().c_str()), a.za = std::atof(next().c_str());
     else if (f == "--uniform") a.uniform = true;
     else if (f == "--seed") a.seed = std::strtoull(next().c_str(), nullptr, 10);
@@ -337,17 +342,29 @@ int main(int argc, char **argv) {
   const double gu_bytes = static_cast<double>(tlay.dn_codes - tlay.gu_codes) + static_cast<double>(kH / 128) * 2 * kIL * 2;  // codes + scales per expert
   const double dn_bytes = static_cast<double>(kIL) * kH / 2 + static_cast<double>(k::moe_tp_scale_rows(kI, kCards)) * kH * 2;
 
-  std::vector<std::string> paths;
+  std::vector<std::string> paths;  // w4a16, a8, then a8 fused forms (a8:32 ...)
   if (a.path == "both" || a.path == "w4a16") paths.push_back("w4a16");
-  if (a.path == "both" || a.path == "a8") paths.push_back("a8");
+  if (a.path == "both" || a.path == "a8") {
+    paths.push_back("a8");
+    if (a.blocks && a.fused != "none")
+      for (size_t at = 0; at < a.fused.size();) {
+        const size_t c = a.fused.find(',', at);
+        paths.push_back("a8:" + a.fused.substr(at, c == std::string::npos ? std::string::npos : c - at));
+        at = c == std::string::npos ? a.fused.size() : c + 1;
+      }
+  }
   int fails = 0;
-  std::vector<float> part_w4;
+  std::vector<float> part_w4, part_a8;
   for (const std::string &p : paths) {
-    const bool a8 = p == "a8";
+    const bool a8 = p != "w4a16";
+    const std::string form = p.size() > 3 ? p.substr(3) : "0";
+    if (setenv("XEN_MOE_PF_FUSED", form.c_str(), 1)) fail("setenv");
     std::map<std::string, std::vector<double>> t;
+    bool one = false;  // the fused launch: gate_up and down are one event
     for (int it = 0; it < a.warmup + a.repeat; ++it) {
       const k::MoeEvents e = k::moe_rows(q, s, M, x, w, rs, &wire, 0, out, a8);
       q.wait_and_throw();
+      one = e.gate_up == e.down;
       if (it < a.warmup) continue;
       const std::pair<const char *, const sycl::event *> evs[] = {{"router", &e.router}, {"topk", &e.topk},           {"group", &e.route},
                                                                   {"gate_up", &e.gate_up}, {"down", &e.down},         {"shared_gu", &e.shared_gu},
@@ -375,7 +392,8 @@ int main(int argc, char **argv) {
       std::printf("routing: rows per expert max %d, top 5 %d %d %d %d %d, median %d, min %d; %d experts >= 300, %d in 10..60, %d unique\n", sc[0], sc[0], sc[1], sc[2],
                   sc[3], sc[4], sc[kE / 2], sc[kE - 1], static_cast<int>(std::count_if(cnt.begin(), cnt.end(), [](int c) { return c >= 300; })),
                   static_cast<int>(std::count_if(cnt.begin(), cnt.end(), [](int c) { return c >= 10 && c <= 60; })), uniq);
-    std::printf("== %s (%s)\n", a8 ? "W4A8 (prefill_moe_a8: s8 x s4)" : "W4A16 (bf16 activations, int4 widened)", p.c_str());
+    std::printf("== %s (%s%s)\n", a8 ? "W4A8 (prefill_moe_a8: s8 x s4)" : "W4A16 (bf16 activations, int4 widened)", p.c_str(),
+                form != "0" ? ": fused kernel, XEN_MOE_PF_FUSED" : "");
     const double pk = a8 ? peak_i8 : peak_bf16;
     auto line = [&](const char *n, double ops, double wbytes, double peak) {
       const double ms = pct(t[n], 0.5);
@@ -391,8 +409,13 @@ int main(int argc, char **argv) {
     line("router", ops_router, 0, peak_bf16);
     line("topk", 0, 0, 0);
     line("group", 0, 0, 0);
-    line("gate_up", ops_gu, uniq * gu_bytes, pk);
-    line("down", ops_dn, uniq * dn_bytes, pk);
+    if (one) {
+      t["gate_up+down"] = t["gate_up"];
+      line("gate_up+down", ops_gu + ops_dn, uniq * (gu_bytes + dn_bytes), pk);
+    } else {
+      line("gate_up", ops_gu, uniq * gu_bytes, pk);
+      line("down", ops_dn, uniq * dn_bytes, pk);
+    }
     line("shared_gu", ops_sgu, 0, peak_bf16);
     line("shared_down", ops_sdn, 0, peak_bf16);
     line("combine", 0, 0, 0);
@@ -402,6 +425,13 @@ int main(int argc, char **argv) {
     std::vector<float> part(static_cast<size_t>(M) * kH);
     q.memcpy(part.data(), rs.part, part.size() * 4).wait();
     if (!a8) part_w4 = part;
+    if (p == "a8") part_a8 = part;
+    if (form != "0") {
+      size_t diff = part_a8.size() == part.size() ? 0 : part.size();
+      for (size_t i = 0; i < part.size() && i < part_a8.size(); ++i) diff += std::memcmp(&part[i], &part_a8[i], 4) != 0;
+      std::printf("  fused vs the block pair: %zu / %zu expert-sum floats differ %s\n", diff, part.size(), part_a8.empty() ? "(no block-pair run)" : diff ? "FAIL" : "ok (bit-identical)");
+      fails += diff != 0 || part_a8.empty();
+    }
     std::map<int, Gptq> cache;
     auto ex = [&](int e) -> const Gptq & {
       auto it = cache.find(e);
@@ -468,7 +498,7 @@ int main(int argc, char **argv) {
     const bool ok = route_bad == 0 && (a8 || (rel <= 4e-3 && worst <= 1.0 / 32));
     std::printf("  check vs float64 (%d rows): routing %s; expert sum rel rms %.3e, max |err| / row rms %.3e %s\n", checked, route_bad ? "DIFFERS" : "exact (ids; weights 1e-5)",
                 rel, worst, a8 ? "(W4A8: lossy by design, reported)" : ok ? "ok" : "FAIL");
-    if (a8 && !part_w4.empty()) {
+    if (a8 && form == "0" && !part_w4.empty()) {
       double dd = 0, nn = 0;
       for (size_t i = 0; i < part.size(); ++i) dd += double(part[i] - part_w4[i]) * (part[i] - part_w4[i]), nn += double(part_w4[i]) * part_w4[i];
       std::printf("  W4A8 vs W4A16 on the device, every row: rel rms %.3e\n", std::sqrt(dd / std::max(nn, 1e-300)));

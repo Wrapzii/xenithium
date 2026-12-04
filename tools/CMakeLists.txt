@@ -95,5 +95,7 @@ xenithium_tool(xenithium-xrv-qsa-move-ref HOST SOURCES xrv/qsa_move_ref.cpp)
 xenithium_tool(xenithium-xrv-qsa-move SOURCES xrv/qsa_move_xpu.cpp LIBS xenithium_kernels)
 # Qwen4's routed MoE in prefill (moe_rows: W4A16 / W4A8, block or segment kernels) and the decode route: correctness and per-kernel TOPS
 xenithium_tool(xenithium-xrv-moe-rows SOURCES xrv/moe_rows_xpu.cpp LIBS xenithium_kernels)
+# The fused W4A8 expert kernel's indexing on the CPU (moe_rows_t8.cpp), bit-exact against blk8's operation order; the schedule model
+xenithium_tool(xenithium-xrv-moe-fused-emu HOST SOURCES xrv/moe_fused_emu.cpp LIBS xenithium_pack)
 # Qwen4's hyper-connection mixer in prefill (hc_mixer_rows at 4 x 2048, rank 256): correctness and per-stage TFLOPS
 xenithium_tool(xenithium-xrv-hc-rows SOURCES xrv/hc_rows_xpu.cpp LIBS xenithium_kernels)
