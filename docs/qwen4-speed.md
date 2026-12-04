@@ -599,15 +599,20 @@ scale per token, V int4 rotated per 32 dims). The earlier probe numbers (ppl / K
 **Bench quick** (window 19, `xenithium-bench run --suite quick`, T 0.7 / top-p 0.95 / top-k 20, thinking default,
 seed 1, natural replies; 8 slots, int8-v4h; runs in `runs/bench/`):
 
-| metric | TP2 MTP | TP2 DFlash 2 | upstream B65 TP1 MTP |
-|---|---|---|---|
-| decode, benchmark mix | 208 | 214 | 171 |
-| 4 streams, total | 413 | 401 | 363 |
-| 8 streams, total | 520 | 479 | - |
-| prefill at 32K | 5,659 | 5,923 | 3,729 |
-| decode at 32K depth | 217 | 158 | 174 |
-| tokens per step (server) | 2.29 | 2.29 | 1.98 |
-| step (update gap), ms | 11.0-11.3 | 10.1-10.9 | - |
+| metric | TP2 MTP | TP2 DFlash 2 | TP1 MTP (one B60, 2 slots) | upstream B65 TP1 MTP |
+|---|---|---|---|---|
+| decode, benchmark mix | 208 | 214 | 156 | 171 |
+| 4 streams, total | 413 | 401 | (2 slots) | 363 |
+| 8 streams, total | 520 | 479 | (2 slots) | - |
+| prefill at 32K | 5,659 | 5,923 | 3,814 | 3,729 |
+| decode at 32K depth | 217 | 158 | 155 | 174 |
+| tokens per step (server) | 2.29 | 2.29 | 2.31 | 1.98 |
+| step (update gap), ms | 11.0-11.3 | 10.1-10.9 | 15.0-15.6 | - |
 
 - DFlash 2 at T 0.7 keeps 2.29 tokens a step, as MTP does; greedy it keeps 2.9-3.0. Its lead is the step (10.5 vs
   11.1 ms), not acceptance.
+- TP2 over our own TP1: decode x1.33, prefill x1.48 on two cards. The step goes 15.4 -> 11.1 ms, not to ~7.7: the HC
+  mixers run on both cards (1.8 ms of a 13.8 ms 8-row step; 168 of ~750 ms a 4,096-row prefill chunk), two pair sums a
+  layer, and the launches per layer do not halve.
+- One B60 at TP1 roughly matches the B65 run (prefill 3,814 vs 3,729, decode 156 vs 171): the per-card gap is TP2's
+  overhead.
