@@ -122,7 +122,7 @@ sycl::event qsa_attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCac
           const esimd::simd<int32_t, 16> pg = esimd::gather<int32_t, 16>(pages, po);
           return esimd::simd<int32_t, 16>((pg * hkv + kvh) * kQsaPage + (tok % kQsaPage));
         };
-        constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<16>};
         auto prefetch_rows = [&](esimd::simd<int32_t, 16> sl) SYCL_ESIMD_FUNCTION {
 #pragma unroll
           for (int t = 0; t < 16; ++t) {
