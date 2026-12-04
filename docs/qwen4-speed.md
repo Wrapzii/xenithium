@@ -389,6 +389,33 @@ by kernel name.
 - The dense trunk is int8 (`DenseKind::i8`) in decode. The only bf16 matrices are the MoE router (+ shared gate) and the
   QSA indexer projection, which the loader requires (moe.cpp, qsa.cpp), as on QFN.
 
+**Drafters** (probes on the decode path; pre-race-fix build, so the prompt's first token can differ run to run):
+
+- **MTP self, depth 3** (`probe mtp`, 384 tokens, chat prompts, thinking off):
+
+| prompt | tokens per step | accepted per draft position | ms per step | vs plain |
+|---|---:|---|---|---:|
+| code | 2.51 | 0.89 / 0.50 / 0.14 | 12.2 (verify 9.4 + drafter 2.76) | x1.42 |
+| prose | 1.85 | 0.61 / 0.20 / 0.04 | 11.9 | x1.11 |
+| json | 2.80 | 0.94 / 0.63 / 0.25 | 12.0 | x1.67 |
+
+  - The drafter pass costs: pass 1 over 4 rows 0.95 ms; each later pass 0.87 ms.
+  - Lossless gate: PASS on every prompt.
+- **DFlash 2, chain depth 7** (`probe dflash`, 5 prompts, 384 tokens each):
+  - Host-reference gate (`--dflash-check`, causal block): PASS.
+    - block hidden cos ≥ 0.99985;
+    - drafts == the host walk;
+    - context K / V cos 1.0.
+  - Feature shift 0: 2.38 tokens per step. Acceptance by draft position 58 / 40 / 33 / 31 / 29 / 25 / 24 %.
+  - Feature shift 1: 2.19 tokens per step.
+  - Spec 168 tok/s against plain 129 (200 without the graph recording).
+  - Lossless gate: FAIL on 2 of 5 prompts, at token 0. That is the prompt call (the prefill race, fixed by 3682156), so
+    it is re-gated on the fixed build.
+  - The card's AL is 4.66 pooled, but measured with thinking on, on GSM8K / MATH / HumanEval / MBPP / MT-Bench, with an
+    NVFP4 target. Its MT-Bench row, 3.0, is the closest to these chat prompts.
+  - The Flash-Next drafter on this engine beats its card (≈3.8 tokens per step with trees against a card AL of 2.94 on
+    HumanEval). So the HC feature taps are validated on a sister model.
+
 **Per-op step times against QFN** (in-graph stamps, `probe seqs`, `XEN_PROBE_SEQS_CTX=4096`, TP2, graphs on, the same
 build; ms per step, max over the cards; Qwen4 / QFN Coder):
 
