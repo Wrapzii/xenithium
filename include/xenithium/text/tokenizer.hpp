@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,13 @@ class Tokenizer {
   // template carries the markers). Special and added tokens in the text are parsed as tokens.
   // Thread-safe.
   std::vector<int32_t> encode(std::string_view text) const;
+  // A byte range [begin, end) of the text.
+  struct TextSpan {
+    size_t begin = 0, end = 0;
+  };
+  // Same, except that no special or added token is parsed where one would start inside a span of as_text
+  // (ascending, not overlapping): those bytes are encoded as ordinary text. With no spans == encode(text).
+  std::vector<int32_t> encode(std::string_view text, std::span<const TextSpan> as_text) const;
   // The same with no special / added-token matching: the whole text is ordinary text (a literal "<think>" is its BPE
   // pieces). Message data in a segment-wise prompt (text:PromptSegment, Qwen4's encoder). Thread-safe.
   std::vector<int32_t> encode_data(std::string_view text) const;

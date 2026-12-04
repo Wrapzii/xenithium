@@ -181,7 +181,7 @@ Every mode finishes with `greedy_pick`.
 
 ## Recommended setup and what it runs (2× Arc Pro B60)
 
-The settings are listed in [recommended settings](recommended-settings.md) and [trained K8V4 QSA, "Recommended configuration"](trained-k8v4-qsa.md) and in the preset `models/presets/swift15-27b-int4-baked-qsa.env`.
+The settings are listed in [recommended settings](qwen38-27b/recommended-settings.md) and [trained K8V4 QSA, "Recommended configuration"](trained-k8v4-qsa.md) and in the preset `models/presets/swift15-27b-int4-baked-qsa.env`.
 
 | phase | kernels |
 |---|---|

@@ -1052,6 +1052,7 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
 // ---- draft trees: the accepted path's K / V rows to their slots ----
 namespace {
 class GqaKvMoveK;
+class GqaKvMoveManyK;
 struct MoveBufs {
   uint8_t *k[kGqaMoveCaches], *v[kGqaMoveCaches];
   float *ks[kGqaMoveCaches], *vs[kGqaMoveCaches];
@@ -1080,6 +1081,62 @@ sycl::event gqa_kv_move(sycl::queue &q, const GqaShape &s, const GqaCache *cache
     auto slot_of = [&](int p) { return (static_cast<size_t>(b.pages[l][p / kPage]) * hkv + h) * kPage + p % kPage; };
     for (int i = 0; i < mv.n; ++i) {
       const size_t src = slot_of(p0 + mv.from[i]), dst = slot_of(p0 + mv.to[i]);
+      if (src == dst) continue;
+      if (c < kch) reinterpret_cast<sycl::uint4 *>(b.k[l] + dst * krow)[c] = reinterpret_cast<const sycl::uint4 *>(b.k[l] + src * krow)[c];
+      if (c < vch) reinterpret_cast<sycl::uint4 *>(b.v[l] + dst * vrow)[c] = reinterpret_cast<const sycl::uint4 *>(b.v[l] + src * vrow)[c];
+      if (scaled && c == 0) {
+        b.ks[l][dst] = b.ks[l][src];
+        for (int j = 0; j < vsc; ++j) b.vs[l][dst * static_cast<size_t>(vsc) + j] = b.vs[l][src * static_cast<size_t>(vsc) + j];
+      }
+    }
+  });
+}
+
+// gqa_kv_move per segment in one launch: item (segment x cache, kv head, 16-byte chunk) runs gqa_kv_move's loop of
+// that segment (its rows in order). Page tables by slot: base + slot x slot_pages per cache; the rows as 4-bit words.
+sycl::event gqa_kv_move_many(sycl::queue &q, const GqaShape &s, const GqaCache *caches, int n_caches, const GqaMoveSeg *segs, int n_segs) {
+  if (n_caches < 1 || n_caches > kGqaMoveCaches || n_segs < 1 || n_segs > kGqaMoveSegs) throw std::invalid_argument("gqa_kv_move_many: 1..16 caches, 1..16 segments");
+  struct Seg {
+    int slot, p0, n;
+    uint64_t from, to;  // 4 bits a row
+  };
+  struct ManyBufs {
+    uint8_t *k[kGqaMoveCaches], *v[kGqaMoveCaches];
+    float *ks[kGqaMoveCaches], *vs[kGqaMoveCaches];
+    const int32_t *pages[kGqaMoveCaches];
+    int slot_pages[kGqaMoveCaches];
+    Seg seg[kGqaMoveSegs];
+  } b{};
+  for (int i = 0; i < n_segs; ++i) {  // gqa_kv_move's checks per segment
+    const GqaMove &mv = segs[i].mv;
+    if (mv.n < 1 || mv.n > kTreeRows || segs[i].slot < 0) throw std::invalid_argument("gqa_kv_move: 1..16 caches, 1..16 rows, int8 / int8-v4 / bf16 KV");
+    for (int j = 0; j < mv.n; ++j)
+      if (mv.to[j] < 0 || mv.from[j] < mv.to[j] || mv.from[j] >= kTreeRows || (j > 0 && (mv.to[j] <= mv.to[j - 1] || mv.from[j] <= mv.from[j - 1])))
+        throw std::invalid_argument("gqa_kv_move: ascending sources and destinations, each destination at or below its source");
+    for (int j = 0; j < i; ++j)
+      if (segs[j].slot == segs[i].slot) throw std::invalid_argument("gqa_kv_move_many: a slot twice");
+    Seg &g = b.seg[i];
+    g = Seg{segs[i].slot, segs[i].p0, mv.n, 0, 0};
+    for (int j = 0; j < mv.n; ++j) g.from |= static_cast<uint64_t>(mv.from[j]) << (4 * j), g.to |= static_cast<uint64_t>(mv.to[j]) << (4 * j);
+    for (int l = 0; l < n_caches; ++l)
+      if (caches[l].ring_pages > 0 || segs[i].p0 < 0 || segs[i].p0 + mv.from[mv.n - 1] >= caches[l].max_tokens)
+        throw std::invalid_argument("gqa_kv_move: no rings, rows inside the capacity");
+  }
+  for (int l = 0; l < n_caches; ++l) {
+    const GqaCache &c = caches[l];
+    b.k[l] = c.k, b.v[l] = c.v, b.ks[l] = c.ks, b.vs[l] = c.vs, b.pages[l] = c.pages, b.slot_pages[l] = c.slot_pages;
+  }
+  const int hkv = s.hkv(), krow = s.head_dim * s.kv_elem(), vrow = s.v_row_bytes();
+  const int kch = krow / 16, vch = vrow / 16, ch = kch > vch ? kch : vch;
+  const int vsc = s.v_scale_bytes() / 4;
+  const bool scaled = qsa_kv_scaled(s.kv);
+  return q.parallel_for<GqaKvMoveManyK>(sycl::range<3>(static_cast<size_t>(n_segs) * n_caches, static_cast<size_t>(hkv), static_cast<size_t>(ch)), [=](sycl::item<3> it) {
+    const int l = static_cast<int>(it[0]) % n_caches, si = static_cast<int>(it[0]) / n_caches, h = static_cast<int>(it[1]), c = static_cast<int>(it[2]);
+    const Seg g = b.seg[si];
+    const int32_t *pg = b.pages[l] + static_cast<size_t>(g.slot) * b.slot_pages[l];
+    auto slot_of = [&](int p) { return (static_cast<size_t>(pg[p / kPage]) * hkv + h) * kPage + p % kPage; };
+    for (int i = 0; i < g.n; ++i) {
+      const size_t src = slot_of(g.p0 + static_cast<int>((g.from >> (4 * i)) & 15u)), dst = slot_of(g.p0 + static_cast<int>((g.to >> (4 * i)) & 15u));
       if (src == dst) continue;
       if (c < kch) reinterpret_cast<sycl::uint4 *>(b.k[l] + dst * krow)[c] = reinterpret_cast<const sycl::uint4 *>(b.k[l] + src * krow)[c];
       if (c < vch) reinterpret_cast<sycl::uint4 *>(b.v[l] + dst * vrow)[c] = reinterpret_cast<const sycl::uint4 *>(b.v[l] + src * vrow)[c];

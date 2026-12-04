@@ -26,13 +26,17 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/text/json_constraint.hpp"
+#include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -326,6 +330,7 @@ struct Server::Impl final : core::EventSink {
     std::unique_ptr<text::OutputParser> parser;
     // Accumulators.
     std::string text, reasoning, content;
+    std::string raw;  // the generated text as fed to the parser (only under XEN_TOOL_PARSE_LOG)
     std::vector<ToolCall> calls;
     std::vector<std::string> stream_call_ids;
     // echo + logprobs.
@@ -353,6 +358,7 @@ struct Server::Impl final : core::EventSink {
     std::string chunk_head;  // `data: {"id"...,"choices":[{"index":` up to the index
     std::vector<std::unique_ptr<Choice>> choices;
     Value tools;  // chat: the request's tools (the parsers read their schemas)
+    bool tool_parse_log = false;  // XEN_TOOL_PARSE_LOG=1 and the request has tools the parser returns
     size_t remaining = 0;
     bool expired = false;  // a choice waited past the queue deadline: the answer is a 503
     // prompt_logprobs (an extension parameter): top alternatives per prompt
@@ -1228,10 +1234,13 @@ struct Server::Impl final : core::EventSink {
     }
     if (!have) {
       if (!read_int(r, "max_tokens", iv, present, err)) return false;
-      if (present) mt = iv;
+      if (present) mt = iv, have = true;
     }
-    if (mt < 1) return err = {400, "max_tokens must be at least 1", "BadRequestError", "max_tokens"}, false;
+    // Only a cap the client sent can be "< 1": an unset one defaults to the room left, which is < 1 exactly when the
+    // prompt does not fit, and that is the context error below, not a max_tokens one.
+    if (have && mt < 1) return err = {400, "max_tokens must be at least 1", "BadRequestError", "max_tokens"}, false;
     if (static_cast<long long>(prompt_len) >= model.max_model_len || mt > room) {
+      mt = std::max(mt, 0LL);  // an unset cap defaults to a negative room here; do not report a negative request
       err = {400,
              "This model's maximum context length is " + std::to_string(model.max_model_len) +
                  " tokens. However, you requested " + std::to_string(mt) + " output tokens and your prompt contains " +
@@ -1478,8 +1487,20 @@ struct Server::Impl final : core::EventSink {
           vids.push_back(std::move(ids));
         }
         const int32_t pad = cfg.media->image_token(), vpad = cfg.media->video_token();
-        size_t found = 0, vfound = 0;
-        for (int32_t t : prompt) found += t == pad, vfound += vpad >= 0 && t == vpad;
+        auto count_placeholders = [&] {
+          std::pair<size_t, size_t> n{0, 0};  // image, video
+          for (int32_t t : prompt) n.first += t == pad, n.second += vpad >= 0 && t == vpad;
+          return n;
+        };
+        auto [found, vfound] = count_placeholders();
+        if (found > imgs.size() || vfound > vids.size()) {  // the text quotes a placeholder: read those as text
+          const int32_t placeholder_ids[] = {pad, vpad};
+          if (auto as_text = encode_placeholder_literals_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt},
+                                                                 rendered, tok, placeholder_ids)) {
+            prompt = std::move(*as_text);
+            std::tie(found, vfound) = count_placeholders();
+          }
+        }
         if (found != imgs.size() || vfound != vids.size())
           return send_error({400, "the rendered prompt has " + std::to_string(found) + " image and " + std::to_string(vfound) + " video placeholders for " +
                                       std::to_string(imgs.size()) + " images and " + std::to_string(vids.size()) + " videos",
@@ -1659,6 +1680,7 @@ struct Server::Impl final : core::EventSink {
     g->top_n = sp.logprobs;
     g->prompt_lp = explicit_prompt_lp;
     g->forced = forced;
+    g->tool_parse_log = chat && tools_on && !forced && !no_tool_parse && tool_parse_log_on();
     g->forced_name = p.forced_name;
     g->parallel_calls = parallel_calls;
     if (explicit_prompt_lp >= 0) {
@@ -2036,6 +2058,44 @@ struct Server::Impl final : core::EventSink {
     return s;
   }
 
+  // XEN_TOOL_PARSE_LOG=1: one stderr line per finished choice of a request with tools whose output looks like it
+  // meant a call the parser did not return (tool markup in the text, or an answer that ends on ':' at a stop), with
+  // the tail of the raw generated text; and one line when a call was recovered from a malformed form.
+  static bool tool_parse_log_on() {
+    static const bool on = util::env_flag("XEN_TOOL_PARSE_LOG");
+    return on;
+  }
+
+  void log_tool_parse_miss(const Gen& g, size_t idx, const Choice& ch) const {
+    const std::string& raw = ch.raw;
+    const int calls = ch.parser->tool_calls();
+    const char* reason = nullptr;
+    if (calls > 0) {
+      if (raw.find("<function=") != std::string::npos) return;  // the ordinary form
+      reason = raw.find("<tool_call>") != std::string::npos ? "json_call" : "missing_function_prefix";
+    } else if (raw.find("<tool_call>") != std::string::npos) {
+      reason = "tool_call_tag_without_call";
+    } else if (raw.find("<function=") != std::string::npos) {
+      reason = "function_tag_without_call";
+    } else if (raw.find("<parameter=") != std::string::npos) {
+      reason = "parameter_tag_without_call";
+    } else if (ch.parser->tool_markup()) {
+      reason = "markup_without_call";
+    } else {
+      size_t e = raw.size();
+      while (e > 0 && (raw[e - 1] == ' ' || raw[e - 1] == '\n' || raw[e - 1] == '\t' || raw[e - 1] == '\r')) --e;
+      if (e > 0 && raw[e - 1] == ':' && std::strcmp(ch.finish, "stop") == 0) reason = "colon_stop";
+    }
+    if (!reason) return;
+    size_t from = raw.size() > 600 ? raw.size() - 600 : 0;
+    while (from > 0 && from < raw.size() && (static_cast<unsigned char>(raw[from]) & 0xC0) == 0x80) ++from;
+    std::string tail;
+    json::write_string(std::string_view(raw).substr(from), tail);
+    std::fprintf(stderr, "%s id=%s choice=%zu reason=%s finish=%s calls=%d tokens=%d raw_bytes=%zu tail=%s\n",
+                 calls > 0 ? "TOOL_PARSE_RECOVERED" : "TOOL_PARSE_MISS", g.rid.c_str(), idx, reason, ch.finish, calls,
+                 ch.completion_tokens, raw.size(), tail.c_str());
+  }
+
   void message_json(const Choice& ch, std::string& s, bool forced = false) const {
     s += "\"message\":{\"role\":\"assistant\",\"content\":";
     if (ch.content.empty() && !ch.calls.empty() && !forced) s += "null";
@@ -2161,6 +2221,7 @@ struct Server::Impl final : core::EventSink {
 
     std::vector<text::Delta> deltas;
     if (ch.parser) {
+      if (g.tool_parse_log) ch.raw += out_text;
       ch.parser->feed(out_text, deltas);
       if (finishing) ch.parser->finish(deltas);
     }
@@ -2183,6 +2244,11 @@ struct Server::Impl final : core::EventSink {
         }
       }
       if (ch.parser && ch.parser->tool_calls() > 0 && std::strcmp(ch.finish, "stop") == 0) ch.finish = "tool_calls";
+      if (g.tool_parse_log && ch.parser) {
+        log_tool_parse_miss(g, idx, ch);
+        ch.raw.clear();
+        ch.raw.shrink_to_fit();
+      }
       if (g.forced) {
         forced_calls(g, ch);
         // the finish reason: "tool_calls" for required, "stop" for a named function

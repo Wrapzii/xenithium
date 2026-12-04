@@ -303,6 +303,13 @@ class StepModel {
   virtual bool snap_inside() const { return false; }
   virtual void snap_arm(int slot, int64_t pos) { (void)slot, (void)pos; }
   virtual int snap_take() { return -2; }
+  // Whether continuing slot's state (snapshot id, -1 = its live state) keeps the model's own derived per-position state
+  // complete (qwen35: the trained sparse-attention selector's resident index; false = the continuation runs without it).
+  // Reported by the XEN_PC_LCP_LOG diagnostic.
+  virtual bool prefix_tracked(int slot, int id) const { (void)slot, (void)id; return true; }
+  // snap_fork maps dst's pages below the snapshot onto the source's (refcounted) and accepts a dst holding fewer pages
+  // than that (BatchConfig::prefix_fork_unshared then reserves the rest after the fork)
+  virtual bool kv_fork_shares() const { return false; }
 };
 
 struct BatchConfig {
@@ -352,8 +359,27 @@ struct BatchConfig {
   // A parked sequence's live state after its decode steps is a valid continuation, but its output rows were computed by
   // decode steps where the run without the cache prefills them: other last bits, so a reply can differ from the cold
   // run's. false = a request continues from the snapshot at its previous prompt's mark instead and prefills
-  // the reply again (results identical to the run without the cache); true = no reply re-prefill.
+  // the reply again (results identical to the run without the cache); true = no reply re-prefill, and the live state
+  // continues a prompt however few rows follow it (no snap_align rule for it: its numerics are not a cold prefill's).
   bool prefix_live = false;
+  // Snapshot policy switches (all off = the policy above, bit for bit). The server turns prefix_mark_last and
+  // prefix_slot_reserve on unless told otherwise (serve::Options::pc_mark_last / pc_slot_reserve) and takes
+  // prefix_fork_unshared from XEN_PC_FORK_UNSHARED. See pc_cut / pc_free_one / place.
+  // prefix_mark_last (XEN_PC_MARK_LAST=1): the mark's own aligned position is the request's cut also when it is the cold
+  // run's last call start (the prompt ends less than snap_align after it), and the snapshot at the prompt's last aligned
+  // call end is a mark too. Today's rule keeps snap_align rows after a cut, so with snap_align == prefill_chunk the cut
+  // lands one chunk below the snapshot the next turn continues from, and that one stays plain: once the store is full of
+  // marks a plain save finds nothing it may displace and is not taken at all. No call boundary moves: outputs are unchanged.
+  bool prefix_mark_last = false;
+  // prefix_slot_reserve (XEN_PC_SLOT_RESERVE=1): one snapshot per slot is never given up for another slot's snapshot: a
+  // parked slot's newest one its next turn can continue from (below its last prompt's end with a drafter, at or below
+  // it without: prefix_strict), a running slot's newest. The store's LRU runs over the rest; the asking slot's own
+  // snapshots are thinned as before; marks keep their rule.
+  bool prefix_slot_reserve = false;
+  // prefix_fork_unshared (XEN_PC_FORK_UNSHARED=1): a fork onto another slot whose pages below the snapshot the model
+  // shares (StepModel:kv_fork_shares) counts and reserves the pages past it only, after the fork. The same pages end up
+  // mapped (the outputs are unchanged); only the transient double reservation of [0, R) goes.
+  bool prefix_fork_unshared = false;
   // KV lending vs the prefix cache (qwen38, StepModel::kv_blocks_lend). lend_park_s: a parked sequence holding pages above
   // the lend keep is dropped after this many seconds parked (its experts are lent again while idle; 0 = never).
   // lend_pressure: when a reservation would give lent experts back, first drop parked sequences holding pages above the
@@ -603,6 +629,7 @@ class BatchEngine final : public Engine {
     uint64_t tick = 0;          // last use
     std::chrono::steady_clock::time_point parked{};  // when it was parked (lend_park_s / lend_grace_s)
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
+    int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
   bool is_free(int slot) const;
@@ -658,6 +685,7 @@ class BatchEngine final : public Engine {
   std::vector<SlotCache> pc_;                // per slot
   uint64_t pc_tick_ = 0;
   int pc_count_ = 0;                         // snapshots held
+  bool pc_reserved(int slot, size_t k, int current) const;  // prefix_slot_reserve: slot's snapshot k kept for it
   std::vector<Event> events_;
   // Events handed to the sink before the iteration ends - a step's tokens before
   // its drafter pass, a prompt's first token before its first drafts and the other requests' step. Only events that do

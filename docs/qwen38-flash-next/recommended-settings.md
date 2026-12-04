@@ -4,7 +4,7 @@ These are the fastest settings we measured for Qwen3.8-Flash-Next (`qwen38-w4a16
 B70s (32 GB each, every card capped at 220 W with `scripts/gpu-power.sh`), with the command that starts them. The
 settings we tried and rejected are listed at the end, so nobody has to test them again.
 
-Every switch is described in [server-env](server-env.md); the launcher (`scripts/launch.sh`, [launcher](launcher.md))
+Every switch is described in [server-env](../server-env.md); the launcher (`scripts/launch.sh`, [launcher](../launcher.md))
 shows the same switches with their explanations.
 
 ## Pick a preset

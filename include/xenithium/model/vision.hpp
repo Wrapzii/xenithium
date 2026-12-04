@@ -104,6 +104,14 @@ struct Mrope {
   static void row(int64_t P, int64_t &delta, const MropeImage *img, int k, int64_t thw[3]);
   // the position frequency i takes: h where i % 3 == 1 and i < 3 sec[1], w where i % 3 == 2 and i < 3 sec[2], else t
   int pick(int i) const { return i % 3 == 1 && i < 3 * sec[1] ? 1 : (i % 3 == 2 && i < 3 * sec[2] ? 2 : 0); }
+  // pick as a bit mask: bit i set where frequency i (i < kMaskFreqs) takes position axis (0 t, 1 h, 2 w). The trained QSA
+  // selector rotates by these, so its frequencies follow the same sections as the attention's.
+  static constexpr int kMaskFreqs = 32;  // a uint32_t's bits: the selector's 64-dim rope
+  uint32_t axis_mask(int axis) const {
+    uint32_t m = 0;
+    for (int i = 0; i < kMaskFreqs; ++i) m |= static_cast<uint32_t>(pick(i) == axis) << i;
+    return m;
+  }
   // the rope row (cos | sin halves of rot / 2 each, bf16) of thw, from the 1-D table's rows [positions][rot]
   void compose(const uint16_t *table, int rot, const int64_t thw[3], uint16_t *out) const;
 };

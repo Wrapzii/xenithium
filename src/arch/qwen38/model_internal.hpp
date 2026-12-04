@@ -177,11 +177,16 @@ struct Model::Mtp {
   bool rot = false;                                    // the drafter's experts in the block-Hadamard basis (its config)
   std::vector<Card> cards;
   std::vector<void *> mem;                             // device allocations (released by ~Model)
-  // The passes' copy sources are pinned (a pageable copy is staged by the runtime on the host): seg_host
-  // [kPasses][kMaxSegs * kSegRec], ids_host [kMaxRows], noise_pin [slots]; each is rewritten only after the step that
-  // read it has finished (the token read between steps).
+  // The passes' copy sources are pinned and outlive their copies: the runtime maps a pageable source and the copy reads
+  // it when the queue reaches it, after the call returned, so a source freed or reused before then hands the cards
+  // other bytes. seg_host [kPasses][kMaxSegs * kSegRec], ids_host [kMaxRows], noise_pin [slots]: each is rewritten
+  // only after the step that read it has finished (the token read between steps). next_host [prefill_chunk + 4]: the
+  // prompt rows' next tokens for mtp_prefill_rows, rewritten only by the next chunk's call, which comes after its
+  // head's wait on every card.
   int32_t *seg_host = nullptr;
   int32_t *ids_host = nullptr;
+  int32_t *next_host = nullptr;
+  int next_rows = 0;  // next_host's capacity in rows
   kernels::DraftNoiseRec *noise_pin = nullptr;
   std::vector<kernels::DraftNoiseRec> noise_host;  // [slots] the host values of cards[].noise
   bool noise_dirty = true;                             // noise_host changed since the last upload

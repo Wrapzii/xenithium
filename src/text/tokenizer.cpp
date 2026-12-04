@@ -869,13 +869,18 @@ std::vector<int32_t> Tokenizer::encode_data(std::string_view text) const {
   return out;
 }
 
-std::vector<int32_t> Tokenizer::encode(std::string_view text) const {
+std::vector<int32_t> Tokenizer::encode(std::string_view text) const { return encode(text, {}); }
+
+std::vector<int32_t> Tokenizer::encode(std::string_view text, std::span<const TextSpan> as_text) const {
   std::vector<int32_t> out;
   const Impl &m = *impl_;
   // Added tokens split the text first: at each position the longest one starting there wins.
   size_t seg = 0;
+  size_t span = 0;  // the first span not ending at or before i
   for (size_t i = 0; i < text.size();) {
-    if (m.added_first[static_cast<uint8_t>(text[i])]) {
+    while (span < as_text.size() && as_text[span].end <= i) ++span;
+    const bool literal = span < as_text.size() && as_text[span].begin <= i;
+    if (!literal && m.added_first[static_cast<uint8_t>(text[i])]) {
       const Impl::Added *hit = nullptr;
       for (const Impl::Added &a : m.added)
         if (text.compare(i, a.text.size(), a.text) == 0) {

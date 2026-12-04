@@ -35,6 +35,7 @@ constexpr int kD = kQsaDim, kPage = kQsaPage;
 namespace esimd = sycl::ext::intel::esimd;
 
 class GqaBoundsK;
+class GqaBoundsManyK;
 class GqaBoundsRangeK;
 template <int G, int RB, class Units>
 class GqaSelScoreK;
@@ -269,6 +270,37 @@ sycl::event gqa_bounds_page(sycl::queue &q, const GqaShape &s, const GqaCache *c
     const int g = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
     const int kvh = g % hkv, l = g / hkv;
     const size_t phys = static_cast<size_t>(b.pages[l][page]) * hkv + kvh;
+    page_bounds(d, b.k[l], b.ks[l], i8, phys * kPage, kPage, b.kmin[l] + phys * kD, b.kmax[l] + phys * kD);
+  });
+}
+
+sycl::event gqa_bounds_pages(sycl::queue &q, const GqaShape &s, const GqaCache *caches, int n_caches, const int32_t *slots, const int32_t *pages, int n) {
+  if (n_caches < 1 || n_caches > kGqaMoveCaches || n < 1 || n > kGqaMoveSegs) throw std::invalid_argument("gqa_bounds_pages: 1..16 caches, 1..16 pages");
+  struct ManyBufs {
+    const uint8_t *k[kGqaMoveCaches];
+    const float *ks[kGqaMoveCaches];
+    const int32_t *pages[kGqaMoveCaches];  // the whole table
+    int slot_pages[kGqaMoveCaches];
+    bf16 *kmin[kGqaMoveCaches], *kmax[kGqaMoveCaches];
+    int slot[kGqaMoveSegs], page[kGqaMoveSegs];
+  } b{};
+  for (int i = 0; i < n; ++i) {
+    if (slots[i] < 0 || pages[i] < 0) throw std::invalid_argument("gqa_bounds_page: 1..16 caches, a slot and a page");
+    b.slot[i] = slots[i], b.page[i] = pages[i];
+  }
+  for (int l = 0; l < n_caches; ++l) {
+    const GqaCache &c = caches[l];
+    if (!c.kmin || !c.kmax) throw std::invalid_argument("gqa_bounds_page: the cache has no bounds");
+    for (int i = 0; i < n; ++i)
+      if ((pages[i] + 1) * kPage > c.max_tokens) throw std::invalid_argument("gqa_bounds_page: the page is past the cache");
+    b.k[l] = c.k, b.ks[l] = c.ks, b.pages[l] = c.pages, b.slot_pages[l] = c.slot_pages, b.kmin[l] = c.kmin, b.kmax[l] = c.kmax;
+  }
+  const int hkv = s.hkv();
+  const bool i8 = qsa_kv_scaled(s.kv);
+  return q.parallel_for<GqaBoundsManyK>(sycl::nd_range<1>(static_cast<size_t>(n) * n_caches * hkv * kD, kD), [=](sycl::nd_item<1> it) {
+    const int g = static_cast<int>(it.get_group(0)), d = static_cast<int>(it.get_local_id(0));
+    const int kvh = g % hkv, l = (g / hkv) % n_caches, i = g / (hkv * n_caches);
+    const size_t phys = static_cast<size_t>(b.pages[l][static_cast<size_t>(b.slot[i]) * b.slot_pages[l] + b.page[i]]) * hkv + kvh;
     page_bounds(d, b.k[l], b.ks[l], i8, phys * kPage, kPage, b.kmin[l] + phys * kD, b.kmax[l] + phys * kD);
   });
 }

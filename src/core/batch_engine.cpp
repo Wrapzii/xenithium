@@ -135,6 +135,10 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
   kv_stats();
   pc_.assign(static_cast<size_t>(m_.slots()), SlotCache{});
   pc_on_ = cfg_.prefix_cache && m_.snap_capacity() > 0;  // 
+  // the snapshot policy switches (BatchConfig::prefix_mark_last ...)
+  if (pc_on_ && (cfg_.prefix_mark_last || cfg_.prefix_slot_reserve || cfg_.prefix_fork_unshared) && util::env_flag("XEN_PF_LOG"))
+    std::fprintf(stderr, "engine: prefix cache policy: mark at the last call start %d, slot reserve %d, forks reserve unshared pages %d\n",
+                 int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
   tiers_ = std::max(1, m_.rope_tiers());
   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
 }
@@ -1463,7 +1467,13 @@ bool BatchEngine::is_free(int slot) const { return std::find(free_slots_.begin()
 int64_t BatchEngine::pc_cut(const Req &r) const {
   if (!pc_on_ || r.params.prefix_mark < 0 || r.params.prefix_mark < cfg_.prefix_mark_min) return -1;
   const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
+  const int64_t mk = std::min<int64_t>(r.params.prefix_mark, TN - 1);
   const int64_t a = std::min<int64_t>(r.params.prefix_mark / al * al, (TN - al) / al * al);
+  // prefix_mark_last: the mark's aligned position when it is the cold run's last call start (a call ends there anyway)
+  if (cfg_.prefix_mark_last) {
+    const int64_t ch = std::max(1, m_.prefill_chunk()), a2 = mk / al * al;
+    if (a2 > a && a2 > 0 && a2 == (TN - 1) / ch * ch) return a2;
+  }
   return a > 0 && TN - al >= 0 ? a : -1;
 }
 
@@ -1523,6 +1533,7 @@ void BatchEngine::pc_evict(int slot) {
   c.hist.clear();
   c.hist.shrink_to_fit();
   c.live = -1;
+  c.pend = -1;
   if (kv_shared_) m_.kv_release(slot);
 }
 
@@ -1543,6 +1554,7 @@ void BatchEngine::pc_park(Req &r, Finish f) {
     return;
   }
   c.hist.clear();
+  c.pend = static_cast<int64_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prefilled);
   if (r.prefilled == r.prompt.size()) {  // the prompt, then every emitted token (the last one not fed yet)
     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
     c.hist.insert(c.hist.end(), r.out.begin(), r.out.end());
@@ -1578,6 +1590,20 @@ size_t BatchEngine::pc_victim(const SlotCache &c) const {
   return best < n ? best : 0;  // every one kept: the oldest
 }
 
+// prefix_slot_reserve: another slot's newest snapshot (the furthest point its sequence continues from: on a parked slot
+// with prefix_mark_last its prompt's last aligned call end, where the next turn resumes) is kept; one per slot, so a
+// store of more than twice the slots always leaves the asking slot room. Its own snapshots are never reserved against it.
+bool BatchEngine::pc_reserved(int slot, size_t k, int current) const {
+  if (!cfg_.prefix_slot_reserve || slot == current) return false;
+  const SlotCache &c = pc_[static_cast<size_t>(slot)];
+  size_t j = c.snaps.size();
+  if (!busy(slot) && c.pend > 0) {  // (a drafter: a state at p continues only a prompt that matches token p too)
+    const bool strict = m_.prefix_strict();
+    while (j > 0 && (strict ? c.snaps[j - 1].pos >= c.pend : c.snaps[j - 1].pos > c.pend)) --j;
+  }
+  return j > 0 && k == j - 1;
+}
+
 bool BatchEngine::pc_free_one(int current, bool mark) {
   // a full store gives up a plain (unmarked) snapshot first: of the least recently used slot (the asking slot last), not
   // a slot's newest unless no other is left. A plain snapshot never displaces a marked one (the next turns' resume points)
@@ -1588,7 +1614,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
       const SlotCache &c = pc_[static_cast<size_t>(s)];
       for (size_t k = 0; k < c.snaps.size(); ++k) {
-        if (c.snaps[k].mark) continue;
+        if (c.snaps[k].mark || pc_reserved(s, k, current)) continue;
         const int level = (k + 1 == c.snaps.size() ? 2 : 0) + (s == current ? 1 : 0);
         const bool better = vs < 0 || level < vlevel || (level == vlevel && c.tick < pc_[static_cast<size_t>(vs)].tick);
         if (better) vs = s, vk = k, vlevel = level;
@@ -1604,17 +1630,27 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     }
   }
   if (!mark) return false;
+  // the snapshot slot s gives up (pc_victim; with prefix_slot_reserve the oldest unreserved one when that is reserved);
+  // n = none it may give
+  auto pick = [&](int s) {
+    const SlotCache &c = pc_[static_cast<size_t>(s)];
+    size_t k = pc_victim(c);
+    if (!pc_reserved(s, k, current)) return k;
+    for (k = 0; k < c.snaps.size(); ++k)
+      if (!pc_reserved(s, k, current)) return k;
+    return c.snaps.size();
+  };
   int victim = -1;
   for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
     const SlotCache &c = pc_[static_cast<size_t>(s)];
-    if (c.snaps.empty()) continue;
+    if (c.snaps.empty() || pick(s) >= c.snaps.size()) continue;
     // the least recently used slot; the slot asking only when no other holds a snapshot
     const bool better = victim < 0 || (s != current && (victim == current || c.tick < pc_[static_cast<size_t>(victim)].tick));
     if (better) victim = s;
   }
   if (victim < 0) return false;
   SlotCache &c = pc_[static_cast<size_t>(victim)];
-  const size_t k = pc_victim(c);
+  const size_t k = pick(victim);
   m_.snap_free(c.snaps[k].id);
   c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
   --pc_count_;
@@ -1726,12 +1762,15 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out) : lcp2(T, c.hist.data(), c.hist.size(), {});
     // the calls from R keep a cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and
     // the cold run's last call does not start at R
-    auto usable = [&](int64_t R) {
-      return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L) && (TN - R >= al || R == (TN - 1) / chunk * chunk);
-    };
+    auto continues = [&](int64_t R) { return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L); };
+    auto usable = [&](int64_t R) { return continues(R) && (TN - R >= al || R == (TN - 1) / chunk * chunk); };
+    // prefix_live gives up a cold prefill's numerics for the live state already (its rows past the prompt came from
+    // decode steps), so it continues a prompt however few rows follow it; refusing a short follow-up turn re-reads
+    // it from an older snapshot, or from position 0 once a full store has given the slot's snapshots up
+    auto live_usable = [&](int64_t R) { return cfg_.prefix_live ? continues(R) : usable(R); };
     // ties: a parked slot's live state (nothing to copy), then its snapshot, then a running slot's snapshot
     auto better = [&](int64_t R, int rank) { return best.src < 0 || R > best.R || (R == best.R && rank > best.rank); };
-    if (!b && c.live >= 0 && usable(c.live) && better(c.live, 2)) best = {s, c.live, -1, 2};
+    if (!b && c.live >= 0 && live_usable(c.live) && better(c.live, 2)) best = {s, c.live, -1, 2};
     for (size_t k = c.snaps.size(); k-- > 0;)
       if (usable(c.snaps[k].pos)) {
         if (better(c.snaps[k].pos, b ? 0 : 1)) best = {s, c.snaps[k].pos, static_cast<int>(k), b ? 0 : 1};
@@ -1789,6 +1828,23 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
   PcCand best = use_cache ? pc_find(T, tier) : PcCand{};
   const int64_t TN = static_cast<int64_t>(T.size());
+  // XEN_PC_LCP_LOG=1 (diagnostic): per placement, every slot's common prefix with the prompt and its snapshots
+  // (position, m = a mark), so a re-prefill can be told apart: the snapshot gone (evicted) or the prompt differing earlier
+  static const bool lcp_log = util::env_flag("XEN_PC_LCP_LOG");
+  if (lcp_log && use_cache) {
+    std::string line;
+    for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+      const SlotCache &c = pc_[static_cast<size_t>(s)];
+      const Req *b = busy(s);
+      if (b ? c.snaps.empty() : c.hist.empty()) continue;
+      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out) : lcp2(T, c.hist.data(), c.hist.size(), {});
+      line += " | slot " + std::to_string(s) + (b ? " running" : " parked") + " lcp=" + std::to_string(L) + " hist=" +
+              std::to_string(b ? static_cast<int64_t>(b->prompt_len) : static_cast<int64_t>(c.hist.size())) + " live=" + std::to_string(c.live) + " snaps=";
+      for (const Snap &sn : c.snaps) line += std::to_string(sn.pos) + (sn.mark ? "m" : "") + (m_.prefix_tracked(s, sn.id) ? "" : "u") + ",";
+    }
+    std::fprintf(stderr, "PC_LCP prompt=%lld chosen_src=%d chosen_R=%lld store=%d%s\n", static_cast<long long>(TN), best.src,
+                 static_cast<long long>(best.R), pc_count_, line.c_str());
+  }
   // 2. where it runs: in place on a parked source when that keeps at least half of what the slot could continue (or no
   //    other slot is free); else a copy into another slot (an empty one first, else the least recently used parked one)
   auto pick_free = [&](int not_this) {
@@ -1829,6 +1885,10 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   //    it is not dst); first check that it can work at all, so nothing is evicted for a request that waits anyway. A fork
   //    keeps its source's pages: when that is what the pool lacks, the request runs in place on a parked source or from
   //    position 0 instead (with nothing running, waiting would never end)
+  // prefix_fork_unshared: a fork whose pages below R the model shares with the source (StepModel:kv_fork_shares) needs
+  // free pages for [R, need) only, and takes them after the fork (today: the whole [0, need) first, then the share lets
+  // [0, R) go again - a transient that can evict parked sequences or turn the fork into a cold prefill)
+  const bool fork_share = kv_shared_ && cfg_.prefix_fork_unshared && m_.kv_fork_shares();
   auto fits = [&](bool ip, int d, int keep) {
     if (!kv_shared_) return true;
     const int64_t P = std::max(1, m_.kv_page_tokens());
@@ -1839,7 +1899,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
       const int64_t h = m_.kv_held_tokens(s);
       avail += s == d && ip ? std::max<int64_t>(0, h - up(best.R)) : h;
     }
-    return avail >= up(need) - (ip ? std::min(up(best.R), m_.kv_held_tokens(d)) : 0);
+    const int64_t shared = fork_share && keep >= 0 && best.R % P == 0 ? std::min(best.R, up(need)) : 0;  // (keep >= 0: the fork)
+    return avail >= up(need) - (ip ? std::min(up(best.R), m_.kv_held_tokens(d)) : shared);
   };
   if (!fits(in_place, dst, fork ? best.src : -1)) {
     if (fork && is_free(best.src) && fits(true, best.src, -1)) {
@@ -1868,18 +1929,23 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   dc.hist.clear();
   dc.hist.shrink_to_fit();
   dc.live = -1;
+  dc.pend = -1;
   dc.tick = ++pc_tick_;
   lend_pressure(dst, need, dst, keep_src);
+  // (prefix_fork_unshared: a sharing fork maps [0, R) onto the source's pages first, then reserves the rest)
+  const bool late = fork && fork_share && best.R % std::max(1, m_.kv_page_tokens()) == 0;
+  if (late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
   while (kv_shared_ && !m_.kv_reserve(dst, need))
     if (!pc_evict_lru(dst, keep_src)) {  // counted free above, so not expected: the slot goes back empty, the request waits
       pc_evict(dst);
+      if (late) m_.begin(dst);  // the forked state is dropped with its pages
       free_slots_.push_back(dst);
       return -1;
     }
   if (best.src >= 0) {
     if (in_place && best.snap < 0) m_.resume(dst);
     else if (in_place) m_.snap_restore(dst, pc_[static_cast<size_t>(dst)].snaps[static_cast<size_t>(best.snap)].id);
-    else m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
+    else if (!late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
     pc_[static_cast<size_t>(best.src)].tick = pc_tick_;
     start = best.R;
   }
@@ -2190,7 +2256,8 @@ void BatchEngine::loop() {
         // prompt
         if (const int64_t e = static_cast<int64_t>(r.prefilled), al = std::max(1, m_.snap_align());
             pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0)
-          pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r));
+          pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r) ||
+                                     (cfg_.prefix_mark_last && e == (static_cast<int64_t>(r.prompt.size()) - 1) / al * al));
         // prompt tokens counted once (a recompute after a preemption is not new prompt input)
         if (const size_t hi = std::min(r.prefilled, r.prompt_len); hi > r.prompt_counted) {
           prompt_add += static_cast<uint64_t>(hi - r.prompt_counted);

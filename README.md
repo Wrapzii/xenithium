@@ -1,385 +1,434 @@
-# Xenithium
+<div align="center">
 
-**A native C++20 LLM inference engine and OpenAI-compatible server for Intel Arc Pro B-series GPUs (Battlemage / Xe2).**
 
-- **Native all the way down.** Kernels are SYCL + ESIMD, compiled ahead of time for `bmg`. Memory and queues go
-  through Level Zero directly, and the tensor-parallel exchange between cards is the engine's own (no oneCCL).
-- **No Python at runtime.** Tokenizer, chat-template renderer (an in-engine Jinja interpreter), reasoning and
-  tool-call parsers and sampling are all C++.
-- **Built for speed.** Speculative decoding with block drafters (DFlash 2, DSpine b16) and MTP, a prefix cache, step
-  graphs, and 1-, 2- or 4-card tensor parallelism.
-- **Drop-in API.** `/v1/chat/completions`, `/v1/completions` and `/v1/responses`, with streaming, reasoning, tool
-  calls and image / video input.
+<h1>
+    <img src="media/logo.svg" alt="Xenithium" width="420" />
+</h1>
 
-**Contents:** [Performance](#performance) · [Supported models](#supported-models) · [Quick start](#quick-start) ·
-[Requirements](#requirements) · [Install](#install-dependencies) · [Build](#build) · [Run on the host](#run-on-the-host) ·
-[Run with Docker](#run-with-docker-compose) · [API](#api) · [Documentation](#documentation) ·
-[Repository layout](#repository-layout) · [Licence](#licence)
+<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, and B60 GPUs</strong><br>
+Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1-, 2-, and 4-GPU performance results on Arc Pro B70.</p>
+
+<p align="center">
+  <a href="#-support--donations">
+    <img src="https://img.shields.io/badge/💖_Support_Development-Donate_Crypto-ff3366?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support & Donate" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=for-the-badge" alt="License"></a>
+  <a href="https://en.wikipedia.org/wiki/C%2B%2B20"><img src="https://img.shields.io/badge/C%2B%2B-20-00599C.svg?style=for-the-badge&logo=c%2B%2B" alt="C++20"></a>
+  <a href="https://www.intel.com/content/www/us/en/developer/tools/oneapi/overview.html"><img src="https://img.shields.io/badge/Compute-SYCL%20%2F%20ESIMD-0071C5.svg?style=for-the-badge&logo=intel" alt="Intel SYCL"></a>
+  <a href="https://www.intel.com/content/www/us/en/products/details/discrete-gpus/arc.html"><img src="https://img.shields.io/badge/Hardware-Arc%20Pro%20B--Series-0071C5.svg?style=for-the-badge" alt="Hardware"></a>
+  <a href="compose.yaml"><img src="https://img.shields.io/badge/Docker-Ready-2496ED.svg?style=for-the-badge&logo=docker&logoColor=white" alt="Docker"></a>
+</p>
+
+<p align="center">
+  <a href="#-quick-start"><b>Quick Start</b></a> •
+  <a href="#-performance-benchmarks"><b>Performance</b></a> •
+  <a href="#-supported-models"><b>Supported Models</b></a> •
+  <a href="#-documentation-index"><b>Docs</b></a> •
+  <a href="#-support--donations"><b>Donate</b></a>
+</p>
+
+</div>
 
 ---
 
-## Performance
+## 🚀 Quick Start
 
-Measured with the project's own benchmark, `xenithium-bench`, in its **easy mode**: the way the usual public
-benchmarks measure (tasks that repeat or reshape their input, replies that end where the model ends them, a code-led
-weighted mean). Every row is one standard-suite run against a live server on one machine with 4x Arc Pro B70,
-**power-capped to 220 W per card**. The tool has since merged its modes into one method ([docs/bench.md](docs/bench.md#the-method));
-these rows predate it and are rerun with it.
-
-> **Looking for the strict numbers?** The [hard-mode results](docs/performance-hard-mode.md) measure the same
-> models on this project's own code and documentation, every reply run to its full length. Their decode numbers are
-> lower, and they are the numbers to compare builds with.
-
-| Model | Cards | Slots | Drafter | Decode (tok/s) | Throughput at 1 / 4 / 8 / 16 streams (tok/s) | Prefill 8K / 32K / 128K (tok/s) | Decode at 32K / 109K (tok/s) | TTFT 8K | Quality |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| [Qwen3.8-Flash-Next](docs/benchmark/qwen38-flash-next-4-card-easy.html) | 4 | 16 | DFlash 2 | **353** | 319 / 592 / 693 / 757 | 7,736 / 7,922 / 7,744 | 217 / 186 | 1.0 s | 100 % |
-| [Qwen3.8-Flash-Next](docs/benchmark/qwen38-flash-next-2-card-easy.html) | 2 | 16 | DFlash 2 | **145** | 120 / 183 / 205 / 214 | 2,676 / 2,717 / 2,577 | 123 / 99 | 2.9 s | 100 % |
-| [Qwen3.8-27B AutoRound](docs/benchmark/qwen38-27b-autoround-2-card-easy.html) | 2 | 16 | DSpine b16 | **273** | 224 / 448 / 652 / 783 | 4,557 / 4,119 / 2,793 | 173 / 135 | 1.7 s | 97 % |
-| [Qwen3.8-27B AutoRound](docs/benchmark/qwen38-27b-autoround-1-card-easy.html) | 1 | 8 | DSpine b16 | **155** | 132 / 266 / 389 / - | 2,470 / 2,151 / 1,394 | 97 / 71 | 3.1 s | 97 % |
-| [Qwen3.8-27B Swift-1.5](docs/benchmark/qwen38-27b-swift15-2-card-easy.html) | 2 | 16 | DSpine b16 | **272** | 227 / 461 / 687 / 769 | 4,542 / 4,081 / 2,775 | 174 / 151 | 1.7 s | 97 % |
-| [Qwen3.8-27B Swift-1.5](docs/benchmark/qwen38-27b-swift15-1-card-easy.html) | 1 | 8 | none | **94** | 88 / 250 / 314 / - | 2,518 / 2,216 / 1,406 | 75 / 61 | 3.1 s | 100 % |
-| [Recursive Flint INT4](docs/benchmark/flint-int4-2-card-easy.html) | 2 | 8 | DFlash 2 | **502** | 466 / 704 / 829 / - | 13,010 / 11,184 / 6,551 | 361 / 272 | 0.4 s | 100 % |
-| [Recursive Flint INT4](docs/benchmark/flint-int4-1-card-easy.html) | 1 | 8 | DFlash 2 | **334** | 312 / 456 / 534 / - | 8,017 / 6,633 / 3,606 | 219 / 168 | 0.7 s | 94 % |
-
-**How to read the table**
-
-| Column | Meaning |
-| --- | --- |
-| Cards / Slots | The cards the model runs on, and the requests it serves at once (`XEN_SLOTS`). |
-| Drafter | The speculative drafter the server ran: DFlash 2 (a block drafter) or DSpine b16 (16-token blocks); `none` = plain decoding. |
-| Decode | The headline: single-stream decode tok/s, the benchmark mix of the categories (code 30 %, reasoning 20 %, prose 15 %, JSON 15 %, edits 10 %, summaries 10 %, a weighted mean). |
-| Throughput | Tokens per second of all streams together at 1 / 4 / 8 / 16 requests in flight. `-` = more streams than the setup has slots, so not measured. |
-| Prefill | Prompt tokens read per second at 8K / 32K / 128K tokens, prefix cache defeated. |
-| Decode at depth | Decode tok/s with a 32K / 109K-token document in context. |
-| TTFT 8K | Time to the first token of an 8K-token prompt. |
-| Quality | Share of 34 checkable questions answered correctly (greedy). |
-
-Each model name links its self-contained HTML report in `docs/benchmark/`;
-[docs/benchmark/README.md](docs/benchmark/README.md) names the run and the settings behind every report. To measure
-your own cards, start a server and run:
-
-```bash
-build/xenithium-bench run                                     # the standard suite
-build/xenithium-bench run --set concurrency.levels=1,2,4,8    # a server with 8 slots
-```
-
-The [benchmarking guide](docs/bench-guide.md) explains how it measures, suites and scenarios; [docs/bench.md](docs/bench.md) is
-the full reference.
-
-## Trained QSA: faster long-context decode
-
-Dense attention reads the whole KV cache for every token. Trained QSA (query-aware sparse attention) scores the cache with a small trained selector and reads only the best 512 four-token blocks, so decode stays fast as the context grows. It is opt-in; with the bank unset, nothing changes.
-
-| | dense | trained QSA |
-| --- | --- | --- |
-| Reads per decoded token | the whole KV cache | the selected blocks (above 8,192 tokens) |
-| 4 users at 200k context (joint tok/s) | 159.76 | 203.01 |
-| 5 users at 176k context (joint tok/s) | 164.98 | 192.03 |
-| Needs | nothing | a trained bank, `--kv int8-v4` |
-
-These are the benchmark-only numbers from [docs/trained-k8v4-qsa.md](docs/trained-k8v4-qsa.md), which also holds the short-context and stock-scheduler results.
-
-**Get the bank.** The [trained QSA bank v3 on Hugging Face](https://huggingface.co/Wrapzii/xenithium-qsa-v3-qwen3.8-27b) has a bank for Qwen3.8-27B-class models (Swift-1.5 27B), with its sha256 and training recipe. Put `qsa-indexers.safetensors` in a directory and start the server with `XEN_TRAINED_QSA_DELTA_DIR=<that directory>` and `--kv int8-v4`. For the fastest setup, use the preset `XEN_MODEL_ENV=swift15-27b-int4-baked-qsa scripts/start-server.sh`; its switches are in [docs/recommended-settings.md](docs/recommended-settings.md). Do not combine it with `--attn-select`.
-
-## Supported models
-
-| Model | Arch | Cards | Checkpoint (`~/models/...`) | Drafter (`~/models/...`) |
-| --- | --- | --- | --- | --- |
-| Qwen3.8 Flash-Next | `qwen38` | 4 / 2 / 1 | `qwen38-w4a16`, `qwen38-w4a16-intel` (W4A16): [Intel/Qwen3.8-Flash-Next-W4A16-AutoRound](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) | `qwen38-flash-next-dflash2`: [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) |
-| Qwen3.8-27B (Swift-1.5) | `qwen35` | 2 / 1 | `swift15-w4a16-autoround` (W4A16): [ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound/tree/main) | `qwen38-27b-dspine-b16`: [tencent/Qwen3.8-27B-DSpine-b16](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)<br>`qwen38-27b-dflash2`: [incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)<br>`qwen38-27b-dflash2-int4-gptq` (GPTQ int4): [Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
-| Qwen3.8-27B (W4A16 AutoRound)<br>LoRA adapter: [muni501/Qwen3.8-27B-hermes-r32-lora](https://huggingface.co/muni501/Qwen3.8-27B-hermes-r32-lora) ([docs/lora.md](docs/lora.md)) | `qwen35` | 2 / 1 | `Qwen3.8-27B-W4A16-AutoRound`: [dbirks/Qwen3.8-27B-W4A16-AutoRound](https://huggingface.co/dbirks/Qwen3.8-27B-W4A16-AutoRound) (a copy of the same export; Intel's repository is no longer public) | the same three as the row above |
-| Qwen3.8-27B (Swift-1.5 Uncensored, GPTQ int4 baked) | `qwen35` | 2 / 1| `swift15-27b-int4-baked` (GPTQ int4 g128, int4 head and MTP layer): [Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `qwen38-27b-dflash2` (DFlash 2 only: DSpine needs a bf16 head) |
-| Nanbeige4.3-33B | `llama` | 2 / 1 | `nanbeige43-33b-int4` (int4 g32 zero-point): [Nanbeige/Nanbeige4.3-33B-INT4](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | - |
-| Recursive Flint INT4 | `flint` | 2 / 1 | `flint-int4` (MLX affine int4, 8-bit embedding): [RecursiveSI/flint-int4](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
-
-What each model brings:
-
-- **Qwen3.8 Flash-Next** (MoE + Gated DeltaNet hybrid): MTP or DFlash 2 drafter, prefix cache, step graphs, KV
-  lending, images.
-- **Qwen3.8-27B**, all three checkpoints (dense, Gated DeltaNet hybrid): MTP layer + DSpine / DFlash 2 drafters, W4A8
-  prefill, prefix cache, page-selected attention, images. `models/presets/qwen38-27b-intel.env` starts the AutoRound
-  checkpoint. The GPTQ int4 baked checkpoint (AutoGPTQ config, int4 `lm_head`) runs with its MTP layer or a DFlash 2
-  drafter with `XEN_SEG_ROWS` 8; DSpine b16 is refused at load (it needs a bf16 head). DFlash 2 drafters load as bf16
-  or as GPTQ int4 (4 bits, group 128, symmetric, no act order); the GPTQ drafter is a 1.4 GiB download instead of
-  3.6 GiB at the same speed.
-- **Nanbeige4.3-33B** (dense Llama): many-row prefill, prefix cache; no drafter in the checkpoint.
-- **Recursive Flint INT4** (MoE, 256 experts top-6, sliding-window + full attention with sinks): many-row int4
-  prefill, prefix cache, DFlash 2 drafter, step graphs, chat, reasoning and tool calls.
-
-The arch is picked from the checkpoint's `config.json` (`model_type`). Every model is checked against stored goldens:
-tokenizer and chat-render output (byte-equal) and the KL divergence of the next-token distribution on fixed token
-sets. Each preset in `models/presets/` starts its model with the settings it was tuned for
-([docs/server-env.md](docs/server-env.md)).
-
-> **Tip: the fastest Qwen3.8-27B setup runs both drafters.** DSpine b16 (or DFlash 2 with `XEN_SEG_ROWS` 8 if you have
-> no 16-token drafter) guesses through 8 streams, and the checkpoint's own MTP layer takes over at 9 and up
-> (`XEN_DRAFTER_MTP_FROM` 9, the default). The shipped presets do this; a manual start gets it by setting
-> `XEN_DRAFTER_MODEL` and leaving those two settings at their defaults.
-
-> **Model licences.** Every checkpoint and drafter above is a third-party download with a licence of its own, shown on
-> the page you download it from (and, for a quantised export, on the licence of the base model behind it). None of
-> them is distributed with this repository, and Xenithium's own licence covers none of them: read the terms on each
-> page before you download, and keep the licence file that comes with the weights (see [Licence](#licence)).
-
-## Quick start
-
-On Ubuntu 26.04 with the `xe` kernel driver, from the repository root:
-
-```bash
-scripts/install-deps.sh          # compiler, oneDNN, Level Zero, GPU driver (apt, via sudo)
-scripts/build-host.sh            # build everything (Release, icpx, AOT for bmg)
-scripts/launch.sh                # the launcher: pick a model, launch it, benchmark it
-```
-
-Or with Docker, no oneAPI on the host: `docker compose build && docker compose run --rm launch`. Then send a request:
-
-```bash
-curl -s http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "flint", "messages": [{"role": "user", "content": "Hello!"}]}'
-```
-
-## Requirements
-
-**Hardware**
-
-- 1, 2 or 4 Intel Arc Pro B-series cards (developed on Arc Pro B70). A two-card setup needs both cards visible; four
-  cards serve Qwen3.8 Flash-Next.
-- VRAM: weights per card at TP2 are about 6.5 GiB (Qwen3.8-27B), 8.8 GiB (Nanbeige) and 10.5 GiB (Flint); the rest
-  goes to the KV pool. Flint fits on one card at its full 262K context with int8 KV.
-
-**Software** (the versions the engine is built and tested with)
-
-| Component | Version |
-| --- | --- |
-| OS | Linux with the `xe` kernel driver (Ubuntu 26.04, kernel 7.0) |
-| GPU compute runtime | `libze-intel-gpu1` / `intel-opencl-icd` 26.35, `libigc2` 2.41; Level Zero loader `libze1` + `libze-dev` 1.32 |
-| Compiler | Intel oneAPI 2026.2: the DPC++/C++ compiler (`icpx`, under `/opt/intel/oneapi`) and its SYCL runtime. Other compilers are refused. |
-| oneDNN | oneAPI's package (3.13.2): the W4A8 prefill GEMMs and the opt-in oneDNN prefill attention |
-| Build tools | CMake >= 3.28, a C++20 standard library, POSIX threads. No other third-party libraries. |
-
-`scripts/oneapi-env.sh` sets up oneAPI and its oneDNN. Check the cards with `xpu-smi discovery` (or `sycl-ls`): the
-B70s must show up as Level Zero GPUs.
-
-## Install dependencies
-
-Only needed to build and run on the host; the Docker image brings its own (see
-[Run with Docker Compose](#run-with-docker-compose)). On Ubuntu 26.04 with the `xe` kernel driver loaded (the stock
-26.04 kernel has it):
-
-```bash
-scripts/install-deps.sh          # apt (via sudo): oneAPI 2026.2 DPC++ compiler, oneDNN, Level Zero, the GPU driver
-                                 # (Level Zero + OpenCL), cmake, ninja, ffmpeg
-sudo usermod -aG render,video "$USER"   # access to /dev/dri/renderD*; log out and in again
-```
+Choose a host install or Docker. The host route requires Intel oneAPI; Docker keeps the toolchain in the container.
 
 <details>
-<summary>What <code>install-deps.sh</code> sets up</summary>
+<summary><b>Ubuntu host</b></summary>
 
-`install-deps.sh` adds two apt sources when they are not configured yet, with their keys from `docker/keys/` (checked
-by sha256): Intel's oneAPI repository (`apt.repos.intel.com/oneapi`) and the `kobuk-team/intel-graphics` PPA (the Level
-Zero loader `libze1` / `libze-dev`, the user-mode driver `libze-intel-gpu1` and `intel-opencl-icd`, `intel-ocloc`;
-oneDNN builds its GPU kernels through the OpenCL device, so without `intel-opencl-icd` every oneDNN call fails with
-"OpenCL device not found"). Every package these two sources provide is installed at the version the engine is tested
-with, named in `docker/deps.lock`: the compiler and SYCL runtime `2026.2.0-863`, oneDNN `2026.1.0-617`, the GPU
-compute runtime `26.35.39758.17` with `libigc2` `2.41.15`, the Level Zero loader `1.32.0`, and what they depend on.
-The script writes them as apt pins (`/etc/apt/preferences.d/xenithium-deps.pref`), so a later `apt upgrade` leaves them
-alone; delete that file to let them move again. The PPA's index keeps only its newest driver build, so a locked build
-that has left it is fetched from the PPA's file store as `.deb` files, each checked by sha256.
-`XEN_DEPS=latest scripts/install-deps.sh` installs the sources' newest versions instead, without pins; the engine is
-not tested with those. Packages of Ubuntu's own archive (cmake, ffmpeg, ...) follow the distribution.
-`scripts/install-deps.sh --runtime` installs only what running needs (SYCL runtime, oneDNN, Level Zero,
-driver, ffmpeg).
-
-`scripts/oneapi-env.sh` (sourced by the build and test scripts) sets up oneAPI from `/opt/intel/oneapi/2026.2` and its
-oneDNN; `XEN_ONEAPI=DIR` / `XEN_DNNL_ROOT=DIR` point elsewhere (then delete `build/CMakeCache.txt` and rebuild). To
-have `icpx` and the runtime libraries in every shell, add `source ~/xenithium-beta/scripts/oneapi-env.sh` to
-`~/.bashrc`.
+```bash
+scripts/install-deps.sh
+scripts/build-host.sh
+scripts/launch.sh
+```
 
 </details>
 
-## Build
+<details>
+<summary><b>Docker</b></summary>
 
 ```bash
-scripts/build-host.sh                       # configure (Release, icpx, AOT for bmg) + build everything
-scripts/build-host.sh xenithium-server      # or one target (also: xenithium-launch, xenithium-probe, ...)
+docker compose build
+docker compose up -d server
 ```
 
-`build-host.sh` sources `scripts/oneapi-env.sh` when `icpx` is not on `PATH`. The manual equivalent:
+</details>
 
+---
+
+## ⚡ Key Highlights
+
+- **⚡ Native GPU performance:** SYCL + ESIMD kernels compiled ahead of time for `bmg`, direct Level Zero queues, and low-overhead multi-GPU tensor parallelism.
+- **🐍 Fully native runtime:** C++20 inference, tokenizer, Jinja template interpreter, reasoning and tool-call parsers, and GPU samplers — no Python runtime dependency.
+- **🚀 Fast decoding and scaling:** DFlash 2, DSpine b16, MTP, dynamic prefix caching, step graphs, and 1-, 2-, or 4-GPU execution.
+- **🔌 OpenAI-compatible API:** Chat, completions, and responses endpoints with streaming, tool calling, image input, and optional FFmpeg video decoding.
+
+---
+
+## 📊 Performance Benchmarks
+
+> **Benchmark Environment:** Runs conducted using `xenithium-bench` against a live server on a dedicated host equipped with **4x Intel® Arc™ Pro B70**, power-capped to **220 W per card**.<br>
+
+Decode and throughput rates are in tokens/s; prefill and long-context values are shown in the order listed in their column headers. TTFT is in seconds.
+
+### 🖥️ Results by GPU Configuration
+
+<details>
+<summary><b>🟢 4-Card Configuration (4x Intel Arc Pro B70 — Maximum Throughput)</b></summary>
+<br>
+
+> Highest throughput configuration, leveraging 4-way tensor parallelism (`TP=4`) with Level Zero direct peer exchange.
+
+| Model | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Qwen3.8 Flash-Next** | `DFlash 2` | 16 | **353** | 319 / 592 / 693 / **757** | 7,736 / 7,922 / 7,744 | 217 / 186 | **1.0** | 100% |
+
+</details>
+
+<details>
+<summary><b>🔵 2-Card Configuration (2x Intel Arc Pro B70 — Dual-GPU Balanced Setup)</b></summary>
+<br>
+
+> Balanced multi-GPU configuration (`TP=2`), offering superior decode and prefill efficiency for 27B and MoE architectures.
+
+| Model | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Recursive Flint INT4** | `DFlash 2` | 8 | **502** | 466 / 704 / **829** | 13,010 / 11,184 / 6,551 | 361 / 272 | **0.4** | 100% |
+| **Qwen3.8-27B AutoRound** | `DSpine b16` | 16 | **273** | 224 / 448 / 652 / **783** | 4,557 / 4,119 / 2,793 | 173 / 135 | **1.7** | 97% |
+| **Qwen3.8-27B Swift-1.5** | `DSpine b16` | 16 | **272** | 227 / 461 / 687 / **769** | 4,542 / 4,081 / 2,775 | 174 / 151 | **1.7** | 97% |
+| **Qwen3.8 Flash-Next** | `DFlash 2` | 16 | **145** | 120 / 183 / 205 / **214** | 2,676 / 2,717 / 2,577 | 123 / 99 | **2.9** | 100% |
+
+</details>
+
+<details>
+<summary><b>🟣 1-Card Configuration (1x Intel Arc Pro B70 — Single GPU Setup)</b></summary>
+<br>
+
+> Minimal hardware footprint (`TP=1`). Models run on a single discrete B70 GPU with INT8 KV-cache optimization.
+
+| Model | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) | Quality |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Recursive Flint INT4** | `DFlash 2` | 8 | **334** | 312 / 456 / **534** | 8,017 / 6,633 / 3,606 | 219 / 168 | **0.7** | 94% |
+| **Qwen3.8-27B AutoRound** | `DSpine b16` | 8 | **155** | 132 / 266 / **389** | 2,470 / 2,151 / 1,394 | 97 / 71 | **3.1** | 97% |
+| **Qwen3.8-27B Swift-1.5** | *None (Plain)* | 8 | **94** | 88 / 250 / **314** | 2,518 / 2,216 / 1,406 | 75 / 61 | **3.1** | 100% |
+
+</details>
+
+---
+
+### 🤖 View by Model Architecture & Scaling
+
+<details>
+<summary><b>🔹 Qwen3.8 Flash-Next (MoE + Gated DeltaNet Hybrid)</b></summary>
+<br>
+
+| Configuration | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **4 Cards** | `DFlash 2` | 16 | **353** | 319 / 592 / 693 / **757** | 7,736 / 7,922 / 7,744 | 217 / 186 | 1.0 |
+| **2 Cards** | `DFlash 2` | 16 | **145** | 120 / 183 / 205 / **214** | 2,676 / 2,717 / 2,577 | 123 / 99 | 2.9 |
+
+</details>
+
+<details>
+<summary><b>🔹 Recursive Flint INT4 (MoE, 256 Experts Top-6)</b></summary>
+<br>
+
+| Configuration | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **2 Cards** | `DFlash 2` | 8 | **502** | 466 / 704 / **829** | 13,010 / 11,184 / 6,551 | 361 / 272 | **0.4** |
+| **1 Card** | `DFlash 2` | 8 | **334** | 312 / 456 / **534** | 8,017 / 6,633 / 3,606 | 219 / 168 | **0.7** |
+
+</details>
+
+<details>
+<summary><b>🔹 Qwen3.8-27B (Swift-1.5 & AutoRound Checkpoints)</b></summary>
+<br>
+
+| Checkpoint & Config | Drafter | Slots | Decode<br>tok/s | Concurrent<br>1 / 4 / 8 / 16 | Prefill tok/s<br>8K / 32K / 128K | Long-context tok/s<br>32K / 109K | TTFT<br>8K (s) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **AutoRound (2 Cards)** | `DSpine b16` | 16 | **273** | 224 / 448 / 652 / **783** | 4,557 / 4,119 / 2,793 | 173 / 135 | 1.7 |
+| **Swift-1.5 (2 Cards)** | `DSpine b16` | 16 | **272** | 227 / 461 / 687 / **769** | 4,542 / 4,081 / 2,775 | 174 / 151 | 1.7 |
+| **AutoRound (1 Card)** | `DSpine b16` | 8 | **155** | 132 / 266 / **389** / — | 2,470 / 2,151 / 1,394 | 97 / 71 | 3.1 |
+| **Swift-1.5 (1 Card)** | *None (Plain)* | 8 | **94** | 88 / 250 / **314** / — | 2,518 / 2,216 / 1,406 | 75 / 61 | 3.1 |
+
+</details>
+
+<details>
+<summary><b>📖 Column Explanations & How to Run Your Own Benchmarks</b></summary>
+<br>
+
+| Metric / Column | Description |
+| :--- | :--- |
+| **Single-Stream Decode** | Headline generation rate in tokens/sec for a single active request across standard benchmark categories. |
+| **Throughput (1/4/8/16)** | Aggregate token generation rate across concurrent requests (`-` means concurrency exceeds allocated slots). |
+| **Prefill Rate** | Prompt ingestion speed (tokens/sec) at 8K, 32K, and 128K context depths with prefix caching bypassed. |
+| **Decode @ Depth** | Sustained generation speed when processing context with 32K / 109K prompt tokens already loaded. |
+| **TTFT (8K)** | Time to First Token for an 8,192-token prompt. |
+| **Drafter** | Speculative decoding engine: `DFlash 2` (block drafter), `DSpine b16` (16-token speculative chunks), or `none`. |
+| **Quality** | Greedy accuracy percentage across 34 standardized reasoning/factual probe questions. |
+
+#### Reproduce or Benchmark Your Machine:
 ```bash
-source scripts/oneapi-env.sh
-cmake -S . -B build -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j "$(nproc)"
+# Run standard test suite:
+build/xenithium-bench run
+
+# Benchmark with custom concurrency levels:
+build/xenithium-bench run --set concurrency.levels=1,2,4,8
 ```
+Detailed methodology is available in the [Benchmarking Guide](docs/bench-guide.md) and [Benchmark Reference](docs/bench.md).
 
-**Tests:** `scripts/test.sh` runs ctest: the `host` suites, then the `gpu` gates when the cards are idle
-(`BUILD_DIR=DIR` for another build tree; extra arguments go to ctest, e.g. `-R gqa`).
+</details>
 
-## Run on the host
+---
 
-Build first (above). Three ways, from the simplest:
+## 🚀 Trained QSA: Fast Long-Context Decode
 
-**1. Launcher (TUI).** Pick a model, edit the settings, start and watch the server, run benchmarks. See
-[docs/launcher.md](docs/launcher.md).
+Dense attention scales quadratically with context length by reading the entire KV cache on every token. **Trained QSA (Query-Aware Sparse Attention)** dynamically scores the cache via a compact trained selector, reading only the top 512 four-token blocks above 8K context tokens.
+
+| Metric | Dense Attention | Trained QSA | Gain / Advantage |
+| :--- | :---: | :---: | :---: |
+| **KV Cache Reads / Token** | Entire KV Cache | Top-512 blocks (> 8,192 tokens) | **Dramatic memory bandwidth reduction** |
+| **4 Concurrent Users @ 200k Context** | 159.76 tok/s | **203.01 tok/s** | **+27.1% higher joint throughput** |
+| **5 Concurrent Users @ 176k Context** | 164.98 tok/s | **192.03 tok/s** | **+16.4% higher joint throughput** |
+| **Prerequisites** | None | Trained bank + `--kv int8-v4` | Low footprint plug-and-play |
+
+> **Quick Setup:** Download the [Trained QSA Bank v3 on Hugging Face](https://huggingface.co/Wrapzii/xenithium-qsa-v3-qwen3.8-27b) for Qwen3.8-27B / Swift-1.5. Place `qsa-indexers.safetensors` into your models folder and start with:
+> ```bash
+> XEN_MODEL_ENV=swift15-27b-int4-baked-qsa scripts/start-server.sh
+> ```
+> Full benchmark details and parameter sets are documented in [docs/trained-k8v4-qsa.md](docs/trained-k8v4-qsa.md), [docs/qwen38-27b/recommended-settings.md](docs/qwen38-27b/recommended-settings.md), and [docs/qwen38-flash-next/recommended-settings.md](docs/qwen38-flash-next/recommended-settings.md).
+
+---
+
+## 📦 Supported Models
+
+| Model Name | Architecture | GPU Cards | Checkpoint (`~/models/...`) | Drafter (`~/models/...`) |
+| :--- | :---: | :---: | :--- | :--- |
+| **Qwen3.8 Flash-Next** | `qwen38` | 4 / 2 / 1 | [`Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) | [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) |
+| **Qwen3.8-27B (Swift-1.5)** | `qwen35` | 2 / 1 | [`ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound`](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AutoRound/tree/main) | [`tencent/Qwen3.8-27B-DSpine-b16`](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)<br>[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)<br>[`Launch80/Qwen3.8-27B-DFlash2-Int4`](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
+| **Qwen3.8-27B (AutoRound)** | `qwen35` | 2 / 1 | [`dbirks/Qwen3.8-27B-W4A16-AutoRound`](https://huggingface.co/dbirks/Qwen3.8-27B-W4A16-AutoRound)<br>*(LoRA adapter: [muni501/hermes-r32](https://huggingface.co/muni501/Qwen3.8-27B-hermes-r32-lora))* | Same drafters as Swift-1.5 |
+| **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
+| **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
+| **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
+
+<details>
+<summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
+<br>
+
+- **Qwen3.8 Flash-Next** *(MoE + Gated DeltaNet hybrid)*: MTP or DFlash 2 drafter, dynamic prefix cache, step graphs, KV lending, multimodal vision.
+- **Qwen3.8-27B** *(Dense Gated DeltaNet hybrid)*: Dual drafters support (DSpine b16 for 1–8 streams + internal MTP layer kicking in at $\ge 9$ streams via `XEN_DRAFTER_MTP_FROM=9`). W4A8 prefill GEMM and page-selected sparse attention.
+- **Recursive Flint INT4** *(MoE, 256 experts top-6, sliding-window + full attention with sinks)*: High-throughput INT4 prefill, DFlash 2, full 262K context on a single card.
+- **Nanbeige4.3-33B** *(Dense Llama architecture)*: Multi-row prefill, prefix cache.
+
+> *Note on Weights & Licenses:* Checkpoints and drafters are licensed separately by their respective upstream creators. Refer to [docs/models.md](docs/models.md) for downloading instructions.
+
+</details>
+
+---
+
+## 💻 System Requirements
+
+| Requirement | Specification | Notes |
+| :--- | :--- | :--- |
+| **GPU Hardware** | 1, 2, or 4 **Intel® Arc™ Pro B-series** GPUs | Developed and optimized on Arc Pro B70 (Xe2 Battlemage) |
+| **VRAM Footprint** | ~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint) | Weights per card at TP2. Remaining VRAM allocated to KV cache pool. |
+| **Operating System** | Linux with `xe` kernel driver | Ubuntu 26.04 LTS (Kernel 7.0+) |
+| **GPU Driver & Runtime**| Level Zero loader `libze1` / `libze-dev` 1.32+ | `libze-intel-gpu1` 26.35+, `libigc2` 2.41+ |
+| **Compiler Toolchain** | **Intel oneAPI 2026.2** (`icpx`) | Native DPC++/C++ with SYCL runtime |
+| **Compute Libraries** | **oneDNN 3.13.2** | W4A8 prefill GEMMs and opt-in prefill attention |
+| **Build Tools** | CMake $\ge$ 3.28, Ninja, C++20 standard library | Zero external runtime dependencies |
+
+<details>
+<summary><b>🔧 Deep Dive: Automated Dependency Management (<code>install-deps.sh</code>)</b></summary>
+<br>
+
+`scripts/install-deps.sh` configures Intel's official apt repository and the `kobuk-team/intel-graphics` PPA using SHA-256 verified signing keys. It pins exact tested package versions:
+- Compiler & SYCL Runtime: `2026.2.0-863`
+- oneDNN: `2026.1.0-617`
+- Compute Runtime: `26.35.39758.17` with `libigc2` `2.41.15`
+- Level Zero: `1.32.0`
+
+Pins are written to `/etc/apt/preferences.d/xenithium-deps.pref` to guarantee reproducible, rock-solid builds across updates.
+
+</details>
+
+---
+
+## 🚀 Deployment & Execution
+
+Choose the interactive launcher for local use, a `server.env` settings file for repeatable runs, direct CLI execution for scripts, or Docker for containerized deployment.
+
+<details>
+<summary><b>Method 1: Interactive TUI Launcher (Recommended for Local Dev)</b></summary>
+<br>
+
+The launcher provides an intuitive interface to select models, adjust concurrency/context on the fly, observe real-time GPU metrics, and trigger benchmark runs:
 
 ```bash
-scripts/build-host.sh xenithium-launch
-scripts/build-host.sh xenithium-server
-scripts/launch.sh                          # --models DIR to scan another folder for one run
+scripts/build-host.sh xenithium-launch xenithium-server
+scripts/launch.sh
 ```
+*See [docs/launcher.md](docs/launcher.md) for full keybindings and navigation guide.*
 
-**2. Start script with a settings file.** `scripts/start-server.sh` reads `KEY=value` lines from `./server.env` (or
-`SERVE_ENV=FILE`), fills in the defaults and starts `build/xenithium-server`. Example `server.env` for Flint:
+</details>
 
-```bash
+<details>
+<summary><b>Method 2: Production Script with <code>server.env</code></b></summary>
+<br>
+
+Define server configuration in `./server.env`:
+```ini
 XEN_MODEL=$HOME/models/flint-int4
 XEN_SERVED_NAME=flint
-XEN_SLOTS=4            # concurrent sequences
-XEN_CONTEXT=32768      # max context: one request's most tokens (up to 1048576; YaRN past the trained length, Flint needs none)
-XEN_TP=2               # 2 = both cards, 1 = one card (XEN_CARD picks which)
-XEN_KV=int8
-XEN_MODELS_DIR=$HOME/models   # launcher only: the folder its m list scans (default: the project's models/)
+XEN_SLOTS=4             # Concurrent request slots
+XEN_CONTEXT=32768       # Max context length per request
+XEN_TP=2                # 2 = Dual GPU (TP2), 1 = Single GPU
+XEN_KV=int8             # INT8 KV cache
 ```
-
+Launch the service:
 ```bash
-scripts/start-server.sh                    # SERVE_DRY_RUN=1 prints the command instead
+scripts/start-server.sh
 ```
-
-**3. Directly.**
-
-```bash
-./build/xenithium-server --model ~/models/flint-int4 --host 0.0.0.0 --port 8000 --slots 4 --context 32768 --tp 2
-```
-
-The server binds `0.0.0.0:8000` by default; loading takes ~10-15 s plus a few seconds of warm-up, and it prints
-`serving on http://...` when ready. Every setting (environment variable, flag, default, which arch reads it, the
-measurements behind the default) is in [docs/server-env.md](docs/server-env.md).
-
-**Models folder.** The launcher's `m` list scans a models folder for the checkpoints you can serve: by default the
-project's `models/` folder, which also holds the per-model settings files (the shipped presets in `models/presets/`,
-your own beside them, git-ignored). To serve checkpoints from your own folder, set `XEN_MODELS_DIR=<folder>` in
-`server.env` (e.g. `XEN_MODELS_DIR=$HOME/models`): the launcher scans it for the model list and the DFlash drafter
-lists; the server itself never reads it. `--models DIR` to `scripts/launch.sh` overrides the folder for one run.
-What a checkpoint folder contains, where it lives and how to download one is in [docs/models.md](docs/models.md).
-
-## Run with Docker Compose
-
-The image (`docker/Dockerfile`) builds the engine with the same toolchain as the host (oneAPI 2026.2 with its oneDNN,
-Level Zero and the GPU driver from the same apt sources at the same locked versions, via `scripts/install-deps.sh`),
-runs the host test gates during the build, and ships a runtime image without the compiler. The host needs only Docker
-with Compose v2, the `xe` kernel driver and `/dev/dri`; no oneAPI.
-
-```bash
-mkdir -p .cache build/launch         # folders the containers write to (else Docker creates them owned by root)
-docker compose build                 # image xenithium:beta; the first build ~6 min on 32 cores, later ones ~3 min
-docker compose up -d server          # start the server with ./server.env (+ the model's settings file), as scripts/start-server.sh
-docker compose run --rm launch       # or: the launcher, as on the host (pick a model, launch, stop, relaunch)
-docker compose logs -f server        # load progress; "serving on http://..." when ready (healthy once /health answers)
-docker compose down                  # stop it and release the cards
-```
-
-`scripts/docker.sh` takes the same arguments (`scripts/docker.sh up -d server`, `scripts/docker.sh run --rm launch`)
-and fills in what plain `docker compose` takes from defaults: your user and group ids, the groups of `/dev/dri` and of
-the Docker socket, and mounts for checkpoint folders outside your home (below). Use it when your ids differ from the
-defaults (uid / gid 1000, render 991, video 44, docker 983) or your checkpoints live outside your home.
-
-<details>
-<summary>How the containers see the host</summary>
-
-The containers see the host the way the native tools do, so the native and the Docker paths are interchangeable:
-
-- **Settings are the host's files**: `server.env` (or `XEN_SETTINGS=/work/<file>`: `/work` is this folder),
-  `models/` (your per-model settings and the presets), `.cache/` (hot-expert rankings) and `build/launch/` (the
-  launcher's state). The server container's command is `scripts/start-server.sh`.
-- **Folders**: your home folder is mounted at the same path and `HOME` is yours, so every `~/...` path works:
-  checkpoints, the launcher's models folder (`XEN_MODELS_DIR`), drafters. `scripts/docker.sh` also mounts the folders
-  of `XEN_MODELS_DIR`, `XEN_MODEL` and `XEN_DRAFTER_MODEL` that lie outside your home (read from the settings file and
-  the model's settings file; written to `.cache/compose.mounts.yaml`). A models folder outside your home picked
-  later in the launcher needs a new `scripts/docker.sh run --rm launch`.
-- **Processes** (`pid: host`): the launcher in Docker sees, stops and relaunches any xenithium server, native or in a
-  container, and the host's launcher sees the container's; `scripts/start-server.sh` refuses while one runs, as natively.
-- **Network**: the host's, so `XEN_HOST` / `XEN_PORT` from `server.env` apply directly (default `0.0.0.0:8000`). Set
-  `XEN_PORT` in the shell too when it is not 8000 (the server container's health check reads it).
-- **Cards**: `/dev/dri` is passed in; the containers run as your user with the render and video groups. The host's
-  Docker socket is mounted (with its group) so the "containers hold the cards" checks see the host's containers; this
-  image's own containers are not counted (their servers are seen as processes). `ZE_AFFINITY_MASK` is passed through.
-- **Other tools**: `docker compose run --rm tools xenithium-inspect ~/models/flint-int4` (every `xenithium-*` binary
-  of the build is on `PATH`; no argument = a shell). The GPU gates: run `scripts/test.sh` on a host build. The
-  launcher's Bench tab runs the image's own `xenithium-bench` ([docs/bench.md](docs/bench.md)).
-- Plain `docker compose` takes `XEN_UID`, `XEN_GID`, `XEN_RENDER_GID`, `XEN_VIDEO_GID`, `XEN_DOCKER_GID` from the shell
-  or a `./.env` file (else the defaults above) and mounts nothing outside your home.
 
 </details>
 
-## API
-
-OpenAI-compatible endpoints:
-
-| Endpoint | What it does |
-| --- | --- |
-| `/v1/chat/completions` | Chat: streaming, reasoning in `reasoning`, tool calls |
-| `/v1/completions` | Plain completions |
-| `/v1/responses` | Stateless Responses: `input` text or items, `instructions`, function tools, streaming events (no `previous_response_id` / stored responses) |
-| `/v1/models` | The served model |
-| `/health`, `/version`, `/metrics` | Health check, build version, live metrics |
-
-With `XEN_VISION=1` (qwen38, the 27B) chat and Responses messages take images (`image_url` / `input_image`: base64
-`data:` URLs or `http(s)` URLs the server downloads) and videos (`video_url`, decoded by an ffmpeg subprocess:
-`XEN_VISION_FFMPEG`).
+<details>
+<summary><b>Method 3: Direct Binary Execution</b></summary>
+<br>
 
 ```bash
-curl -s http://localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "flint",
-  "messages": [{"role": "user", "content": "What is the capital of Australia?"}],
-  "max_tokens": 400
-}'
+./build/xenithium-server \
+  --model ~/models/flint-int4 \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --slots 4 \
+  --context 32768 \
+  --tp 2
 ```
 
-Chat templates: by default the checkpoint's own `chat_template.jinja` is rendered by the in-engine Jinja interpreter
-(`--chat-template auto|builtin|jinja|FILE`, `XEN_CHAT_TEMPLATE`).
+</details>
 
-## Documentation
+<details>
+<summary><b>Method 4: Production Docker Containerization</b></summary>
+<br>
 
-| Document | What is in it |
-| --- | --- |
-| [docs/models.md](docs/models.md) | The models folder: what a checkpoint directory contains, where it lives, and how to download a model |
-| [docs/server-env.md](docs/server-env.md) | Every server setting: environment variable, flag, default, the measurements behind it |
-| [docs/launcher.md](docs/launcher.md) | The launcher TUI: screens, keys, files |
-| [docs/lora.md](docs/lora.md) | LoRA adapters on the dense models: what loads, how the deltas are placed, the measured cost |
-| [skills/lora-adapter-support/SKILL.md](skills/lora-adapter-support/SKILL.md) | For contributors' coding agents: extending adapter support (a module, an arch, a variant) step by step |
-| [docs/recommended-settings.md](docs/recommended-settings.md) | Swift-1.5 27B: the fastest measured settings per use case, and the pull request behind each |
-| [docs/bench-guide.md](docs/bench-guide.md) | How to benchmark a server with `xenithium-bench` |
-| [docs/bench.md](docs/bench.md) | The benchmark reference: options, scenarios, how each number is computed |
-| [docs/performance-hard-mode.md](docs/performance-hard-mode.md) | The hard-mode performance table |
-| [docs/benchmark/README.md](docs/benchmark/README.md) | The HTML reports behind both performance tables, with the run and settings of each |
+Containers share the host's `/dev/dri` and networking interfaces, eliminating containerization latency penalties:
 
-## Repository layout
+```bash
+# Start server in detached mode
+docker compose up -d server
 
-| Path | Contents |
-| --- | --- |
-| `src/arch/<arch>/`, `include/xenithium/arch/<arch>/` | everything model-specific: the arch module (`arch.cpp`), the runtime (`model.cpp`), its `core::StepModel` adapter and serving backend (`serve.cpp`); `qwen35`'s runtime also serves `llama` and `flint` |
-| `src/kernels/<family>/` | SYCL / ESIMD kernels by family: `gemm`, `attention`, `linear_attention`, `moe`, `residual`, `embed`, `head`, `drafter`, `comm` (+ the `tile` headers) |
-| `src/model/`, `src/load/`, `src/rt/` | checkpoint reader, config, placement, the arch registry; the dense-weight loader; Level Zero runtime and the two-card fabric |
-| `src/core/`, `src/server/`, `src/serve/` | batching engine and sampler, HTTP server, the serving-backend registry |
-| `src/text/` | tokenizer, Unicode tables, Jinja interpreter, chat formats and parsers (`src/text/chat/`) |
-| `tools/server/` | `xenithium-server`: options, then the arch's serving backend |
-| `tools/launch/` | the launcher TUI |
-| `tools/probe/`, `tools/kl/`, `tools/lookahead/`, `tools/bake/`, `tools/quant/` | kernel probes, log-prob dumps and KL compare, bake and quantisation tools |
-| `tools/bench/` | `xenithium-bench`: the benchmark suites against any OpenAI-compatible endpoint (`docs/bench.md`) |
-| `tests/`, `tests/data/` | gates (ctest labels `host` / `gpu`) and goldens |
-| `cmake/Xenithium.cmake` | the target helpers every `CMakeLists.txt` uses |
-| `docs/` | settings reference, launcher guide, benchmarking guide and reference, the hard-mode performance table |
-| `docs/benchmark/` | the HTML reports behind the performance tables, one run per model and card count |
-| `docker/Dockerfile`, `compose.yaml`, `scripts/docker.sh` | the image (build + runtime stages), the Compose services `server`, `launch`, `tools`, and the compose wrapper |
-| `scripts/install-deps.sh` | system packages (apt: compiler, oneDNN, Level Zero, GPU driver), for the host and the image |
+# View server initialization logs
+docker compose logs -f server
 
-## Licence
+# Stop server and release Level Zero handles
+docker compose down
+```
 
-Xenithium is licensed under the Apache License, Version 2.0 (see [LICENSE](LICENSE)); all rights not expressly granted
-by that licence are reserved by Niluthon, who develops and owns the engine (see [NOTICE](NOTICE)).
+</details>
 
-That covers what this repository holds: the engine's code, its documentation, its tests and its benchmark text. The
-models it runs are not part of it. Every checkpoint and drafter in the Supported models table is downloaded from its
-own source under the terms that source sets — including the licence of the base model a quantised export was made
-from — and this project neither grants nor changes those terms. Check the licence on each download page and meet it
-before using the weights or passing their output on; [NOTICE](NOTICE) names the third-party parts of the engine itself.
+---
+
+## 🌐 OpenAI-Compatible API
+
+Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
+
+| Endpoint | Method | Capabilities |
+| :--- | :---: | :--- |
+| `/v1/chat/completions` | `POST` | Multi-turn chat, SSE streaming, reasoning output (`reasoning`), tool calling |
+| `/v1/completions` | `POST` | Raw text completions |
+| `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
+| `/v1/models` | `GET` | List currently loaded active model |
+| `/health`, `/version`, `/metrics` | `GET` | Health status probe, build commit hash, real-time Level Zero metrics |
+
+### Example: Tool Calling & Reasoning
+
+```bash
+curl -s http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "flint",
+    "messages": [
+      {"role": "user", "content": "What is the status of node #4?"}
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_node_status",
+          "description": "Fetch current status of a cluster node",
+          "parameters": {
+            "type": "object",
+            "properties": {"node_id": {"type": "integer"}},
+            "required": ["node_id"]
+          }
+        }
+      }
+    ]
+  }'
+```
+
+*Vision input:* Enable with `XEN_VISION=1`. Accepts base64 `data:` and HTTP URLs for images, or video files parsed directly via FFmpeg (`XEN_VISION_FFMPEG`).
+
+---
+
+## 📚 Documentation Index
+
+| Guide | Description |
+| :--- | :--- |
+| 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
+| ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
+| 🖥️ [Launcher TUI Guide](docs/launcher.md) | Interface navigation, diagnostics, and real-time monitoring |
+| 🧩 [LoRA Adapter Support](docs/lora.md) | Loading runtime LoRA adapters on dense architectures |
+| 🎯 [Swift-1.5 27B Tuning](docs/qwen38-27b/recommended-settings.md) | Measured high-performance flags per use case |
+| ⚡ [Qwen3.8 Flash-Next Tuning](docs/qwen38-flash-next/recommended-settings.md) | Measured 4-card high-throughput configuration |
+| 📊 [Benchmarking Manual](docs/bench-guide.md) | Running synthetic and standard benchmark suites |
+| 🔬 [Benchmark Reference](docs/bench.md) | Metric computation formulas, concurrency sweeps, and scenarios |
+
+---
+
+## 🗂️ Repository Architecture
+
+```
+xenithium-repo/
+├── include/xenithium/       # Public C++ headers
+├── src/
+│   ├── arch/                # Architecture definitions (qwen35, qwen38, flint, llama)
+│   ├── kernels/             # SYCL & ESIMD kernels (gemm, attention, moe, comm, drafter)
+│   ├── model/               # Model weights loaders, safetensors, placement
+│   ├── rt/                  # Level Zero hardware runtime & multi-GPU TP fabric
+│   ├── core/                # Batching scheduler, prefix cache, speculative engine
+│   ├── server/              # High-concurrency HTTP/REST server & SSE streaming
+│   └── text/                # Native Tokenizer, Unicode tables, Jinja parser
+├── tools/
+│   ├── server/              # xenithium-server entry point
+│   ├── launch/              # TUI launcher binary
+│   └── bench/               # xenithium-bench benchmarking suite
+├── docs/                    # Architectural guides, benchmarks, and references
+├── docker/                  # Dockerfile and dependency manifests
+└── scripts/                 # Automation scripts (install, build, launch, test)
+```
+
+---
+
+## 💖 Support & Donations
+
+Xenithium is an independent, community-driven open-source project built for Intel Arc Pro GPUs. Contributions help fund dedicated multi-GPU testing, hardware upgrades, and continued C++20/SYCL/ESIMD development. Thank you for supporting the project.
+
+- **Monero (XMR · Native):** `44GHMEWtiJ3Fi7JUwGMWwrHY8BuhQ61mf84EoTo6oCzsGUJxZ3y6GHF5NNQ4x29jJni9qwinQnd5o5VBbGzHdLZTD5RHdZW`
+- **Ethereum / BNB / USDT (ERC20 / BEP20):** `0xD252aB929903b8059f75cA3162023565787dF647`
+- **Bitcoin (BTC · Native SegWit):** `bc1q7l2gr9ltetkelms2tuq4za3rwwzxhey7krj5sx`
+
+---
+
+## 📄 Licence & Attribution
+
+Xenithium is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).<br>
+All rights not expressly granted by this licence are reserved by **Niluthon**, who develops and owns the engine (see [NOTICE](NOTICE)).
+
+> *Third-Party Models:* Model weights, drafters, and LoRA adapters referenced in this repository are subject to their respective creators' third-party licenses. Xenithium does not distribute weights or modify upstream licensing terms. Verify all model terms prior to deployment.

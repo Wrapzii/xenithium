@@ -213,6 +213,23 @@ void test_catalog(const std::string &root) {
            "kv_delta_text: a value's pool against the current one");
   }
   Values dv = defaults_of(cat);
+  {  // the prefix cache's policy settings and placement log wait for the cache; the tool call log applies everywhere
+    Values pc_on = dv, pc_off = dv;
+    pc_on["XEN_PREFIX_CACHE"] = "1", pc_off["XEN_PREFIX_CACHE"] = "0";
+    bool waits = true;
+    for (const char *k : {"XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE", "XEN_PC_FORK_UNSHARED", "XEN_PC_LCP_LOG"}) {
+      const Spec *x = cat.find(k);
+      waits = waits && x && x->known && x->in_docs && unused_reason(*x, "qwen35", pc_on).empty() && !unused_reason(*x, "qwen35", pc_off).empty();
+    }
+    expect(waits, "XEN_PC_*: known, documented; shown only with the prefix cache on");
+    const Spec *ml = cat.find("XEN_PC_MARK_LAST"), *sr = cat.find("XEN_PC_SLOT_RESERVE"), *fu = cat.find("XEN_PC_FORK_UNSHARED"), *lcp = cat.find("XEN_PC_LCP_LOG");
+    expect(ml && sr && fu && lcp && !ml->diag && ml->def == "1" && ml->flag == "--pc-mark-last" && !sr->diag && sr->def == "1" && sr->flag == "--pc-slot-reserve" &&
+               fu->diag && lcp->diag,
+           "XEN_PC_MARK_LAST / XEN_PC_SLOT_RESERVE: server flags, on by default; XEN_PC_FORK_UNSHARED / XEN_PC_LCP_LOG: switches the server reads");
+    const Spec *tpl = cat.find("XEN_TOOL_PARSE_LOG");
+    expect(tpl && tpl->known && tpl->diag && tpl->in_docs && unused_reason(*tpl, "qwen38", dv).empty() && unused_reason(*tpl, "qwen35", dv).empty(),
+           "XEN_TOOL_PARSE_LOG: a documented diagnostic for every arch");
+  }
   const Spec *vocab = cat.find("XEN_DRAFT_VOCAB"), *aging = cat.find("XEN_QUEUE_AGING"), *reserve = cat.find("XEN_RESERVE");
   const Spec *prof = cat.find("XEN_PF_PROFILE"), *chunk = cat.find("XEN_PREFILL_CHUNK"), *slots = cat.find("XEN_SLOTS");
   expect(prof && unused_reason(*prof, "qwen38", dv).empty() && !unused_reason(*prof, "qwen35", dv).empty(), "XEN_PF_PROFILE is a qwen38-only switch");
@@ -313,7 +330,7 @@ void test_catalog(const std::string &root) {
     const char *const keys[] = {"XEN_TRAINED_QSA_DELTA_DIR", "XEN_TRAINED_QSA_TILED_SCORE", "XEN_TRAINED_QSA_POOL_FP16", "XEN_TRAINED_QSA_TREE",
                                 "XEN_QSA_XMX_SCORE", "XEN_QSA_GATHER", "XEN_QSA_RESIDENT_SNAPSHOTS", "XEN_QSA_RESIDENT_FORK_COPY",
                                 "XEN_TRAINED_QSA_DECODE_MIN_POS", "XEN_TRAINED_QSA_PREFILL_XMX", "XEN_TRAINED_QSA_PREFILL_MIN_POS",
-                                "XEN_TRAINED_QSA_STREAM_PROJECTION", "XEN_QSA_TRIAL_ROUTE_LOG"};
+                                "XEN_TRAINED_QSA_STREAM_PROJECTION", "XEN_QSA_TRIAL_ROUTE_LOG", "XEN_QSA_RESIDENT_KEEP", "XEN_QSA_TRACK_SHORT"};
     bool shape = true;
     for (const char *k : keys) {
       const Spec *x = cat.find(k);
@@ -342,6 +359,10 @@ void test_catalog(const std::string &root) {
                unused_reason(*xmx, "qwen35", fp16).empty() && fork && !unused_reason(*fork, "qwen35", b).empty() && unused_reason(*fork, "qwen35", snaps).empty() &&
                snap && unused_reason(*snap, "qwen35", b).empty(),
            "trained page selection: trees need tiled scoring, XMX FP16 summaries, the fork copy the snapshots");
+    const Spec *keep = cat.find("XEN_QSA_RESIDENT_KEEP"), *track = cat.find("XEN_QSA_TRACK_SHORT");
+    expect(keep && !unused_reason(*keep, "qwen35", b).empty() && unused_reason(*keep, "qwen35", snaps).empty() && check_value(*keep, "0", "qwen35", "").empty() &&
+               track && unused_reason(*track, "qwen35", b).empty() && display_value(*track, "") == "on (default)" && display_value(*keep, "0") == "off",
+           "trained page selection: keeping history after a cancel needs the snapshots; both default-on switches read as on when unset");
     expect(pfx && unused_reason(*pfx, "qwen35", b).empty() && !unused_reason(*pfx, "qwen35", pfsel).empty() && pfmin && !unused_reason(*pfmin, "qwen35", b).empty() &&
                unused_reason(*pfmin, "qwen35", pf).empty() && merged && !unused_reason(*merged, "qwen35", pf).empty() && check_value(*pfmin, "32768", "qwen35", "").empty() &&
                !check_value(*pfmin, "32769", "qwen35", "").empty() && !check_value(*pfmin, "1024", "qwen35", "").empty(),

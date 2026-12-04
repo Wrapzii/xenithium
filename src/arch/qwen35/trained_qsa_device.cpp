@@ -1,5 +1,6 @@
 #include <iterator>
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
+#include "xenithium/arch/qwen35/trained_qsa_accept.hpp"
 #include "xenithium/kernels/attention/trained_qsa_pages.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -17,8 +18,9 @@
 
 namespace xenithium::arch::qwen35::trained_qsa {
 namespace k = kernels;
+using namespace detail;  // History, index_blocks, publish_tail (trained_qsa_accept.hpp)
 namespace {
-constexpr int width=(heads+1)*dim, workers=32, pf_score_tile=64, pf_fa_min_rows=16;
+constexpr int width=(heads+1)*dim, pf_score_tile=64, pf_fa_min_rows=16;
 constexpr size_t allocation_bytes(size_t n) { return std::max(size_t(4096),n); }
 constexpr size_t align64(size_t n) { return (n+63)&~size_t(63); }
 // A kernel with 256 registers per item and 32-item sub-groups: the properties ride on the kernel object (the
@@ -43,14 +45,8 @@ struct ScratchLayout {
   size_t selection() const { return align64(score)+align64(nc)+2*align64(candidate); }
   size_t peak() const { return std::max(3*align64(proj),selection()); }
 };
-struct History {
-  float *tail, *pool, *staged, *closed, *query, *pf_raw;
-  sycl::half *pool16;
-  const float *norm, *rope;
-  int cap;
-};
-// Position-indexed text rotary table (cos then sin), equivalent to broadcast
-// text MRoPE. We cannot use stock QSA's fused BF16 prep: the trained bank
+// Position-indexed rotary table (cos then sin); rotate() composes a row's
+// M-RoPE from it, text rows being broadcast text MRoPE. We cannot use stock QSA's fused BF16 prep: the trained bank
 // rounds neither projected input nor normalized keys to BF16 and has a third norm.
 template<bool PfQuery=false>
 sycl::event norm_index(sycl::queue &q, const History &h, const std::array<float*,3> &x, float eps,
@@ -78,52 +74,10 @@ sycl::event norm_index(sycl::queue &q, const History &h, const std::array<float*
       float *out=(draft?h.staged:h.pf_raw)+size_t(r)*dim;
       for(int i=0;i<dim/workers;++i) out[lane+i*workers]=a[i];
     } else {
-      const float *rot=h.rope+size_t(tree_queries?k::seg_vpos(rec,stride,sr):sr.pos)*64;
-      const float aa=a[0], bb=a[1];
-      a[0]=aa*rot[lane]-bb*rot[lane+32];
-      a[1]=bb*rot[lane]+aa*rot[lane+32];
+      const int p=tree_queries?k::seg_vpos(rec,stride,sr):sr.pos;
+      rotate(h,draft?text_thw(h,sr.slot,p):row_thw(h,r,sr.slot,p),lane,a[0],a[1]);
       float *out=h.query+(size_t(r)*heads+head)*dim;
       for(int i=0;i<dim/workers;++i) out[lane+i*workers]=a[i];
-    }
-  });
-}
-sycl::event index_blocks(sycl::queue &q, const History &h, float eps, int rows, int slot, int pos,
-                         k::GqaStep step, int32_t *eligible, bool draft,uint32_t track=~uint32_t(0)) {
-  const auto *rec=step.pos;
-  const int stride=step.stride, seg_rows=step.seg_rows;
-  return q.parallel_for(sycl::nd_range<1>(size_t(rows)*workers,workers), [=](sycl::nd_item<1> it) {
-    const int r=it.get_group(0), lane=it.get_local_id(0);
-    const auto sr=draft?k::seg_row(rec,stride,seg_rows,r):k::SegRow{0,r,pos+r,slot};
-    // every row's block count, tracked or not: the selection runs over all rows and reads it as the row's bound
-    if (draft && lane==0) eligible[r]=(sr.pos+1)/4;
-    if(draft && !(track&(uint32_t(1)<<r))) return;
-    if (sr.pos%4!=3) return;
-    const int start=draft?rec[sr.seg*stride+k::kSegPos]:pos;
-    const float *tail=h.tail+size_t(sr.slot)*4*dim;
-    const float *raw=draft?h.staged:h.pf_raw;
-    float a[dim/workers], ss=0;
-    for(int i=0;i<dim/workers;++i) {
-      const int d=lane+i*workers;
-      float sum=0;
-      for(int t=sr.pos-3;t<=sr.pos;++t)
-        sum+=t>=start?raw[size_t(r+t-sr.pos)*dim+d]:tail[size_t(t%4)*dim+d];
-      a[i]=sum*.25f;
-      ss+=a[i]*a[i];
-    }
-    const float inv=sycl::rsqrt(sycl::reduce_over_group(it.get_group(),ss,sycl::plus<float>())/dim+eps);
-    for(int i=0;i<dim/workers;++i) a[i]=(a[i]*inv)*h.norm[2*dim+lane+i*workers];
-    const float *rot=h.rope+size_t(sr.pos-3)*64;
-    const float aa=a[0], bb=a[1];
-    a[0]=aa*rot[lane]-bb*rot[lane+32];
-    a[1]=bb*rot[lane]+aa*rot[lane+32];
-    const size_t at=(size_t(sr.slot)*(h.cap/4)+sr.pos/4)*dim;
-    for(int i=0;i<dim/workers;++i) {
-      const int d=lane+i*workers;
-      if(draft) h.closed[size_t(r)*dim+d]=a[i];
-      else {
-        if(h.pool) h.pool[at+d]=a[i];
-        if(h.pool16) h.pool16[at+d]=sycl::half(a[i]);
-      }
     }
   });
 }
@@ -221,6 +175,9 @@ struct Device::Impl {
     std::vector<BankLayer> layer;
     std::array<float*,3> x{};
     uint16_t *upload=nullptr;
+    int32_t *thw=nullptr,*delta=nullptr,*open=nullptr;  // History::thw rows staged by set_rows_thw, delta, open
+    int thw_rows=0;
+    const int32_t *thw_now=nullptr;  // the running prefill's rows, for its plan
     size_t allocated=0;
     k::QsaScratch sc{};
     int32_t *entries=nullptr,*counts=nullptr,*status=nullptr;
@@ -233,6 +190,7 @@ struct Device::Impl {
       k::gqa_bf16 *xmx_queries=nullptr,*xmx_keys=nullptr;
     } pf;
     int scored_rows=0;
+    History *banks_dev=nullptr;          // accept_many: the banks' records on the card (uploaded on first use; set_mrope runs before it)
   };
   Fabric &fab;
   std::vector<Card> cards;
@@ -297,7 +255,8 @@ size_t Device::bytes_per_rank(size_t layers,int hidden,int slots,int cap,int pf,
   if(subtile && !xmx_prefill) throw std::invalid_argument("prefill subtiles require serving XMX prefill");
   const size_t subtile_bytes=subtile?b(size_t((pf+39)/40)*pages):0;
   return subtile_bytes+prefill+layers*layer+weights+scratch+b(size_t(cap)*64)+b(size_t(pf)*dim)+b(size_t(st)*heads*dim)+
-      3*b(st)+b(size_t(st)*k::kTrainedQsaTopBlocks)+b(size_t(st)*k::kTrainedQsaPages)+b(size_t(st)*4);
+      3*b(st)+b(size_t(st)*k::kTrainedQsaTopBlocks)+b(size_t(st)*k::kTrainedQsaPages)+b(size_t(st)*4)+
+      b(size_t(pf)*3)+b(slots)+b(size_t(slots)*4);  // M-RoPE rows, deltas, open entries
 }
 Device::Device(Fabric &fab,std::span<const Layer> weights,int slots,int cap,int pf,int st,bool xmx_prefill) {
   const size_t planned=bytes_per_rank(weights.size(),weights.empty()?0:weights.front().hidden(),slots,cap,pf,st,xmx_prefill);
@@ -329,6 +288,11 @@ Device::Device(Fabric &fab,std::span<const Layer> weights,int slots,int cap,int 
     h.pf_raw=p_->alloc<float>(c,size_t(pf)*dim);
     auto *rt=p_->alloc<float>(c,rope.size()); h.rope=rt;
     q.memcpy(rt,rope.data(),rope.size()*sizeof(float)).wait_and_throw();
+    d.thw=p_->alloc<int32_t>(c,size_t(pf)*3);
+    d.delta=p_->alloc<int32_t>(c,slots); h.delta=d.delta;
+    d.open=p_->alloc<int32_t>(c,size_t(slots)*4); h.open=d.open;
+    q.fill(d.delta,int32_t(0),size_t(slots));
+    q.fill(d.open,int32_t(-1),size_t(slots)*4).wait_and_throw();
     d.layer.resize(weights.size());
     d.sc.nblk=p_->alloc<int32_t>(c,st);
     d.sc.sel=p_->alloc<int32_t>(c,size_t(st)*k::kTrainedQsaTopBlocks);
@@ -414,13 +378,7 @@ Device::Device(Fabric &fab,std::span<const Layer> weights,int slots,int cap,int 
   }
 }
 Device::~Device()=default;
-namespace {
-void publish_tail(sycl::queue &q,const History &h,int slot,int pos,int rows,const float *raw) {
-  const int end=pos+rows, from=std::max(pos,end-end%4), n=end-from;
-  if (n>0) q.memcpy(h.tail+(size_t(slot)*4+from%4)*dim,raw+size_t(from-pos)*dim,size_t(n)*dim*sizeof(float));
-}
-}
-k::GqaTrainedPrefill Device::prefill(int card,const k::gqa_bf16 *x,int rows,int slot,int pos,int bank_layer,int fa_rows) {
+k::GqaTrainedPrefill Device::prefill(int card,const k::gqa_bf16 *x,int rows,int slot,int pos,int bank_layer,int fa_rows,int thw_row0) {
   if(rows<1 || rows>p_->prefill_rows || slot<0 || slot>=p_->slots || pos<0 || pos>p_->cap-rows)
     throw std::invalid_argument("trained QSA layer3: invalid prefill slot/positions");
   auto &q=p_->fab.compute(card); auto &d=p_->cards.at(card);
@@ -429,11 +387,58 @@ k::GqaTrainedPrefill Device::prefill(int card,const k::gqa_bf16 *x,int rows,int 
     const auto w=p_->projection(d,l,q,bank_layer,i);
     k::pf_dense(q,rows,w,x,w.k,k::PfOut{d.x[i],nullptr,width});
   }
-  norm_index(q,l.h,d.x,p_->eps,rows,slot,pos,{},false);
-  index_blocks(q,l.h,p_->eps,rows,slot,pos,{},nullptr,false);
-  publish_tail(q,l.h,slot,pos,rows,l.h.pf_raw);
+  History h=l.h;
+  if(thw_row0>=0) {
+    if(thw_row0+rows>d.thw_rows) throw std::logic_error("trained QSA: the prefill's M-RoPE rows were not staged");
+    h.thw=d.thw+size_t(thw_row0)*3;
+  }
+  norm_index(q,h,d.x,p_->eps,rows,slot,pos,{},false);
+  index_blocks(q,h,p_->eps,rows,slot,pos,{},nullptr,false);
+  publish_tail(q,h,slot,pos,rows,h.pf_raw);
+  if(bank_layer+1==int(d.layer.size())) {
+    // after every bank read the old entry: the open block's first row, if this call wrote it. The banks' prefill calls
+    // run in layer order on this one in-order queue, so the last bank's write follows every bank's read.
+    const int end=pos+rows, first=end-end%4;
+    q.single_task([=] {
+      int32_t *o=h.open+size_t(slot)*4;
+      if(first==end) { o[0]=-1; return; }
+      if(first<pos) return;  // the block opened before this call; its entry stands
+      const Thw p=row_thw(h,first-pos,slot,first);
+      o[0]=first; o[1]=p.t; o[2]=p.h; o[3]=p.w;
+    });
+  }
   if(!fa_rows) return {};  // the default still builds only the decode history
-  return prefill_plan(card,rows,slot,pos,bank_layer,fa_rows,p_->subtile);
+  d.thw_now=h.thw;
+  auto plan=prefill_plan(card,rows,slot,pos,bank_layer,fa_rows,p_->subtile);
+  d.thw_now=nullptr;
+  return plan;
+}
+void Device::set_rows_thw(int card,const int32_t *thw,int rows) {
+  auto &d=p_->cards.at(card);
+  if(!thw) { d.thw_rows=0; return; }
+  if(rows<1 || rows>p_->prefill_rows) throw std::invalid_argument("trained QSA: invalid M-RoPE row count");
+  p_->fab.compute(card).memcpy(d.thw,thw,size_t(rows)*3*sizeof(int32_t)).wait_and_throw();
+  d.thw_rows=rows;
+}
+void Device::set_delta(int card,int slot,int delta) {
+  if(slot<0 || slot>=p_->slots) throw std::invalid_argument("trained QSA: invalid delta slot");
+  // Not waited: every reader of the delta (norm_index, index_blocks, the open-entry write, the accepts) is enqueued after
+  // it on this same in-order compute queue, as the projection uploads are. A reader on another queue must wait for it.
+  p_->fab.compute(card).fill(p_->cards.at(card).delta+slot,int32_t(delta),1);
+}
+void Device::clear_open(int slot) {
+  if(slot<0 || slot>=p_->slots) throw std::invalid_argument("trained QSA: invalid open-block slot");
+  // not waited, as set_delta: the entry's readers follow on the same in-order compute queue
+  for(int c=0;c<int(p_->cards.size());++c) p_->fab.compute(c).fill(p_->cards[c].open+size_t(slot)*4,int32_t(-1),4);
+}
+void Device::set_mrope(uint32_t hmask,uint32_t wmask) {
+  // At load (Model::set_vision): kernels capture a History by value at submission, so a launch already submitted keeps
+  // the old masks.
+  for(auto &c:p_->cards) {
+    // accept_many's device copy of the records is taken once, at the first batched accept
+    if(c.banks_dev) throw std::logic_error("trained QSA: set_mrope after the first batched accept; call it at load");
+    for(auto &l:c.layer) { l.h.hmask=hmask; l.h.wmask=wmask; }
+  }
 }
 k::GqaTrainedPrefill Device::prefill_plan(int card,int rows,int slot,int pos,int bank,int fa_rows,bool skip_subtiles) {
   auto &q=p_->fab.compute(card); auto &d=p_->cards.at(card);
@@ -455,11 +460,14 @@ k::GqaTrainedPrefill Device::prefill_plan(int card,int rows,int slot,int pos,int
   else k::qsa_trained_xmx_pack_k(q,l.h.pool+origin,(pos+rows)/4,w.xmx_keys);
   History h=l.h;
   h.query=w.query;
+  h.thw=d.thw_now;
   for(int q0=0;q0<rows;q0+=pf_score_tile) {
     const int n=std::min(pf_score_tile,rows-q0), start=pos+q0, bound=(start+n)/4;
     std::array<float*,3> projected=d.x;
     for(auto &p:projected) p+=size_t(q0)*width;
-    norm_index<true>(q,h,projected,p_->eps,n,slot,start,{},false);
+    History ht=h;
+    if(ht.thw) ht.thw+=size_t(q0)*3;
+    norm_index<true>(q,ht,projected,p_->eps,n,slot,start,{},false);
     k::qsa_trained_xmx_pack_q(q,w.query,n,w.xmx_queries);
     k::qsa_trained_xmx_score(q,w.xmx_queries,w.xmx_keys,n,start,bound,w.sc.score,p_->cap/4,w.sc.nblk);
     k::qsa_select(q,n,w.sc.score,p_->cap/4,w.sc.nblk,bound,w.sc);
@@ -705,32 +713,39 @@ void Device::accept(int slot,int pos,int row0,int keep,bool tree_batch,uint64_t 
     throw std::invalid_argument("trained QSA layer3: invalid accepted prefix");
   for(int c=0;c<int(p_->cards.size());++c) {
     auto &q=p_->fab.compute(c);
-    for (const auto &l:p_->cards[c].layer) {
-      const auto &h=l.h;
-      if(tree_batch) {
-        // Pack the accepted path (identity for chain segments in this
-        // batch); use the same closure/norm/rotary path as linear prefill.
-        q.parallel_for(sycl::range<1>(size_t(keep)*dim),[=](sycl::id<1> id) {
-          const size_t i=id[0];
-          h.pf_raw[i]=h.staged[(size_t(row0)+k::path_row(path,static_cast<int>(i/dim)))*dim+i%dim];
-        });
-        index_blocks(q,h,p_->eps,keep,slot,pos,{},nullptr,false);
-        publish_tail(q,h,slot,pos,keep,h.pf_raw);
-        continue;
-      }
-      publish_tail(q,h,slot,pos,keep,h.staged+size_t(row0)*dim);
-      const int blocks=(pos+keep)/4-pos/4;
-      if(blocks && h.pool16) {
-        const int i0=(pos/4)*4+3-pos;
-        auto *out=h.pool16+(size_t(slot)*(p_->cap/4)+pos/4)*dim;
-        const auto *src=h.closed+size_t(row0+i0)*dim;
-        q.parallel_for(sycl::range<1>(size_t(blocks)*dim),[=](sycl::id<1> idx) {
-          const size_t i=idx[0]; out[i]=sycl::half(src[(i/dim)*4*dim+i%dim]);
-        });
-      }
-      if(h.pool) for(int i=0;i<keep;++i) if ((pos+i)%4==3)
-        q.memcpy(h.pool+(size_t(slot)*(p_->cap/4)+(pos+i)/4)*dim,h.closed+size_t(row0+i)*dim,dim*sizeof(float));
+    // Tree: pack the accepted path (identity for chain segments in this batch) and close its blocks the way a
+    // linear prefill does; chain: the verify's closed rows (detail::accept_one, also the tests' reference).
+    for (const auto &l:p_->cards[c].layer) accept_one(q,l.h,p_->eps,slot,pos,row0,keep,tree_batch,path);
+  }
+}
+// XEN_ACCEPT_BATCH: accept() of every segment of a step, each card's 16 banks in one launch (chain) or
+// two (tree): detail::accept_many, the same state as the segments' accept() in order (tests/test_tqsa_accept.cpp). The
+// steps past kAcceptSegs segments (or a segment past kAcceptRows rows) take accept() per segment.
+void Device::accept_many(const AcceptSeg *segs,int n,bool tree_batch) {
+  if(n<1) return;
+  AcceptStep a;
+  if(!accept_step(segs,n,tree_batch,a)) {
+    for(int i=0;i<n;++i) accept(segs[i].slot,segs[i].pos,segs[i].row0,segs[i].keep,tree_batch,segs[i].path);
+    return;
+  }
+  for(int i=0;i<n;++i) {  // accept()'s checks, and distinct slots
+    const auto &g=segs[i];
+    if(g.slot<0 || g.slot>=p_->slots || g.keep<1 || g.pos<0 || g.pos>p_->cap-g.keep || g.row0<0 || g.row0>p_->step_rows-g.keep ||
+       (tree_batch && g.keep>p_->prefill_rows) || (g.path && (!tree_batch || g.keep>k::kTreeRows || g.row0+k::path_row(g.path,g.keep-1)>=p_->step_rows)))
+      throw std::invalid_argument("trained QSA layer3: invalid accepted prefix");
+    for(int j=0;j<i;++j) if(segs[j].slot==g.slot) throw std::invalid_argument("trained QSA layer3: a slot twice in one accept");
+  }
+  for(int c=0;c<int(p_->cards.size());++c) {
+    auto &q=p_->fab.compute(c);
+    auto &d=p_->cards[c];
+    const size_t L=d.layer.size();
+    if(!d.banks_dev) {  // the banks' History records on the card, once (fixed after construction and set_mrope)
+      std::vector<History> host(L);
+      for(size_t l=0;l<L;++l) host[l]=d.layer[l].h;
+      d.banks_dev=p_->alloc<History>(c,L);
+      q.memcpy(d.banks_dev,host.data(),L*sizeof(History)).wait_and_throw();
     }
+    detail::accept_many(q,d.banks_dev,static_cast<int>(L),p_->eps,a,tree_batch);
   }
 }
 Device::Selection Device::read_selection(int card,int row) {

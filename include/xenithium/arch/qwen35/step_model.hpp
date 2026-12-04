@@ -209,6 +209,8 @@ class StepModelAdapter final : public core::StepModel {
   }
   // the chat cut's snapshot from inside the call (Model:snap_arm / snap_take)
   bool snap_inside() const override { return m_.snap_inside(); }
+  bool prefix_tracked(int slot, int id) const override { return m_.prefix_tracked(slot, id); }
+  bool kv_fork_shares() const override { return m_.kv_fork_shares(); }
   void snap_arm(int slot, int64_t pos) override { m_.snap_arm(slot, pos); }
   int snap_take() override { return m_.snap_take(); }
 

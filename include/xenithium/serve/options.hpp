@@ -140,6 +140,10 @@ struct Options {
   double prefix_cache_gib = 8;
   int prefix_mark_min = 1024;
   int prefix_live = 0;
+  // the snapshot store's policy (core::BatchConfig::prefix_mark_last / prefix_slot_reserve): the resume point of a
+  // chat prompt is a mark, and each slot keeps the snapshot its next turn continues from; 0 = the plain LRU store
+  int pc_mark_last = 1;
+  int pc_slot_reserve = 1;
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

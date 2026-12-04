@@ -200,6 +200,10 @@ struct ModelOptions {
   // once (kv_fit, after a warm-up; until then one context of pages; needs `loader`).
   int64_t kv_pool_tokens = 0;
   const l0::Loader *loader = nullptr;
+  // VRAM each card allocates after the model (--vision 1: the tower and its image rows, serve::VisionPlan::bytes): the
+  // load's KV checks keep it free too, so a pool that fits only until the tower loads is refused at the load. One entry
+  // per card of the fabric, or none.
+  std::vector<size_t> later_bytes;
   bool kv_pool_scramble = false;  // pages handed out in a fixed shuffled order (a check: results must not depend on it)
   // KV lending. The shared pool's pages no sequence holds keep the oneDNN layouts of the wide prefill matrices
   // (kernels::onednn_pf_keep: gate | up, the GDN q|k|v|z and the attention q|k|v of every layer whose width takes the
@@ -421,6 +425,10 @@ class Model {
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
   void snap_sync();  // every snapshot's host copy done (they run beside the calls; probes time them)
+  bool kv_fork_shares() const;  // snap_fork shares the pages below the snapshot (StepModel::kv_fork_shares)
+  // Trained-QSA residency (StepModel::prefix_tracked): continuing the slot from snapshot id (-1: its live state) keeps the
+  // selector's index complete. Without a trained bank: true.
+  bool prefix_tracked(int slot, int id) const;
   // A snapshot from inside a prefill call. snap_arm(slot, pos): the slot's next prefill call (prefill /
   // prefill_begin; its chunk must hold pos strictly inside, pos a multiple of 64, the call on the many-row path with the
   // chunked GDN scan) also captures the state at pos into a device buffer of its own: the GDN S and window there (the scan
@@ -571,6 +579,27 @@ class Model {
   int read_keys(int slot, int layer, int card, int pages, std::vector<int8_t> &k, std::vector<float> &ks);
   // (checks): bytes of card c's memory at src into the host (waits)
   void read_device(int card, const void *src, void *dst, size_t bytes) { fab_.compute(static_cast<size_t>(card)).memcpy(dst, src, bytes).wait(); }
+  // Diagnostics (the probe's prefix35 XEN_P35_LAYER_HASH; off unless lhash_on): every many-row prefill chunk hashes its
+  // intermediate buffers per card, in order on the card's compute queue (one small kernel per point, no host wait: a
+  // 64-bit hash per 16 KiB block, or per KV page), and copies the hashes back once the chunk has drained. level 1 =
+  // every op (norms and their W4A8 codes, q|k|v, q, attention, the chunk's KV pages and key bounds, the GDN projections,
+  // core output, state and window, the per-card partials, the sums), 2 = the residual and the mixer / MLP sums only.
+  // Summed buffers are hashed on the card's own rows (pair_split_owner_rows) when the call splits its sums.
+  struct LhPoint {
+    int64_t pos = 0;  // the chunk's first position
+    int layer = -1, card = 0;
+    const char *op = "";
+    int dtype = 0;  // 0 bf16, 1 f32, 2 int8, 3 raw bytes
+    int row0 = 0;   // the chunk row the buffer's first byte belongs to; -1 = paged (a block = one KV page from logical page page0)
+    int64_t page0 = 0;  // paged: the first logical page
+    size_t bytes = 0, row_bytes = 0, blk = 0, n = 0;  // n blocks of blk bytes (row_bytes 0: no row structure)
+    size_t at = 0;  // (the card's device hashes)
+    std::vector<uint64_t> h;  // one hash per block (after the chunk drained)
+  };
+  void lhash_on(int level, size_t mib = 32);  // mib: per card, the hashes of one chunk (~10 MiB at level 1 on the dense 27B, TP2)
+  void lhash_begin(int64_t capture = -1);  // a new run: no points yet; capture >= 0: that point's bytes to the host too
+  std::vector<LhPoint> lhash_take() { return std::move(lh_.pts); }
+  const std::vector<uint8_t> &lhash_captured() const { return lh_.cap; }
 
   // ---- the drafter: the MTP layer (ModelOptions:mtp) or DFlash 2 (ModelOptions:dflash_dir) ----
   bool has_drafter() const { return mtp_ != nullptr || dflash_ != nullptr; }
@@ -764,6 +793,17 @@ class Model {
   std::vector<int> trained_qsa_layer_;  // model layer -> bank index; -1 is stock dispatch
   static constexpr int kTrainedQsaShort=8192;
   std::vector<int64_t> qsa_covered_;  // contiguous logical token count; -1 means disabled/incomplete
+  std::vector<int32_t> qsa_delta_dev_;  // each slot's rope delta as the selector's cards hold it (only qsa_sync_delta
+                                        // writes the cards' copy; both start at 0, so a reset slot cannot drift)
+  std::vector<int32_t> pf_thw_host_;  // the chunk's M-RoPE (t, h, w) per row, beside pf_rope_host_
+  // The selector follows a slot's rope delta (M-RoPE after an image) unless YaRN tiers are on: there a delta points the
+  // text at another tier's rows of the attention's rope table, rows the selector's own table does not have.
+  bool qsa_follows_rope_delta() const { return tier_limit_.size() <= 1; }
+  bool qsa_rope_ok(int64_t delta) const { return delta == 0 || qsa_follows_rope_delta(); }
+  void qsa_sync_delta(int slot, int64_t delta);  // the selector cards' copy of a slot's delta
+  // the selector's history of the slot is complete up to pos, a sequence start (0) or an aligned snapshot
+  void qsa_track_from(int slot, int64_t pos);
+  int64_t pf_delta_before_ = 0;  // the single-sequence prefill's delta before its chunk (pf_rope_rows moves it)
   void qsa_invalidate_snapshots(int slot,int64_t retained=-1);
   uint32_t qsa_stage_rows_=0;
   bool qsa_step_sparse_=false;      // some segment of the step runs the trained sparse walk
@@ -779,6 +819,20 @@ class Model {
   std::vector<std::unique_ptr<Card>> cards_;
   StepProfile prof_;
   PfProfile pf_prof_;
+  struct LhState {  // lhash_on
+    int level = 0;
+    int64_t capture = -1;
+    std::vector<LhPoint> pts;
+    size_t flushed = 0;
+    std::vector<uint8_t> cap;
+    std::vector<uint64_t *> dev;
+    std::vector<size_t> used;
+    size_t cap_entries = 0;
+    bool overflow = false;
+  } lh_;
+  void lh_hash(int c, int layer, const char *op, int dtype, const void *p, size_t bytes, size_t row_bytes, int row0 = 0);
+  void lh_pages(int c, int layer, const char *op, const void *base, size_t page_bytes, const int32_t *table, int64_t lp0, int np);
+  void lh_flush();
   StepOptions sopt_;
   void apply_head(const StepOptions &o);  // StepOptions:head / head_tiles -> Head:set_mode
   double submit_ms_ = 0;
@@ -815,6 +869,7 @@ class Model {
   size_t kv_page_bytes(int c) const;
   size_t ring_bytes_of(int c) const;
   double vram_free_gib();                  // the tighter card's free VRAM (sysman; -1 without ModelOptions::loader)
+  size_t later_bytes_of(int c) const { return opt_.later_bytes.empty() ? 0 : opt_.later_bytes[static_cast<size_t>(c)]; }  // (sized per card: ctor)
   std::vector<std::vector<void *>> kv_mem_;  // [card] the KV buffers (freed by kv_release)
   // KV lending (ModelOptions::kv_lend)
   struct LendMat {
