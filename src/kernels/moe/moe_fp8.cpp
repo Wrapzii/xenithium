@@ -274,7 +274,7 @@ sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, c
       const esimd::simd<bf16, kR * kGroup> a = a_rows(hbuf + static_cast<size_t>(g) * kGroup, gm.I, pos);
       acc += fp8t::dot<kR>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a) * (scl[g * gm.HB + cb] * kWiden);
     }
-    const esimd::simd<bf16, kAcc> yb = acc;  // y in bf16, as the int4 rows path
+    esimd::simd<bf16, kAcc> yb = acc;  // y in bf16, as the int4 rows path
 #pragma unroll
     for (int r = 0; r < kR; ++r) {
       if (r >= m) break;
