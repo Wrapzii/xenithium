@@ -36,15 +36,15 @@ namespace xenithium::arch::qwen38 {
 
 namespace k = xenithium::kernels;
 
-sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes) {
+sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes, const std::vector<sycl::event> &deps) {
   if (bytes % 4 == 0 && reinterpret_cast<uintptr_t>(dst) % 4 == 0 && reinterpret_cast<uintptr_t>(src) % 4 == 0) {
     auto *d = static_cast<uint32_t *>(dst);
     const auto *s = static_cast<const uint32_t *>(src);
-    return q.parallel_for(sycl::range<1>(bytes / 4), [=](sycl::id<1> i) { d[i] = s[i]; });
+    return q.parallel_for(sycl::range<1>(bytes / 4), deps, [=](sycl::id<1> i) { d[i] = s[i]; });
   }
   auto *d = static_cast<uint8_t *>(dst);
   const auto *s = static_cast<const uint8_t *>(src);
-  return q.parallel_for(sycl::range<1>(bytes), [=](sycl::id<1> i) { d[i] = s[i]; });
+  return q.parallel_for(sycl::range<1>(bytes), deps, [=](sycl::id<1> i) { d[i] = s[i]; });
 }
 using bf16 = sycl::ext::oneapi::bfloat16;
 
