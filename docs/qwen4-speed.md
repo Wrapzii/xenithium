@@ -416,6 +416,40 @@ by kernel name.
   - The Flash-Next drafter on this engine beats its card (≈3.8 tokens per step with trees against a card AL of 2.94 on
     HumanEval). So the HC feature taps are validated on a sister model.
 
+**Drafter A/Bs on the race-fixed build** (`gw-w6`; DFlash 2 at chain depth 7 on 5 prompts; MTP on code / prose):
+
+| setting | tokens per step | spec tok/s | notes |
+|---|---:|---:|---|
+| DFlash 2, thinking off | 2.38 | 164 | |
+| DFlash 2, thinking on | 2.35 | 162 | |
+| DFlash 2, thinking on, `--dflash-cut 0` | 2.42 | 177 | |
+| DFlash 2, thinking on, bf16 drafter matrices | 2.34 | 170 | |
+| MTP, draft vocabulary all | 2.51 / 1.85 | | step 12.05 ms, drafter 2.74 ms |
+| MTP, draft vocabulary 98,432 (the server's) | 2.51 / 1.84 | | step 10.78 ms, drafter 1.69 ms |
+| MTP, draft vocabulary 32,768 | 2.34 / 1.76 | | step 10.10 ms, drafter 1.20 ms: a wash |
+
+- DFlash 2's lossless gate still fails on 1-3 of 5 prompts, differently per run. MTP passes: its probe never calls
+  `Model::prefill`, while the DFlash probe prefills the same slot twice (plain, then spec).
+- That points at the prompt call (slot state between prefills), which the build agent is tracking.
+
+**16 slots** (`gw-w7`; k4v4, pool 2,097,152, 262K context each, vision on, the server's 16-row steps). Prefill is one
+cold prompt at a time; decode uses short chat prompts.
+
+- Capacity holds: pool 6.88 GiB per card (7.56 with MTP).
+- VRAM free after every bucket graph: none 4.00 GiB, DFlash 2 1.43, MTP 0.42.
+- Prefill: 6,849 tokens 2,607 tok/s; 32,710 tokens 4,699 tok/s; 138,328 tokens 4,730 tok/s (with the QSA drain).
+- Decode:
+
+| drafter | 1 user | 4 users: per user / aggregate | 16 users: per user / aggregate |
+|---|---:|---|---|
+| none | 138.5 | 95.0 / ~362 | 46.8 / ~660 |
+| MTP | 213 (code 215, json 253) | 123 / ~426 | 45.4 / ~632 |
+| DFlash 2 | 206 (edit 382, math 252) | 113 / ~338 | 42.3 / ~548 |
+
+- At 16 sequences a 16-row step has no room for drafts: tokens per step fall to 1.02-1.03. QFN's 4-card setup reaches
+  3.0 tokens per step at 16 streams with 64-row steps. TP2 takes them with `--step-rows 64`, which costs 0.42 GiB of
+  scratch per card and so fits beside DFlash 2, not beside MTP.
+
 **Per-op step times against QFN** (in-graph stamps, `probe seqs`, `XEN_PROBE_SEQS_CTX=4096`, TP2, graphs on, the same
 build; ms per step, max over the cards; Qwen4 / QFN Coder):
 
