@@ -19,7 +19,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <thread>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -38,8 +37,6 @@ namespace xenithium::arch::qwen38 {
 namespace k = xenithium::kernels;
 
 sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes, const std::vector<sycl::event> &deps) {
-  static const bool as_memcpy = std::getenv("XEN_QWEN4_D2D_MEMCPY") != nullptr;  // the race study: the old d2d memcpy
-  if (as_memcpy) return q.memcpy(dst, src, bytes, deps);
   if (bytes % 4 == 0 && reinterpret_cast<uintptr_t>(dst) % 4 == 0 && reinterpret_cast<uintptr_t>(src) % 4 == 0) {
     auto *d = static_cast<uint32_t *>(dst);
     const auto *s = static_cast<const uint32_t *>(src);
@@ -208,7 +205,7 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
   if (pf_trace_->async) {
     const size_t bytes = static_cast<size_t>(rows) * width * 2;
     void *buf = sycl::malloc_device(bytes, fab_.compute(0));
-    fab_.compute(0).memcpy(buf, dev, bytes);
+    copy_kernel(fab_.compute(0), buf, dev, bytes);  // in order behind the layer that wrote it
     pf_trace_->names.push_back(name);
     pf_trace_->data.emplace_back(static_cast<size_t>(rows) * width);
     pf_trace_->widths.push_back(width);
@@ -1168,16 +1165,6 @@ void Model::pf_layers(int count) {
     pf_mark(3);
     pf_tr("L" + std::to_string(l) + ".moe.ym", cards_[0]->pf.ym, H);
   }
-  {  // race study: XEN_QWEN4_PF_END=wait | barrier after the last layer
-    static const char *end = std::getenv("XEN_QWEN4_PF_END");
-    if (end && R.l == L && !pf_recording_)
-      for (int c = 0; c < nc_; ++c) {
-        if (end[0] == 'w') fab_.compute(c).wait();
-        else if (end[0] == 's') std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the GPU catches up, no wait
-        else if (end[0] == 'c') fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->pf.xa, cards_[static_cast<size_t>(c)]->pf.ym, 4);
-        else fab_.compute(c).ext_oneapi_submit_barrier();
-      }
-  }
   pf_split_wait();  // the head, the drafter and decode steps between the parts read every row
   if ((pf_dprof() || pf_sprof()) && R.l == L) R.sub_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - R.t_sub0).count();
 }
@@ -1290,17 +1277,14 @@ bool Model::pf_record_graph(const PfGraphKey &key, int count) {
     for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].begin_recording(fab_.compute(c));
     pf_flag_set(e.flag_set);
     R.qsa_bound = key.qsa_bound;
-    pf_recording_ = true;
     try {
       pf_layers(count);
     } catch (...) {
-      pf_recording_ = false;
       for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
       restore();
       if (e.flag_set > 0) G.free_flag_sets.push_back(e.flag_set);
       throw;
     }
-    pf_recording_ = false;
     for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
     for (const k::HcState &st : R.cs) e.end_hc.push_back({st.cur, st.lcur, st.lora_ld});
     e.end_pair = pf_pair_parity_, e.end_kv = pf_kv_parity_, e.end_moe = pf_moe_parity_;
@@ -1351,12 +1335,6 @@ void Model::pf_replay_graph(const PfGraphKey &key) {
 
 void Model::pf_finish() {
   PfRun &R = *pf_run_;
-  // Qwen4: the call's layers done before its head. Without this wait the head's rows come out wrong and differ from
-  // run to run (pf ppl 18-14,000 vs 6.67 on the H2 prompt, worse after a decode on the slot); a device barrier here does
-  // not remove it. Outside the recorded layers, and the head waits per slice anyway (no measurable cost).
-  static const bool pf_wait = std::getenv("XEN_QWEN4_PF_WAIT") != nullptr;  // the race study turns it on
-  if (cfg_.family == Config::Family::qwen4 && pf_wait)
-    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
   slot_ = R.slot;  // the drafter's pass 1 names it (decode steps between the parts do not move it)
   const int H = cfg_.hidden, W = hs_.shape.width();
   const int m = R.m, slices = R.slices, row_base = R.row_base;
@@ -1412,27 +1390,9 @@ void Model::pf_finish() {
       copy_kernel(q, hst.res[hst.cur], v.res[v.cur], static_cast<size_t>(k::kDecodeRows) * W * 2);  // final_mix reads both right behind
       copy_kernel(q, hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
     }
-    static const bool headsum = std::getenv("XEN_QWEN4_PF_HEADSUM") != nullptr;  // the race study: the head's inputs / output per slice
-    auto hsum = [&](const void *dev, size_t bytes) {
-      std::vector<uint8_t> h(bytes);
-      fab_.compute(0).memcpy(h.data(), dev, bytes).wait();
-      uint64_t x = 1469598103934665603ull;
-      for (uint8_t b : h) x = (x ^ b) * 1099511628211ull;
-      return static_cast<unsigned long long>(x);
-    };
-    if (headsum) {
-      const k::HcState v = view(cs[0], s);
-      const k::HcState &hst = head_->state(0);
-      std::printf("pfhead s %d rows %d v.cur %d v.lcur %d ld %d hst.cur %d lcur %d | v.res %016llx v.lora %016llx blk %016llx | hst.res %016llx hst.lora %016llx\n", s, rows, v.cur, v.lcur,
-                  v.lora_ld, hst.cur, hst.lcur, hsum(v.res[v.cur], 4ull * W * 2), hsum(v.lora[v.lcur], 4ull * v.lora_ld * 4), hsum(rows_at(cards_[0]->pf.ym, s), 4ull * H * 2),
-                  hsum(hst.res[hst.cur], 4ull * W * 2), hsum(hst.lora[hst.lcur], 4ull * v.lora_ld * 4));
-    }
     head_->final_mix(rows, per_card([&](int c) { return rows_at(cards_[static_cast<size_t>(c)]->pf.ym, s); }));
     head_->lm_pick(rows);
     head_->wait();
-    if (headsum)
-      std::printf("pfhead s %d out %016llx logits %016llx\n", s, hsum(head_->card(0).out, static_cast<size_t>(rows) * H * 2),
-                  hsum(head_->card(0).logits, static_cast<size_t>(rows) * head_->vocab_per_card() * 4));
     if (on_rows) on_rows(row_base + 4 * s, rows);
     if (s == slices - 1 && next_after < 0) last_picks = head_->tokens(0, rows);
     if (draft_slices) {
