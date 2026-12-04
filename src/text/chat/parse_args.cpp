@@ -244,6 +244,132 @@ void fix_arg_types(Value &args, const Value *tools, std::string_view name) {
   }
 }
 
+// ---- Qwen4Detector (qwen4_detector.py) ----
+
+namespace {
+
+// _schema_type: the one type a parameter schema names (empty = none).
+std::string qwen4_schema_type(const Value *schema) {
+  if (!schema || !schema->is_object()) return {};
+  if (const Value *t = schema->get("type")) {
+    if (t->is_string()) return ascii_lower(t->str);
+    if (t->is_array()) {
+      for (const auto &x : t->arr) {
+        if (x.is_string() && x.str == "null") continue;
+        std::string s;
+        py_str(x, s, true);
+        return ascii_lower(s);
+      }
+      return "null";
+    }
+  }
+  for (const char *k : {"anyOf", "oneOf"})
+    if (const Value *ch = schema->get_array(k)) {
+      for (const auto &c : ch->arr)
+        if (std::string t = qwen4_schema_type(&c); !t.empty() && t != "null") return t;
+      return {};
+    }
+  if (schema->get("properties")) return "object";
+  if (schema->get("items")) return "array";
+  if (const Value *en = schema->get_array("enum")) {
+    bool any = false, str = true, boolean = true, integer = true, number = true;
+    for (const auto &e : en->arr) {
+      if (e.is_null()) continue;
+      any = true;
+      str &= e.is_string();
+      boolean &= e.is_bool();
+      integer &= e.is_number() && e.is_int();
+      number &= e.is_number();
+    }
+    if (!any) return "null";
+    if (str) return "string";
+    if (boolean) return "boolean";
+    if (integer) return "integer";
+    if (number) return "number";
+  }
+  return {};
+}
+
+// _decode_value: the raw text, typed by the schema's type (a string stays the text; a value of another type than the
+// schema's is the text too); with no type, whatever json.loads makes of it.
+Value qwen4_value(const std::string &raw, const Value *schema) {
+  const std::string kind = qwen4_schema_type(schema);
+  if (kind == "string") return Value::string(raw);
+  Value v;
+  if (!py_json_loads(raw, v)) return Value::string(raw);
+  if (kind == "integer") {
+    if (v.is_number() && v.is_int()) return v;
+    if (v.is_number() && std::isfinite(v.num) && v.num == std::trunc(v.num)) {  // float.is_integer() -> int
+      char buf[400];
+      const auto r = std::to_chars(buf, buf + sizeof(buf), v.num, std::chars_format::fixed, 0);
+      std::string digits(buf, r.ptr);
+      if (digits == "-0") digits = "0";
+      return number_lexeme(digits, v.num == 0 ? 0.0 : v.num);
+    }
+    return Value::string(raw);
+  }
+  if (kind == "number") return v.is_number() ? v : Value::string(raw);
+  if (kind == "boolean") return v.is_bool() ? v : Value::string(raw);
+  if (kind == "object") return v.is_object() ? v : Value::string(raw);
+  if (kind == "array") return v.is_array() ? v : Value::string(raw);
+  if (kind == "null") return v.is_null() ? v : Value::string(raw);
+  return v;
+}
+
+// _properties: the parameters' properties of the first tool of type "function" with that name.
+const Value *qwen4_properties(const Value *tools, std::string_view name) {
+  if (!tools || !tools->is_array()) return nullptr;
+  for (const auto &t : tools->arr) {
+    const std::string *type = t.is_object() ? t.get_string("type") : nullptr;
+    if (!type || *type != "function") continue;
+    const Value *fn = t.get_object("function");
+    const std::string *n = fn ? fn->get_string("name") : nullptr;
+    if (!n || *n != name) continue;
+    const Value *p = fn->get_object("parameters");
+    return p ? p->get_object("properties") : nullptr;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+// _decode_call's arguments: CRLF -> LF, then every `(?:^|\n)<parameter=(KEY.*?)>\n(VALUE.*?)\n</parameter>` (DOTALL)
+// in order, a repeated key keeping its first position and its last value.
+Value qwen4_args(std::string_view body0, const Value *tools, std::string_view name) {
+  std::string b;
+  b.reserve(body0.size());
+  for (size_t i = 0; i < body0.size(); ++i)
+    if (!(body0[i] == '\r' && i + 1 < body0.size() && body0[i + 1] == '\n')) b += body0[i];
+  const Value *props = qwen4_properties(tools, name);
+  constexpr std::string_view kOpen = "<parameter=", kClose = "\n</parameter>";
+  Value args = Value::object();
+  size_t pos = 0;
+  bool at_start = true;  // the ^ alternative: only at offset 0
+  while (true) {
+    size_t key = std::string::npos, cand = std::string::npos;
+    if (at_start && starts_with(b, kOpen)) {
+      key = kOpen.size();
+    } else {
+      cand = b.find(std::string("\n").append(kOpen), pos);
+      if (cand == std::string::npos) break;
+      key = cand + 1 + kOpen.size();
+    }
+    at_start = false;
+    // the lazy key ends at the first ">\n"; the lazy value at the first "\n</parameter>" after it (a later ">\n"
+    // cannot find a "\n</parameter>" the first one did not)
+    const size_t gt = b.find(">\n", key);
+    const size_t vend = gt == std::string::npos ? std::string::npos : b.find(kClose, gt + 2);
+    if (vend == std::string::npos) {
+      if (cand != std::string::npos) pos = cand + 1;
+      continue;
+    }
+    const std::string k = b.substr(key, gt - key);
+    args.set(k, qwen4_value(b.substr(gt + 2, vend - gt - 2), props ? props->get(k) : nullptr));
+    pos = vend + kClose.size();
+  }
+  return args;
+}
+
 // `"name"\s*:\s*"([^"]*)"`: the first match's group, or false.
 bool find_json_name(std::string_view s, std::string &name) {
   for (size_t p = s.find("\"name\""); p != npos; p = s.find("\"name\"", p + 1)) {

@@ -80,7 +80,9 @@ void restore_nonfinite(Value &v);
 bool py_json_loads(std::string_view s, Value &out);
 bool tool_calls(const Value &m, const std::string &where0, Message &out, std::string &err);
 // images: image_url parts become image parts (the server has image input); false = a 400.
-bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer = false, bool images = false);
+// join_tool_parts: a tool message's text parts are joined with "\n" into one (vLLM's rule); false keeps them (Qwen4).
+bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer = false, bool images = false,
+                        bool join_tool_parts = true);
 bool normalise_tools(const Value &tools, std::vector<Value> &out, std::string &err);
 
 // ---- built-in renderers (template_*.cpp) -------------------------------------------------------------
@@ -91,6 +93,13 @@ bool render_template_nanbeige(const std::vector<Message> &msgs, const std::vecto
                               std::string &out, std::string &err);
 bool render_template_flint(const std::vector<Message> &msgs, const std::vector<Value> *tools, const text::ChatOptions &opt, std::string &out,
                            std::string &err);
+// Qwen4's encoder (encoding_qwen4.py, Qwen4ChatEncoder) as segments, scaffolding and data apart. messages / tools: the
+// request as sent; msgs: its normalisation with the developer role kept and tool parts unjoined (index for index).
+bool render_template_qwen4(const Value &messages, const std::vector<Message> &msgs, const Value *tools, const text::ChatOptions &opt,
+                           std::vector<text::PromptSegment> &out, std::string &err);
+// The effective reasoning effort of Qwen4's (enable_thinking, reasoning_effort) table: "xhigh", "high", "low" or "off";
+// empty + err for a value or a pair the encoder rejects.
+std::string qwen4_effort(const text::ChatOptions &opt, std::string &err);
 
 // ---- output parser ---------------------------------------------------------------------------------
 
@@ -194,12 +203,17 @@ std::vector<std::string> schema_types(const Value *schema);
 std::string norm_type(std::string_view t);
 bool coerce(const std::string &value, const std::vector<std::string> &types, Value &out);
 void fix_arg_types(Value &args, const Value *tools, std::string_view name);
+// Qwen4Detector's argument reading (qwen4_detector.py _decode_call over a call's body, the text after <function=NAME>).
+Value qwen4_args(std::string_view body, const Value *tools, std::string_view name);
 bool find_json_name(std::string_view s, std::string &name);
 
 // ---- output parsers (parser_*.cpp) -----------------------------------------------------------------------
 
 // The qwen3 reasoning parser + the qwen3_xml tool parser (qwen38, qwen35, llama). raw_content: tool_choice "none".
-std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, bool raw_content = false);
+// qwen4: the call's arguments as Qwen4Detector (qwen4_detector.py) reads them: <parameter=K>, a line, the value,
+// a line, </parameter> (CRLF accepted), each value typed by the schema's first type (no schema: json.loads, else the text).
+std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, bool raw_content = false,
+                                                      bool qwen4 = false);
 // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
 

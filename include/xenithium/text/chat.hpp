@@ -31,6 +31,15 @@ struct ChatOptions {
   bool images = false;
 };
 
+// A piece of a rendered prompt. special: template scaffolding, tokenized with special / added-token matching
+// (Tokenizer:encode); false: message data, tokenized as plain text (Tokenizer:encode_data), so text a client sends
+// can never become a control token. Each segment is tokenized on its own: the prompt's ids are the segments' ids
+// concatenated (a BPE merge never crosses a boundary).
+struct PromptSegment {
+  std::string text;
+  bool special = true;
+};
+
 // One piece of parsed output, in order.
 // reasoning / content: text to append to that field.
 // tool_start: a new tool call; text = the function name, index = 0, 1... per request.
@@ -61,9 +70,29 @@ class ChatFormat {
   // message a 400 carries) when the template or the normalisation rejects the request.
   virtual bool render(const json::Value &messages, const json::Value *tools, const ChatOptions &opt,
                       std::string &out, std::string &err) const = 0;
+  // The same prompt as segments (their texts concatenated = render's text). The default is one scaffolding segment:
+  // the whole text tokenized with special-token matching, as the conventional chat templates are. A format whose
+  // reference tokenizes message data apart (Qwen4) overrides it; prompts must then be tokenized by segment.
+  virtual bool render_segments(const json::Value &messages, const json::Value *tools, const ChatOptions &opt,
+                               std::vector<PromptSegment> &out, std::string &err) const {
+    std::string text;
+    if (!render(messages, tools, opt, text, err)) return false;
+    out.clear();
+    out.push_back({std::move(text), true});
+    return true;
+  }
   // Does the generated text start inside the reasoning block for this request? (the parser's
   // view of chat_template_kwargs.enable_thinking: Python truthiness, default true)
   virtual bool thinking(const json::Value *enable_thinking) const = 0;
+  // Same, also given the request's reasoning_effort (ChatOptions:reasoning_effort): a format where an effort turns
+  // thinking off (Qwen4: "off" pre-fills an empty <think></think>) overrides it.
+  virtual bool thinking_with_effort(const json::Value *enable_thinking, const json::Value *reasoning_effort) const {
+    (void)reasoning_effort;
+    return thinking(enable_thinking);
+  }
+  // Does reasoning_effort "off" mean thinking off for this format (Qwen4's effort levels)? Then a top-level "off" also
+  // sets enable_thinking false, as "none" does for every format.
+  virtual bool effort_off_disables_thinking() const { return false; }
   virtual std::unique_ptr<OutputParser> parser(bool thinking, bool tools) const = 0;
   // Same, given the request's `tools` array (nullptr = the request has none). Prefer this one:
   // each parsed argument is coerced to the type its parameter schema declares
@@ -89,7 +118,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id);
 
 // The same with the renderer chosen by `source`:
 // "auto" the checkpoint's own chat template (chat_template.jinja / tokenizer_config.json) through the Jinja
-// interpreter (text/jinja.hpp); the built-in renderer when it has none or it does not parse;
+// interpreter (text/jinja.hpp); the built-in renderer when it has none or it does not parse, and always for a Qwen4
+// checkpoint (config.json model_type qwen4_moe: its prompts are segments, which a Jinja string cannot express);
 // "builtin" the built-in renderer;
 // "jinja" the checkpoint's template, nullptr when it has none or it does not parse;
 // a path that template file through the interpreter (nullptr when it does not parse).

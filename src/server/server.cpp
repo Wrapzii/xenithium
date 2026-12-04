@@ -445,6 +445,8 @@ struct Server::Impl final : core::EventSink {
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
+    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})  // special in Qwen4's vocabulary
+      if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
   }
@@ -454,6 +456,7 @@ struct Server::Impl final : core::EventSink {
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   int32_t think_end = -1;
+  std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
@@ -1374,7 +1377,7 @@ struct Server::Impl final : core::EventSink {
       const Value* messages = r.get("messages");
       if (!messages) return send_error({400, "messages is required", "BadRequestError", "messages"});
       // request-level fields override chat_template_kwargs unless null / "auto"; a top-level
-      // reasoning_effort also sets enable_thinking = (effort != "none") when the user did not
+      // reasoning_effort also sets enable_thinking = (effort not "none", nor "off" on a format with that level) when the user did not
       // pass enable_thinking. The output parser sees the same merged kwargs.
       text::ChatOptions opt;
       const Value* kw = r.get_object("chat_template_kwargs");
@@ -1383,7 +1386,8 @@ struct Server::Impl final : core::EventSink {
       static const Value kTrue = Value::boolean(true), kFalse = Value::boolean(false);
       if (const Value* top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && top->str == "auto")) {
         opt.reasoning_effort = top;
-        if (!et) et = (top->is_string() && top->str == "none") ? &kFalse : &kTrue;
+        const bool off = top->is_string() && (top->str == "none" || (top->str == "off" && chat_fmt->effort_off_disables_thinking()));
+        if (!et) et = off ? &kFalse : &kTrue;
       }
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
@@ -1440,9 +1444,18 @@ struct Server::Impl final : core::EventSink {
                                     " input is off on this server: start it with --vision on (XEN_VISION=1) on a model with a vision tower",
                            "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
-      std::string rendered, terr;
-      if (!chat_fmt->render(*messages, tools, opt, rendered, terr)) return send_error({400, terr});
-      prompt = tok.encode(rendered);
+      std::vector<text::PromptSegment> segments;
+      std::string terr;
+      if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
+      prompt.clear();
+      std::string rendered;  // the whole prompt text (the placeholder-literal path below)
+      bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
+      for (const auto& seg : segments) {  // scaffolding with special tokens, message data as plain text (Qwen4)
+        const auto ids = seg.special ? tok.encode(seg.text) : tok.encode_data(seg.text);
+        prompt.insert(prompt.end(), ids.begin(), ids.end());
+        rendered += seg.text;
+        data_segments |= !seg.special;
+      }
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
@@ -1485,7 +1498,9 @@ struct Server::Impl final : core::EventSink {
           return n;
         };
         auto [found, vfound] = count_placeholders();
-        if (found > imgs.size() || vfound > vids.size()) {  // the text quotes a placeholder: read those as text
+        // the text quotes a placeholder: read those as text. A segment-wise format (Qwen4) never parses special tokens in
+        // message data, so its extra placeholders are the template's own and the request is refused as it stands.
+        if ((found > imgs.size() || vfound > vids.size()) && !data_segments) {
           const int32_t placeholder_ids[] = {pad, vpad};
           if (auto as_text = encode_placeholder_literals_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt},
                                                                  rendered, tok, placeholder_ids)) {
@@ -1513,7 +1528,7 @@ struct Server::Impl final : core::EventSink {
         }
         prompt = std::move(expanded);
       }
-      thinking = chat_fmt->thinking(et);
+      thinking = chat_fmt->thinking_with_effort(et, opt.reasoning_effort);
       tools_on = tools && tools->is_array() && !tools->arr.empty();
       no_tool_parse = tools_on && choice_mode == "none";
       if (tools_on) tools_val = *tools;
@@ -1736,10 +1751,12 @@ struct Server::Impl final : core::EventSink {
       auto ch = std::make_unique<Choice>(tok);
       ch->engine_id = ++next_id;
       ch->stop = text::StopMatcher(p.stops);
-      if (chat)
+      if (chat) {
         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
+        ch->detok.keep_special(parser_markup);  // the parser reads the markup as text
+      }
       ch->echo_text = p.prompt_text;
       ch->token_ids = token_ids;
       if (echo && sp.prompt_logprobs >= 0) ch->prompt_ids = prompt;

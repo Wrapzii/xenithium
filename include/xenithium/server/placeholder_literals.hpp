@@ -3,6 +3,9 @@
 // message that quotes `<|image_pad|>` or `<|video_pad|>` (a pasted chat log, engine source) adds placeholders no
 // image fills. Such a request was refused; this reads those literals as text instead. It runs only on that mismatch:
 // a request served before (any model, with or without media) is encoded exactly as before.
+// A format rendered as segments (ChatFormat::render_segments with data segments, Qwen4) never comes here: the server
+// tokenizes its message data without special tokens, so a quoted placeholder is text already, and surplus
+// placeholders can only be the template's own (refused as they are).
 #pragma once
 
 #include <cstdint>

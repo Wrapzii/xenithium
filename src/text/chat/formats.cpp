@@ -102,15 +102,62 @@ class Qwen3Chat final : public text::ChatFormat {
   ChatTemplate tpl_;
 };
 
+// Qwen4 (encoding_qwen4.py): the prompt as segments, message data tokenized without special-token matching; thinking
+// follows the (enable_thinking, reasoning_effort) table ("off" pre-fills an empty think block); the qwen3 reasoning parser
+// with Qwen4Detector's argument reading.
+class Qwen4Chat final : public text::ChatFormat {
+ public:
+  bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
+                       std::string &err) const override {
+    std::vector<Message> msgs;
+    if (!normalise_messages(messages, msgs, err, true, opt.images, false)) return false;
+    std::vector<Value> tl;
+    const bool have_tools = tools && !tools->is_null();
+    if (have_tools && !normalise_tools(*tools, tl, err)) return false;  // validation; the tools render as sent
+    return render_template_qwen4(messages, msgs, have_tools ? tools : nullptr, opt, out, err);
+  }
+  bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
+    std::vector<text::PromptSegment> segs;
+    if (!render_segments(messages, tools, opt, segs, err)) return false;
+    out.clear();
+    for (const auto &s : segs) out += s.text;
+    return true;
+  }
+  bool thinking(const Value *v) const override { return thinking_with_effort(v, nullptr); }
+  bool effort_off_disables_thinking() const override { return true; }
+  // The generation starts inside the reasoning unless the effective effort is "off" (an invalid pair never renders).
+  bool thinking_with_effort(const Value *enable_thinking, const Value *reasoning_effort) const override {
+    text::ChatOptions o;
+    o.enable_thinking = text::flag_of(enable_thinking);
+    o.reasoning_effort = reasoning_effort;
+    std::string err;
+    return qwen4_effort(o, err) != "off";
+  }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override {
+    return make_qwen3_parser(thinking, tools, nullptr, false, true);
+  }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
+    const bool have = tools && !tools->is_null();
+    return make_qwen3_parser(thinking, have, have ? tools : nullptr, false, true);
+  }
+  std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override {
+    return make_qwen3_parser(thinking, false, nullptr, true, true);
+  }
+  void finish_content(std::string &content, bool tool_markup) const override {
+    if (tool_markup) content.erase(0, skip_space(content, 0));
+  }
+};
+
 // The checkpoint's template through the Jinja interpreter, over the normalised conversation.
 class JinjaChat final : public text::ChatFormat {
  public:
-  JinjaChat(std::unique_ptr<text::ChatFormat> base, std::shared_ptr<const text::jinja::Template> tpl, Value globals, bool keep_developer)
-      : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer) {}
+  JinjaChat(std::unique_ptr<text::ChatFormat> base, std::shared_ptr<const text::jinja::Template> tpl, Value globals, bool keep_developer,
+            bool join_tool_parts)
+      : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer), join_tool_parts_(join_tool_parts) {}
 
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, keep_developer_, opt.images)) return false;
+    if (!normalise_messages(messages, msgs, err, keep_developer_, opt.images, join_tool_parts_)) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
@@ -176,6 +223,8 @@ class JinjaChat final : public text::ChatFormat {
     return tpl_->render(ctx, out, err);
   }
   bool thinking(const Value *v) const override { return base_->thinking(v); }
+  bool thinking_with_effort(const Value *v, const Value *effort) const override { return base_->thinking_with_effort(v, effort); }
+  bool effort_off_disables_thinking() const override { return base_->effort_off_disables_thinking(); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
@@ -186,18 +235,19 @@ class JinjaChat final : public text::ChatFormat {
   std::unique_ptr<text::ChatFormat> base_;
   std::shared_ptr<const text::jinja::Template> tpl_;
   Value globals_;
-  bool keep_developer_;
+  bool keep_developer_, join_tool_parts_;
 };
 
 }  // namespace
 
 std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> base, std::shared_ptr<const jinja::Template> tpl, json::Value globals,
-                                                   bool keep_developer) {
-  return std::make_unique<JinjaChat>(std::move(base), std::move(tpl), std::move(globals), keep_developer);
+                                                   bool keep_developer, bool join_tool_parts) {
+  return std::make_unique<JinjaChat>(std::move(base), std::move(tpl), std::move(globals), keep_developer, join_tool_parts);
 }
 
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
+  if (t == ChatTemplate::qwen4) return std::make_unique<Qwen4Chat>();
   return std::make_unique<Qwen3Chat>(t);
 }
 

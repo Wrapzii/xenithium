@@ -416,12 +416,18 @@ struct Tokenizer::Impl {
   void segment(std::string_view text, std::vector<int32_t> &out, bool first) const;
 };
 
-bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
+bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
   std::string text;
-  std::string path = dir + "/tokenizer.json";
+  std::string dir = model_dir, path = dir + "/tokenizer.json";
   if (!read_file(path, text)) {
-    err = "cannot read " + path;
-    return false;
+    // Qwen4 checkpoints ship tiktoken.model at the top and the same vocabulary as a conventional tokenizer.json (with
+    // its tokenizer_config.json) under tokenizer-compat/.
+    if (!read_file(model_dir + "/tokenizer-compat/tokenizer.json", text)) {
+      err = "cannot read " + path;
+      return false;
+    }
+    dir = model_dir + "/tokenizer-compat";
+    path = dir + "/tokenizer.json";
   }
   json::Value root;
   std::string perr;
@@ -857,6 +863,12 @@ bool Tokenizer::load(const std::string &model_dir, std::string &err) {
   return true;
 }
 
+std::vector<int32_t> Tokenizer::encode_data(std::string_view text) const {
+  std::vector<int32_t> out;
+  impl_->segment(text, out, true);
+  return out;
+}
+
 std::vector<int32_t> Tokenizer::encode(std::string_view text) const { return encode(text, {}); }
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text, std::span<const TextSpan> as_text) const {
@@ -942,19 +954,23 @@ bool Tokenizer::strips_leading_space() const { return impl_->sp && impl_->sp_str
 // flush) ends the run: valid UTF-8 as a whole -> its text, else one U+FFFD per byte (the decoder's ByteFallback); a
 // skipped special token is dropped before the decoder, so a run continues across it. The first non-empty text loses
 // one leading ' ' (Strip). pending_ holds only resolved text there.
+bool Detokenizer::skips(int32_t id) const {
+  return skip_special_ && std::find(keep_.begin(), keep_.end(), id) == keep_.end();
+}
+
 void Detokenizer::push(int32_t id) {
   if (!tok_->byte_fallback()) {
-    tok_->decode_piece(id, pending_, skip_special_);
+    tok_->decode_piece(id, pending_, skips(id));
     return;
   }
-  if (id < 0 || id >= tok_->vocab_size() || (skip_special_ && tok_->is_special(id))) return;
+  if (id < 0 || id >= tok_->vocab_size() || (skips(id) && tok_->is_special(id))) return;
   const int b = tok_->byte_value(id);
   if (b >= 0) {
     run_.push_back(static_cast<char>(b));
     return;
   }
   end_run();
-  tok_->decode_piece(id, pending_, skip_special_);
+  tok_->decode_piece(id, pending_, skips(id));
 }
 
 void Detokenizer::end_run() {

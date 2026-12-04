@@ -41,7 +41,8 @@ class Template {
 };
 
 // The chat template a checkpoint directory ships: chat_template.jinja, else tokenizer_config.json's chat_template (a
-// string, or the entry named "default" of a list). Empty when there is none. Also fills `globals` (a JSON object) with
+// string, or the entry named "default" of a list), else tokenizer-compat/chat_template.jinja (Qwen4's compatibility
+// template). Empty when there is none. Also fills `globals` (a JSON object) with
 // tokenizer_config.json's special tokens as strings (bos_token, eos_token, unk_token, pad_token...), which
 // every render receives.
 std::string load_chat_template(const std::string &model_dir, json::Value *globals = nullptr);
