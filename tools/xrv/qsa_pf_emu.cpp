@@ -93,7 +93,21 @@ struct Case {
   Dist dist = Dist::gauss;
   int p0 = 2000, M = 300;
   uint64_t seed = 1;
+  uint64_t tree = 0;  // a draft tree's word (rows.hpp kSegTree: bit 0 | row j's parent in bits 4 j): rows = its rows
 };
+
+// rows.hpp's tree words, restated: the parent and depth of row j, its path word (the row at each depth, 4 bits a depth)
+int tree_parent(uint64_t tw, int j) { return j == 0 ? -1 : (tw & 1) ? static_cast<int>((tw >> (4 * j)) & 15u) : j - 1; }
+int tree_depth(uint64_t tw, int j) {
+  int dd = 0;
+  while (j > 0) j = tree_parent(tw, j), ++dd;
+  return dd;
+}
+uint64_t tree_anc(uint64_t tw, int j) {
+  uint64_t w = 0;
+  for (int i = tree_depth(tw, j), x = j; i >= 0; --i, x = tree_parent(tw, x)) w |= static_cast<uint64_t>(x) << (4 * i);
+  return w;
+}
 
 // One kv head on the card (hkv 1), one slot, its pages permuted in the pool.
 struct Data {
@@ -106,12 +120,16 @@ struct Data {
   std::vector<uint16_t> vs;                       // [pages][64][8] bf16
   std::vector<int32_t> sel, sel_n;                // [M][512], [M]
   bool vrot = false;
+  uint64_t tw = 0;  // a tree step (one segment, rows = its rows at row slots pos[0] + j): attention at pos[0] + depth
 };
+// the position row r's attention sees: a tree row's virtual position, else its own
+int vpos(const Data &d, int r) { return d.tw ? d.pos[0] + tree_depth(d.tw, r) : d.pos[r]; }
 
 Data make_data(const Case &c) {
   Data d;
   d.M = c.M;
   d.vrot = c.kv == Kv::i8v4h;
+  d.tw = c.tree;
   const int last = c.p0 + c.M - 1;
   d.P = last / kPage + 1;
   Rng rng(c.seed);
@@ -186,11 +204,13 @@ Data make_data(const Case &c) {
         d.q[(static_cast<size_t>(r) * kG + h) * kD + j] = bf16_bits(static_cast<float>(qq));
         d.gate[(static_cast<size_t>(r) * kG + h) * kD + j] = bf16_bits(static_cast<float>(rng.gauss()));
       }
-    const int nblk = (p + 1) / kCompress;
+    const int nblk = (vpos(d, r) + 1) / kCompress;
     if (nblk > kTopBlocks) {  // the selector's 512 blocks: a random ascending subset
       std::vector<int> b(nblk);
       for (int i = 0; i < nblk; ++i) b[i] = i;
       for (int i = 0; i < kTopBlocks; ++i) std::swap(b[i], b[i + rng.next() % (nblk - i)]);
+      // a tree step: its last complete block (straddling the step's first position: the path's row slots) always selected
+      if (c.tree && std::find(b.begin(), b.begin() + kTopBlocks, nblk - 1) == b.begin() + kTopBlocks) b[0] = nblk - 1;
       std::sort(b.begin(), b.begin() + kTopBlocks);
       for (int i = 0; i < kTopBlocks; ++i) d.sel[static_cast<size_t>(r) * kTopBlocks + i] = b[i];
       d.sel_n[r] = kTopBlocks;
@@ -201,18 +221,21 @@ Data make_data(const Case &c) {
   return d;
 }
 
-// The row's token count and its lt-th token (the SIMD kernel's mapping, !SPLIT, !TREE)
+// The row's token count and its lt-th token (the SIMD kernel's mapping, !SPLIT; a tree row's tokens from its virtual
+// position, the path's tokens >= the step's first position at its ancestors' row slots)
 struct RowToks { int nblk, nsel, ntok; bool every; };
 RowToks row_toks(const Data &d, int r) {
-  const int p = d.pos[r], nblk = (p + 1) / kCompress;
+  const int p = vpos(d, r), nblk = (p + 1) / kCompress;
   const bool every = nblk <= kTopBlocks;
   const int nsel = every ? nblk : d.sel_n[r];
   return {nblk, nsel, nsel * kCompress + (p + 1 - nblk * kCompress), every};
 }
 int tok_of(const Data &d, int r, const RowToks &rt, int lt) {
-  return rt.every ? lt
-         : lt < rt.nsel * kCompress ? d.sel[static_cast<size_t>(r) * kTopBlocks + lt / kCompress] * kCompress + (lt % kCompress)
-                                    : rt.nblk * kCompress + (lt - rt.nsel * kCompress);
+  const int tok = rt.every ? lt
+                  : lt < rt.nsel * kCompress ? d.sel[static_cast<size_t>(r) * kTopBlocks + lt / kCompress] * kCompress + (lt % kCompress)
+                                             : rt.nblk * kCompress + (lt - rt.nsel * kCompress);
+  const int p0 = d.pos[0];
+  return d.tw && tok >= p0 ? p0 + static_cast<int>((tree_anc(d.tw, r) >> (4 * (tok - p0))) & 15u) : tok;
 }
 int slot_of(const Data &d, int tok) { return d.pages[tok / kPage] * kPage + tok % kPage; }
 int v_code(const Data &d, int slot, int j) {
@@ -1061,7 +1084,7 @@ int make_fixture(const std::string &dir, const std::string &id, const Case &c, c
   std::snprintf(m, sizeof m,
                 "{\n  \"schema\": \"org.xenithium.xrv.fixture\",\n  \"schema_version\": 2,\n  \"fixture_id\": \"%s\",\n"
                 "  \"kernel\": {\"id\": \"qsa.attention.g8\", \"version\": 1, \"implementation\": \"xenithium::kernels::xrv::qsa_attention\"},\n"
-                "  \"operation\": {\"rows\": %d, \"first_position\": %d, \"q_heads\": 16, \"kv_heads\": 2, \"cards\": 2, \"local_q_heads\": 8, \"local_kv_heads\": 1, \"pool_pages\": %d, \"slots\": 1},\n"
+                "  \"operation\": {\"rows\": %d, \"first_position\": %d, \"q_heads\": 16, \"kv_heads\": 2, \"cards\": 2, \"local_q_heads\": 8, \"local_kv_heads\": 1, \"pool_pages\": %d, \"slots\": 1, \"tree_word_hex\": \"%llx\"},\n"
                 "  \"tp\": {\"rank\": 0, \"size\": 2},\n"
                 "  \"quantization\": {\"kv\": \"%s\", \"key_scale\": \"float32-per-token\", \"value_scale\": \"bf16-per-32-dims\", \"value_rotation\": \"%s\"},\n"
                 "  \"position\": {\"causal\": true, \"tokens_per_block\": 4, \"page_size\": 64, \"top_blocks\": 512, \"rows\": \"consecutive positions from first_position, slot 0, the page table maps its logical pages\"},\n"
@@ -1072,7 +1095,7 @@ int make_fixture(const std::string &dir, const std::string &id, const Case &c, c
                 "\"tolerance\": {\"scaled_error_max\": %.10g, \"bf16_mismatch_fraction_max\": %.10g}},\n"
                 "  \"provenance\": {\"origin\": \"synthetic\", \"distribution\": \"%s\", \"seed\": %llu},\n"
                 "  \"tensors\": {\n",
-                id.c_str(), M, c.p0, P, kv_name(c.kv), rot ? "hadamard-32 per 32-dim block (vrot.hpp)" : "none", kTolScaled, kTolMismatch, dist_name,
+                id.c_str(), M, c.p0, P, static_cast<unsigned long long>(c.tree), kv_name(c.kv), rot ? "hadamard-32 per 32-dim block (vrot.hpp)" : "none", kTolScaled, kTolMismatch, dist_name,
                 static_cast<unsigned long long>(c.seed));
   const std::string man = std::string(m) + tj + "  }\n}\n";
   if (!write_file(dir + "/manifest.json", man.data(), man.size())) return 1;
@@ -1118,6 +1141,7 @@ bool load_fixture(const std::string &dir, Fixture &F) {
   d.P = static_cast<int>(json_int(man, "pool_pages"));
   F.kv = json_str(man, "kv", man.find("\"quantization\""));
   d.vrot = F.kv == "int8-v4h";
+  d.tw = std::strtoull(json_str(man, "tree_word_hex").c_str(), nullptr, 16);
   d.q = as_vec<uint16_t>(b[0]); d.gate = as_vec<uint16_t>(b[1]); d.pos = as_vec<int>(b[2]); d.pages = as_vec<int>(b[3]);
   d.k = as_vec<int8_t>(b[4]); d.ks = as_vec<float>(b[5]); d.v = as_vec<uint8_t>(b[6]); d.vs = as_vec<uint16_t>(b[7]);
   d.sel = as_vec<int32_t>(b[8]); d.sel_n = as_vec<int32_t>(b[9]); F.gold = as_vec<uint16_t>(b[10]);
@@ -1126,8 +1150,8 @@ bool load_fixture(const std::string &dir, Fixture &F) {
       d.pages.size() != static_cast<size_t>(d.P) || d.k.size() != T * kD || d.ks.size() != T || d.v.size() != T * kD / 2 || d.vs.size() != T * kNGrp ||
       d.sel.size() != M * kTopBlocks || d.sel_n.size() != M || F.gold.size() != d.q.size()) { std::fprintf(stderr, "%s: tensor shapes disagree with the manifest\n", dir.c_str()); return false; }
   for (int r = 0; r < d.M; ++r) {
-    const int p = d.pos[r], nblk = (p + 1) / kCompress;
-    if (p != d.pos[0] + r || p < 0 || p / kPage >= d.P || d.sel_n[r] != std::min(nblk, kTopBlocks)) { std::fprintf(stderr, "row %d: position / count invalid\n", r); return false; }
+    const int p = d.pos[r], nblk = (vpos(d, r) + 1) / kCompress;
+    if ((d.tw && (d.M > 16 || ((d.tw & 1) && r > 0 && tree_parent(d.tw, r) >= r))) || p != d.pos[0] + r || p < 0 || p / kPage >= d.P || d.sel_n[r] != std::min(nblk, kTopBlocks)) { std::fprintf(stderr, "row %d: position / count invalid\n", r); return false; }
     for (int i = 0; i < d.sel_n[r] && nblk > kTopBlocks; ++i) {
       const int s = d.sel[static_cast<size_t>(r) * kTopBlocks + i];
       if (s < 0 || s >= nblk || (i && s <= d.sel[static_cast<size_t>(r) * kTopBlocks + i - 1])) { std::fprintf(stderr, "row %d: selection not ascending / in range\n", r); return false; }
@@ -1143,7 +1167,7 @@ int cmd_cpu(const std::string &dir) {
   const Data &d = F.d;
   const Ref R = reference(d);
   if (golden(d, R) != F.gold) { std::printf("FAIL %s: the independent golden does not reproduce (a refresh needs review)\n", dir.c_str()); return 1; }
-  std::printf("%s: %s, %d rows at %d; golden reproduced\n", dir.c_str(), F.kv.c_str(), d.M, d.pos[0]);
+  std::printf("%s: %s, %d rows at %d%s; golden reproduced\n", dir.c_str(), F.kv.c_str(), d.M, d.pos[0], d.tw ? " (a draft tree)" : "");
   int fails = 0;
   auto check = [&](const char *name, Parts &&p) {
     const Out o = merge(d, p);
@@ -1154,10 +1178,12 @@ int cmd_cpu(const std::string &dir) {
                 100.0 * g.mism / g.n, ok ? "ok" : "FAIL");
     fails += !ok;
   };
-  check("simd decode tiling (tpw 1)", emu_simd(d, 1));
-  check("simd prefill (tpw 8)", emu_simd(d, kPfTiles));
-  check("xmx form 1 (q24 per group)", emu_xmx(d, QMode::q24, nullptr));
-  check("xmx form 2 (pf2)", emu_pf2(d, nullptr));
+  check(d.tw ? "simd decode tiling, tree" : "simd decode tiling (tpw 1)", emu_simd(d, 1));
+  if (!d.tw) {  // (tree steps run the decode tiling only)
+    check("simd prefill (tpw 8)", emu_simd(d, kPfTiles));
+    check("xmx form 1 (q24 per group)", emu_xmx(d, QMode::q24, nullptr));
+    check("xmx form 2 (pf2)", emu_pf2(d, nullptr));
+  }
   std::printf("%s\n", fails ? "FAIL" : "ok");
   return fails ? 1 : 0;
 }
@@ -1191,6 +1217,7 @@ int run_suite(int argc, char **argv) {
     } else {
       std::fprintf(stderr, "usage: qsa_pf_emu [--quick] [--q int8|hilo|hilo2|hilo2h|q24|exact]\n"
                            "       qsa_pf_emu make DIR ID int8-v4|int8-v4h gauss|peaky|massive FIRST_POS ROWS SEED\n"
+                           "       qsa_pf_emu make-tree DIR ID int8-v4|int8-v4h DIST FIRST_POS PARENTS SEED  (PARENTS of rows 1..: 0,1,1,0,...)\n"
                            "       qsa_pf_emu cpu DIR          (verify the golden, run the CPU candidates against it)\n"
                            "       qsa_pf_emu compare DIR OUT  (a device replay's output.u16le against the golden)\n");
       return 2;
@@ -1255,6 +1282,25 @@ int main(int argc, char **argv) {
     k.M = std::atoi(argv[7]);
     k.seed = std::strtoull(argv[8], nullptr, 10);
     if (k.p0 < 0 || k.M < 1 || k.M > 4096) return run_suite(2, argv);
+    return make_fixture(argv[2], argv[3], k, argv[5]);
+  }
+  if (c == "make-tree" && argc == 9) {  // make-tree DIR ID KV DIST FIRST_POS PARENTS SEED (PARENTS: rows 1.. as "0,1,1,0")
+    Case k;
+    const std::string kv = argv[4], dist = argv[5];
+    k.kv = kv == "int8-v4" ? Kv::i8v4 : Kv::i8v4h;
+    k.dist = dist == "gauss" ? Dist::gauss : dist == "peaky" ? Dist::peaky : Dist::massive;
+    k.p0 = std::atoi(argv[6]);
+    k.seed = std::strtoull(argv[8], nullptr, 10);
+    k.tree = 1;
+    int j = 1;
+    for (const char *s = argv[7]; *s; ++j) {
+      const int par = std::atoi(s);
+      if (j > 15 || par < 0 || par >= j) return run_suite(2, argv);
+      k.tree |= static_cast<uint64_t>(par) << (4 * j);
+      while (*s && *s != ',') ++s;
+      if (*s == ',') ++s;
+    }
+    k.M = j;
     return make_fixture(argv[2], argv[3], k, argv[5]);
   }
   if (c == "cpu" && argc == 3) return cmd_cpu(argv[2]);

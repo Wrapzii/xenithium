@@ -76,6 +76,8 @@ int main(int argc, char **argv) {
   if (man.find("\"qsa.attention.g8\"") == std::string::npos) fail(dir + " is not a qsa.attention.g8 fixture");
   const int rows = static_cast<int>(json_int(man, "rows")), p0 = static_cast<int>(json_int(man, "first_position")), P = static_cast<int>(json_int(man, "pool_pages"));
   const std::string kvn = json_str(man, "kv", man.find("\"quantization\""));
+  const uint64_t tw = std::strtoull(json_str(man, "tree_word_hex", 0).c_str(), nullptr, 16);  // a draft tree step (one segment)
+  if (tw && (tiles != 1 || rows > k::kTreeRows)) fail("a tree fixture replays the decode tiling (--tiles 1), at most 16 rows");
   if (rows < 1 || p0 < 0 || P < 1 || (kvn != "int8-v4" && kvn != "int8-v4h")) fail("manifest dimensions / kv");
   constexpr int kD = k::kQsaDim, kG = 8, kPage = k::kQsaPage;
   auto tensor = [&](const char *name, size_t bytes) {
@@ -132,14 +134,18 @@ int main(int argc, char **argv) {
   sc.sel_n = static_cast<int32_t *>(dev(seln.size(), seln.data()));
   sc.part = static_cast<float *>(dev(static_cast<size_t>(rows) * s.hkv() * k::kQsaTiles * kG * (kD + 16) * 4, nullptr));
   sc.attn = static_cast<k::qsa_bf16 *>(dev(QE * 2, nullptr));
-  const int32_t rec0 = p0;
-  const int32_t *rec = static_cast<const int32_t *>(dev(4, &rec0));
+  // records: stride 0 (one int: row 0's position, rows consecutive on slot 0), or one tree segment's kSegRec ints
+  std::vector<int32_t> recs(k::kSegRec, 0);
+  recs[k::kSegPos] = p0;
+  if (tw) k::rec_word_set(recs.data(), k::kSegTree, k::kSegTreeHi, tw);
+  const int32_t *rec = static_cast<const int32_t *>(dev(recs.size() * 4, recs.data()));
+  const int stride = tw ? k::kSegRec : 0, seg_rows = tw ? rows : 0;
   q.wait_and_throw();
 
   std::vector<double> ev_ms, wall_ms;
   for (int it = 0; it < warmup + repeat; ++it) {
     const auto t0 = std::chrono::steady_clock::now();
-    const k::QsaEvents e = k::xrv::qsa_attention(q, s, rows, c, rec, 0, 0, sc, ldy, tiles);
+    const k::QsaEvents e = k::xrv::qsa_attention(q, s, rows, c, rec, stride, seg_rows, sc, ldy, tiles, tw != 0);
     e.merge.wait_and_throw();
     const auto t1 = std::chrono::steady_clock::now();
     if (it < warmup) continue;
@@ -153,10 +159,10 @@ int main(int argc, char **argv) {
   FILE *f = std::fopen(out.c_str(), "wb");
   if (!f || std::fwrite(o.data(), 2, o.size(), f) != o.size() || std::fclose(f) != 0) fail("cannot write " + out);
   const char *xm = std::getenv("XEN_QSA_PF_XMX");
-  std::printf("{\"fixture\": \"%s\", \"rows\": %d, \"first_position\": %d, \"kv\": \"%s\", \"tiles\": %d, \"XEN_QSA_PF_XMX\": \"%s\", \"device\": \"%s\", "
+  std::printf("{\"fixture\": \"%s\", \"rows\": %d, \"first_position\": %d, \"kv\": \"%s\", \"tiles\": %d, \"tree_word_hex\": \"%llx\", \"XEN_QSA_PF_XMX\": \"%s\", \"device\": \"%s\", "
               "\"timing\": {\"device_event_ms\": {\"median\": %.4f, \"p90\": %.4f, \"min\": %.4f}, \"host_wall_ms\": {\"median\": %.4f, \"p90\": %.4f}, "
               "\"warmup\": %d, \"repeat\": %d, \"scope\": \"attention + merge, H2D / D2H excluded\"}}\n",
-              dir.c_str(), rows, p0, kvn.c_str(), tiles, xm ? xm : "", devs[device].get_info<sycl::info::device::name>().c_str(), pct(ev_ms, 0.5), pct(ev_ms, 0.9),
+              dir.c_str(), rows, p0, kvn.c_str(), tiles, static_cast<unsigned long long>(tw), xm ? xm : "", devs[device].get_info<sycl::info::device::name>().c_str(), pct(ev_ms, 0.5), pct(ev_ms, 0.9),
               pct(ev_ms, 0.0), pct(wall_ms, 0.5), pct(wall_ms, 0.9), warmup, repeat);
   return 0;
 }

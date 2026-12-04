@@ -1514,16 +1514,21 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
 namespace xrv {
 
 QsaEvents qsa_attention(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const int32_t *rec, int stride, int seg_rows,
-                        const QsaScratch &sc, int ldy, int tpw) {
+                        const QsaScratch &sc, int ldy, int tpw, bool tree) {
   check_heads(s, "qsa xrv attention");
-  if (rows < 1 || (tpw != 1 && tpw != kQsaPfTiles) || !seg_rows_ok(rows, seg_rows, stride) || ldy < s.q_n())
+  if (rows < 1 || (tpw != 1 && tpw != kQsaPfTiles) || !seg_rows_ok(rows, seg_rows, stride) || ldy < s.q_n() || (tree && (tpw != 1 || stride < kSegRec)))
     throw std::invalid_argument("qsa xrv attention: rows >= 1, 1 or kQsaPfTiles tiles per work-group, valid segments and projection stride");
   if (!rec || !c.k || !c.v || !c.pages || (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) || !sc.q || !sc.y || !sc.sel || !sc.sel_n || !sc.part || !sc.attn)
     throw std::invalid_argument("qsa xrv attention: the cache, records, query, projections, selection, partials and output are required");
   const SegW sw{rec, stride, seg_rows};
   QsaEvents e;
-  e.attn = attn_kv(q, s, rows, c, sw, sc, tpw);
-  e.merge = merge_kv(q, s, rows, ldy, sw, sc, tpw);
+  if (tree) {  // the tree-verify instances (decode tiling): rows read their path from their records' tree words
+    e.attn = attn_kv<true>(q, s, rows, c, sw, sc, 1);
+    e.merge = merge_kv<true>(q, s, rows, ldy, sw, sc, 1);
+  } else {
+    e.attn = attn_kv(q, s, rows, c, sw, sc, tpw);
+    e.merge = merge_kv(q, s, rows, ldy, sw, sc, tpw);
+  }
   return e;
 }
 
