@@ -36,6 +36,19 @@
 namespace xenithium::arch::qwen38 {
 
 namespace k = xenithium::kernels;
+
+sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes) {
+  static const bool as_memcpy = std::getenv("XEN_QWEN4_D2D_MEMCPY") != nullptr;  // the race study: the old d2d memcpy
+  if (as_memcpy) return q.memcpy(dst, src, bytes);
+  if (bytes % 4 == 0 && reinterpret_cast<uintptr_t>(dst) % 4 == 0 && reinterpret_cast<uintptr_t>(src) % 4 == 0) {
+    auto *d = static_cast<uint32_t *>(dst);
+    const auto *s = static_cast<const uint32_t *>(src);
+    return q.parallel_for(sycl::range<1>(bytes / 4), [=](sycl::id<1> i) { d[i] = s[i]; });
+  }
+  auto *d = static_cast<uint8_t *>(dst);
+  const auto *s = static_cast<const uint8_t *>(src);
+  return q.parallel_for(sycl::range<1>(bytes), [=](sycl::id<1> i) { d[i] = s[i]; });
+}
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, int)> &on_rows, int32_t next_after) {
@@ -1341,8 +1354,8 @@ void Model::pf_finish() {
   // Qwen4: the call's layers done before its head. Without this wait the head's rows come out wrong and differ from
   // run to run (pf ppl 18-14,000 vs 6.67 on the H2 prompt, worse after a decode on the slot); a device barrier here does
   // not remove it. Outside the recorded layers, and the head waits per slice anyway (no measurable cost).
-  static const bool no_wait = std::getenv("XEN_QWEN4_PF_NOWAIT") != nullptr;  // the race study turns it off
-  if (cfg_.family == Config::Family::qwen4 && !no_wait)
+  static const bool pf_wait = std::getenv("XEN_QWEN4_PF_WAIT") != nullptr;  // the race study turns it on
+  if (cfg_.family == Config::Family::qwen4 && pf_wait)
     for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
   slot_ = R.slot;  // the drafter's pass 1 names it (decode steps between the parts do not move it)
   const int H = cfg_.hidden, W = hs_.shape.width();
@@ -1396,12 +1409,32 @@ void Model::pf_finish() {
       hst.cur = v.cur ^ shift_cur[c];
       hst.lcur = v.lcur ^ shift_lcur[c];
       hst.lora_ld = v.lora_ld;
-      q.memcpy(hst.res[hst.cur], v.res[v.cur], static_cast<size_t>(k::kDecodeRows) * W * 2);
-      q.memcpy(hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
+      copy_kernel(q, hst.res[hst.cur], v.res[v.cur], static_cast<size_t>(k::kDecodeRows) * W * 2);  // final_mix reads both right behind
+      copy_kernel(q, hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
+    }
+    static const bool headsum = std::getenv("XEN_QWEN4_PF_HEADSUM") != nullptr;  // the race study: the head's inputs / output per slice
+    auto hsum = [&](const void *dev, size_t bytes) {
+      std::vector<uint8_t> h(bytes);
+      fab_.compute(0).memcpy(h.data(), dev, bytes).wait();
+      uint64_t x = 1469598103934665603ull;
+      for (uint8_t b : h) x = (x ^ b) * 1099511628211ull;
+      return static_cast<unsigned long long>(x);
+    };
+    if (headsum) {
+      const k::HcState v = view(cs[0], s);
+      const k::HcState &hst = head_->state(0);
+      std::printf("pfhead s %d rows %d v.cur %d v.lcur %d ld %d hst.cur %d lcur %d | v.res %016llx v.lora %016llx blk %016llx | hst.res %016llx hst.lora %016llx
+", s, rows, v.cur, v.lcur,
+                  v.lora_ld, hst.cur, hst.lcur, hsum(v.res[v.cur], 4ull * W * 2), hsum(v.lora[v.lcur], 4ull * v.lora_ld * 4), hsum(rows_at(cards_[0]->pf.ym, s), 4ull * H * 2),
+                  hsum(hst.res[hst.cur], 4ull * W * 2), hsum(hst.lora[hst.lcur], 4ull * v.lora_ld * 4));
     }
     head_->final_mix(rows, per_card([&](int c) { return rows_at(cards_[static_cast<size_t>(c)]->pf.ym, s); }));
     head_->lm_pick(rows);
     head_->wait();
+    if (headsum)
+      std::printf("pfhead s %d out %016llx logits %016llx
+", s, hsum(head_->card(0).out, static_cast<size_t>(rows) * H * 2),
+                  hsum(head_->card(0).logits, static_cast<size_t>(rows) * head_->vocab_per_card() * 4));
     if (on_rows) on_rows(row_base + 4 * s, rows);
     if (s == slices - 1 && next_after < 0) last_picks = head_->tokens(0, rows);
     if (draft_slices) {
