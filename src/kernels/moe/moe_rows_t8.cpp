@@ -266,6 +266,10 @@ int moe_rows_fused_form() {
   throw std::invalid_argument(std::string("XEN_MOE_PF_FUSED: 0, 32, 64 or 64w, not ") + v);
 }
 int moe_rows_fused_rows(int form) { return form == 1 ? 32 : 64; }
+bool moe_rows_own_sum() {
+  const char *v = std::getenv("XEN_MOE_PF_OWNSUM");
+  return v && *v && std::strcmp(v, "0");
+}
 bool moe_rows_fused_lpt() {
   const char *v = std::getenv("XEN_MOE_PF_LPT");
   return v && *v && std::strcmp(v, "0");

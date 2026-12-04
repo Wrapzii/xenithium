@@ -270,6 +270,65 @@ int main(int argc, char **argv) {
     std::printf("  %-50s weights %6.0f MB, partial rd %6.0f wr %6.0f MB, y %6.0f MB%s: %6.0f MB = %.2f ms at 456 GB/s\n", wy.name, T.weights / 1e6, T.acc_rd / 1e6, T.acc_wr / 1e6,
                 T.y / 1e6, wy.elem == 8 ? ", + clear + int64 -> fp32 pass" : wy.elem ? ", + clear" : "", tot / 1e6, tot / 456e9 * 1e3);
   }
+  // ---- 3. the own-row combine inside the two-card split sum (XEN_MOE_PF_OWNSUM), on 512 rows of the routing ----
+  {
+    const int M = std::min(m, 512);
+    std::vector<int> cnt(kE, 0), off(kE, 0), cur(kE, 0);
+    for (size_t a = 0; a < static_cast<size_t>(M) * kK; ++a) ++cnt[ids[a]];
+    for (int e = 1; e < kE; ++e) off[e] = off[e - 1] + cnt[e - 1];
+    std::vector<int> slot(static_cast<size_t>(M) * kK);
+    std::vector<size_t> order(slot.size());
+    std::iota(order.begin(), order.end(), 0);
+    for (size_t i = order.size() - 1; i > 0; --i) std::swap(order[i], order[g.next() % (i + 1)]);  // the atomics' list order
+    for (size_t a : order) slot[a] = off[ids[a]] + cur[ids[a]]++;
+    std::vector<float> topw(slot.size()), sy(static_cast<size_t>(M) * kH), sg(M);
+    for (int r = 0; r < M; ++r) {
+      double z = 0;
+      for (int j = 0; j < kK; ++j) z += topw[static_cast<size_t>(r) * kK + j] = static_cast<float>(std::exp(g.gauss()));
+      for (int j = 0; j < kK; ++j) topw[static_cast<size_t>(r) * kK + j] = static_cast<float>(topw[static_cast<size_t>(r) * kK + j] / z);
+      sg[r] = static_cast<float>(g.uni());
+    }
+    for (auto &v : sy) v = static_cast<float>(g.gauss());
+    std::vector<uint16_t> yc[2];  // each card's y (its half of every expert's columns: different values)
+    for (int c = 0; c < 2; ++c) {
+      yc[c].resize(slot.size() * kH);
+      for (auto &v : yc[c]) v = bf16_bits(static_cast<float>(0.05 * g.gauss()));
+    }
+    // moe_rows' combine of one row on one card (ascending expert, acc = y x w + acc from 0)
+    auto combine_row = [&](int c, int r, int n) {
+      int ei[kK], pi[kK];
+      float wi[kK];
+      for (int j = 0; j < kK; ++j) {
+        const size_t at = static_cast<size_t>(r) * kK + j;
+        int x = j;
+        while (x > 0 && ei[x - 1] > ids[at]) ei[x] = ei[x - 1], pi[x] = pi[x - 1], wi[x] = wi[x - 1], --x;
+        ei[x] = ids[at], pi[x] = slot[at], wi[x] = topw[at];
+      }
+      float acc = 0.f;
+      for (int j = 0; j < kK; ++j) acc = std::fma(bf16_val(yc[c][static_cast<size_t>(pi[j]) * kH + n]), wi[j], acc);
+      return acc;
+    };
+    size_t diff = 0, total = 0;
+    for (int c = 0; c < 2; ++c) {
+      const int lo = M * c / 2, hi = M * (c + 1) / 2, peer = 1 - c;  // pair_split_owner_rows
+      // today: part[c] over every row; the peer's rows of its partial copied into recv; out = bf16(p s + (own + peer))
+      for (int r = lo; r < hi; ++r)
+        for (int n = 0; n < kH; ++n) {
+          const float own_part = combine_row(c, r, n);  // read back from part
+          const float recv = combine_row(peer, r, n);   // the peer's partial row (its combine, sent)
+          const float today = std::fma(sy[static_cast<size_t>(r) * kH + n], sg[r], own_part + recv);
+          // fused (PairSumYK): own from y in the sum kernel, row r = r0 + local row; recv / add at local row
+          const float fused_own = combine_row(c, lo + (r - lo), n);
+          const float fused = std::fma(sy[static_cast<size_t>(r) * kH + n], sg[r], fused_own + recv);
+          diff += bf16_bits(today) != bf16_bits(fused);
+          ++total;
+        }
+    }
+    std::printf("own-row combine inside the split sum (XEN_MOE_PF_OWNSUM), %d rows on two cards (owner halves, shuffled list):\n"
+                "  %zu / %zu outputs differ from combine -> partial -> sum; the partial's own rows no longer move: %.0f MB per card per layer at %d rows (write + read)\n",
+                M, diff, total, 2.0 * (m / 2) * kH * 4 / 1e6, m);
+    if (diff) return 1;
+  }
   const double ep2_y = static_cast<double>(ids.size()) * kH * 2;  // half the assignments per card, written + read
   std::printf("  %-50s y %.0f MB instead of %.0f MB (half the assignments per card), the weights as today\n", "EP2: bf16 y as today", ep2_y / 1e6, 2 * ep2_y / 1e6);
   return 0;

@@ -118,6 +118,10 @@ struct MoeRowsWire {
   // term for its own rows only, so the shared expert runs on the card's own rows only. A row's bits are the whole
   // call's (the shared expert's GEMMs keep a row's bits whatever the rows beside it).
   bool shared_own_rows = false;
+  // With send, two cards (XEN_MOE_PF_OWNSUM, moe_rows_own_sum): the card's own rows are not combined here; the caller's
+  // pair_split_finish combines them from y inside its sum (PairSplitAdd::y), so the partial's own rows are never
+  // written or read (16 MB each way per card at a 4,096-row chunk of Qwen4). The same bits.
+  bool own_from_y = false;
   // Instead of send: the call's rows as several splits, in row order and covering every row. One call then serves
   // several callers' row ranges (the routed experts are cheaper per row the more rows a call has), each range's partial
   // sent as its own (its rows at part + r0 * hidden).
@@ -131,6 +135,8 @@ struct MoeRowsWire {
   WireQuad quad{};
 };
 size_t moe_rows_wire_words(const MoeShape &s, int rows_max);
+// XEN_MOE_PF_OWNSUM=1: callers set MoeRowsWire::own_from_y and PairSplitAdd::y together (read on every call).
+bool moe_rows_own_sum();
 sycl::event moe_rows_wire_init(sycl::queue &q, const MoeShape &s, int rows_max, uint32_t *inbox);
 
 // x bf16 [m][hidden]; out bf16 [m][hidden]. parity alternates per call on both cards. w.blobs: the

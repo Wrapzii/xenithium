@@ -349,7 +349,8 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
 // term (MoeRowsScratch sy x sg).
 template <class PartOf, class OutOf>
 // sent: the cards' copies already sent (pair_split_send by the producer: their events).
-void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent) {
+// own_y (MoE, two cards, with sent): the own rows' combine from y inside the sum (PairSplitAdd::y; moe_rows own_from_y).
+void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent, bool own_y) {
   const int m = pf_run_->m;
   if (nc_ < 2) throw std::logic_error("qwen38 model: the split sum needs two or four cards");
   sycl::queue *q[kMaxCards], *side[kMaxCards];
@@ -366,6 +367,10 @@ void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const
     sp[c] = K.pf.split;
     if (add) sp[c].bf16 = false;  // the MoE sums stay fp32 (its short calls' wire has no bf16 form: equal bits per call size)
     ad[c] = k::PairSplitAdd{K.pf.moe.sy, K.pf.moe.sg};
+    if (own_y) {
+      if (!sent || nc_ != 2 || !add) throw std::logic_error("qwen38 model: the own-row MoE sum needs two cards and the producers' sends");
+      ad[c].y = K.pf.moe.y, ad[c].ids = K.pf.moe.ids, ad[c].slot = K.pf.moe.slot, ad[c].topw = K.pf.moe.topw, ad[c].topk = cfg_.topk;
+    }
   }
   sycl::event prev[kMaxCards];
   if (pf_eprof())
@@ -1025,6 +1030,9 @@ void Model::pf_layers(int count) {
   // pf_split_sum finishes. TP1 has no two-card sum (no split, no sends); TP4 splits as TP2 (each card owns a quarter of
   // the rows; the thresholds are TP2's).
   const bool split = nc_ > 1 && m >= kPfSplitMinRows, send_ok = nc_ > 1 && m >= k::kPairSplitSendMinRows;
+  // XEN_MOE_PF_OWNSUM: two cards with sends: the MoE's own-row combine runs inside the split sum (the partial's own rows
+  // are never written or read; the same bits)
+  const bool own_sum = split && send_ok && nc_ == 2 && k::moe_rows_own_sum();
   const int l_end = std::min(L, R.l + count);
   // the layer-ahead fetch: nothing is fetched across the parts of a split call (the lending may change between them),
   // so a part starts with its first layer's fetch
@@ -1156,12 +1164,13 @@ void Model::pf_layers(int count) {
         if (send_ok) {
           send[c] = {&*K.pf.side, &msp, k::pair_split_next_seq(pf_split_seq_)};
           mw.send = &send[c];
+          mw.own_from_y = own_sum;  // the own rows' combine inside pf_split_sum's sum (XEN_MOE_PF_OWNSUM)
         }
         const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
       }
-      if (split) pf_split_sum([&](Card &K) { return K.pf.moe.part; }, [&](Card &K) { return K.pf.ym; }, true, 2, send_ok ? sent : nullptr);
+      if (split) pf_split_sum([&](Card &K) { return K.pf.moe.part; }, [&](Card &K) { return K.pf.ym; }, true, 2, send_ok ? sent : nullptr, own_sum);
       if (R.fetch) pf_fetch_some(l + 1 < l_end ? pf_fetch_gap(l + 1, 1) : 0, -1, fetch_last);
       pf_moe_parity_ ^= 1;
       // the routing (card 0's; both cards route the same rows identically)

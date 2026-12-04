@@ -919,7 +919,7 @@ class Model {
   void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0);
   void pf_lane_wait(int lane);                   // each card waits for the other owners' rows of the lane's last share
   template <class PartOf, class OutOf>
-  void pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent = nullptr);  // prefill.cpp
+  void pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent = nullptr, bool own_y = false);  // prefill.cpp
   void pf_split_wait();  // the pending split sum's peer rows (both cards), if any
   // the chunk's mixer on card c; when `block` is the pending split sum's output, the card's
   // own rows first, then the wait, then the peer's (bit-identical to one call)

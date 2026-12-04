@@ -826,10 +826,15 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   }
   if (overlap) {
     // the card's own rows after the shared expert (the other cards' went first, their copy runs beside)
-    for (const MoeSplitPart &p : parts) {
-      int lo = 0, hi = 0;
-      own_rows(p, &lo, &hi);
-      ev.combine = combine<false, true>(q, s, lo, hi - lo, r0, r1, sc, MoeRowsWire{}, 0, out);
+    if (wire->own_from_y) {  // the caller's pair_split_finish combines the own rows from y (PairSplitAdd::y)
+      if (parts.size() != 1 || parts[0].r0 != 0 || parts[0].send->sp->cards != 2) throw std::invalid_argument("moe_rows: own_from_y needs one two-card send");
+      ev.combine = q.ext_oneapi_submit_barrier();
+    } else {
+      for (const MoeSplitPart &p : parts) {
+        int lo = 0, hi = 0;
+        own_rows(p, &lo, &hi);
+        ev.combine = combine<false, true>(q, s, lo, hi - lo, r0, r1, sc, MoeRowsWire{}, 0, out);
+      }
     }
   } else if (wire && wire->split) {
     ev.combine = combine<false, true>(q, s, 0, m, r0, r1, sc, MoeRowsWire{}, 0, out);
