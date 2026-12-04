@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B on two B60: capacity and speed plan
 
-The targets on two Arc Pro B60 (TP2): a KV pool of at least 2,000,000 tokens, prefill at 6,500 tok/s or more, and
-generation at 450 tok/s or more per request (single stream, speculative). This file has the plan. The measurements
+The targets on two Arc Pro B60 (TP2): a KV pool of at least 2,000,000 tokens, prefill at 8,000 tok/s (6,500 the
+floor; the same model prefills ~12,000 tok/s on one Radeon AI PRO R9700 of similar matrix throughput), and generation
+at 450 tok/s or more per request (single stream, speculative). This file has the plan. The measurements
 are added below it as they come. The model and its gates are in [qwen4-moe.md](qwen4-moe.md) and
 [qwen4-executor.md](qwen4-executor.md).
 
@@ -178,7 +179,10 @@ full lm_head per draft step (3 x 255 MB = 1.9 ms per step), so `--draft-vocab` m
 - **Lossless:** step graphs (already on), fewer launches and fused reduces, a cheaper 16-row GDN core (the 27B's
   open item), the fa-body decode attention for long chains (xq.21).
 
-### Prefill: 6,500 tok/s = a 4,096-row chunk in 630 ms
+### Prefill: 8,000 tok/s = a 4,096-row chunk in 512 ms (6,500: 630 ms)
+
+Plan: profile a whole chunk end to end (`XEN_PF_PROFILE=1` phases, `XEN_PF_LOG` gathers) and attack the largest
+pieces: the n-gram gather, attention + indexer, the GDN chunk path, launches / syncs, the TP2 exchanges.
 
 **Compute.** It is not the limit:
 
