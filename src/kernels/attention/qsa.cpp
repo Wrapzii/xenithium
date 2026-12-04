@@ -608,8 +608,8 @@ namespace {
 // ---- attention: one work-group per (row, kv head, 64-token tile of the row's selection).
 // 16 items x 16 dims: each K / V byte is read once; partial q.k per item, summed in SLM in item
 // order; softmax per head over the tile; P V per item; (o, max, sum) per head to `part`.
-// kLines (int8 K, six q heads per kv head = four cards; decode steps and the prefill's tile groups, TPW > 1): the
-// scores' K by whole cache lines. An item takes a quarter of the dims (64 bytes = one line per token) of a quarter of
+// kLines (int8 K, six or eight q heads per card and kv head: qwen38 on four cards, Qwen4's 16 / 2 heads; decode steps and
+// the prefill's tile groups, TPW > 1): the scores' K by whole cache lines. An item takes a quarter of the dims (64 bytes = one line per token) of a quarter of
 // the tile's tokens and computes that quarter's four 16-dim partials; the partials are then summed over the 16 dim
 // groups in the same order as without kLines, so every score has the same bits, and the tile needs two barriers for
 // its scores instead of eight.
@@ -644,7 +644,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
   constexpr bool V4 = KV == QsaKv::i8v4;  // V as int4 codes, two per byte
   constexpr int kI = 16, kE = I8 ? 1 : 2;
   constexpr int kTokOff = 0, kKsOff = kTokOff + kTile, kVsOff = kKsOff + kTile;            // floats / ints
-  constexpr bool kLines = I8 && (G == 6 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
+  constexpr bool kLines = I8 && (G < 12 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
   constexpr int kLq = 4;                               // kLines: an item = 1 / kLq of the dims x 1 / kLq of the tile's tokens
   constexpr int kSubs = kTile / 16;
   static_assert(kI == kLq * kLq && kD == kLq * 64 && kSubs == kLq, "kLines: 16 items = 4 dim quarters (a 64-byte line each) x 4 x 16 tokens");
@@ -695,9 +695,9 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
         // sum 0, o 0: the partner's combine waits for them)
         if (!kWhole && tg * TPW * kTile >= ntok) return;
         auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
-        // the DPAS split: 12 heads = 8 + 4 rows; 6 heads (TP4) = one 8-row call, rows 6-7 zero (a DPAS
-        // row's sums do not depend on the other rows: each head's bits are the 12-head kernel's)
-        static_assert(G == 12 || G == 6, "attention DPAS split: 8 + 4 heads, or 6 in 8 rows");
+        // the DPAS split: 12 heads = 8 + 4 rows; 8 heads (Qwen4: 16 q / 2 kv) = one 8-row call; 6 heads (TP4) = one 8-row
+        // call, rows 6-7 zero (a DPAS row's sums do not depend on the other rows: each head's bits are the 12-head kernel's)
+        static_assert(G == 12 || G == 8 || G == 6, "attention DPAS split: 8 + 4 heads, 8, or 6 in 8 rows");
         constexpr int kQA = G > 8 ? G : 8;  // A operand rows
         // q of this item's dims, [head][dims]: its 16-dim group, or (kLines) its quarter of the dims = four groups
         constexpr int kQd = kLines ? kD / kLq : 16;
@@ -1254,11 +1254,16 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
     default: return attn<QsaKv::bf16, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
   }
 }
-// the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 6 (four cards)
+// the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 8 (Qwen4's 16 / 2 heads on
+// one / two cards), 6 (four cards)
 template <bool TREE = false>
 sycl::event attn_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
   if (s.kv_ways() > 1) return attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
-  return s.lgrp() == 6 ? attn_kv_g<6, TREE>(q, s, rows, c, sw, sc, tpw) : attn_kv_g<12, TREE>(q, s, rows, c, sw, sc, tpw);
+  switch (s.lgrp()) {
+    case 6: return attn_kv_g<6, TREE>(q, s, rows, c, sw, sc, tpw);
+    case 8: return attn_kv_g<8, TREE>(q, s, rows, c, sw, sc, tpw);
+    default: return attn_kv_g<12, TREE>(q, s, rows, c, sw, sc, tpw);
+  }
 }
 // XEN_DEC_PROFILE: the stage's stamp word (QsaScratch::stamps), when the caller asked for stamps (stamp_stage)
 // sel_n_of_blocks: every row's selected-block count, min(complete blocks, 512)
@@ -1310,13 +1315,14 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
   }
   stamp_stage(q, sc, QsaStage::attention);
 }
-// The heads' split and the attention kernel's groups: 12 or 6 q heads per card and kv head (a model of 12 q heads per kv
-// head on one / two / four cards, or of 6 on one / two: every head of a group is computed alike, its bits do not depend on
-// the group's other heads); the split by tokens attends with all 12 q heads of the kv head.
+// The heads' split and the attention kernel's groups: 12, 8 or 6 q heads per card and kv head (qwen38's 12 q heads per kv
+// head on one / two / four cards, Qwen4's 8 on one / two, a 6-head model on one / two: every head of a group is computed
+// alike, its bits do not depend on the group's other heads); the split by tokens attends with all 12 q heads of the kv
+// head (Qwen4 on four cards is not built: 4 q heads per card).
 void check_heads(const QsaShape &s, const char *who) {
-  if (!s.split_ok() || (s.lgrp() != 12 && s.lgrp() != 6) || (s.kv_ways() > 1 && s.grp() != 12))
+  if (!s.split_ok() || (s.lgrp() != 12 && s.lgrp() != 8 && s.lgrp() != 6) || (s.kv_ways() > 1 && s.grp() != 12))
     throw std::invalid_argument(std::string(who) + ": heads must split over the cards (whole kv heads per card, or a kv head's q heads over its cards); "
-                                "the attention kernel is built for 12 or 6 q heads per card and kv head (the KV split by tokens: 12 per kv head)");
+                                "the attention kernel is built for 12, 8 or 6 q heads per card and kv head (the KV split by tokens: 12 per kv head)");
 }
 // The split by tokens' scratch and mailbox (rows: the call's rows).
 void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int rows, const char *who) {

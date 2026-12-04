@@ -40,15 +40,27 @@ void expect(bool ok, const std::string &what) {
 float bfr(float v) { return k::bf16_value(k::bf16_bits(v)); }
 const char *kv_name(k::QsaKv kv) { return kv == k::QsaKv::i8 ? "int8" : kv == k::QsaKv::i8v4 ? "int8-v4" : "bf16"; }
 
+// bf16 steps between a device value and bf16(ref): |dev - r| over r's bf16 spacing (2^(e - 8) for |r| in [2^(e-1), 2^e))
+double bf16_steps(float dev, double ref) {
+  const float r = bfr(static_cast<float>(ref));
+  int e = 0;
+  std::frexp(std::max(std::fabs(r), 1e-30f), &e);
+  return std::fabs(static_cast<double>(dev) - r) / std::ldexp(1.0, e - 8);
+}
 struct BoundCmp {
   double scaled = 0, w_dev = 0, w_ref = 0;
   size_t off = 0, n = 0;
+  double steps = 0;        // the largest bf16_steps
+  size_t over1 = 0;        // elements more than one bf16 step from bf16(ref)
   void add_row(const float *dev, const double *ref, int len) {
     double ss = 0;
     for (int i = 0; i < len; ++i) ss += ref[i] * ref[i];
     const double rms = std::sqrt(ss / len);
     for (int i = 0; i < len; ++i) {
       ++n;
+      const double st = bf16_steps(dev[i], ref[i]);
+      steps = std::max(steps, st);
+      over1 += st > 1.0;
       off += dev[i] != bfr(static_cast<float>(ref[i]));
       const double sc = std::fabs(dev[i] - ref[i]) / std::max({std::fabs(ref[i]), rms, 1e-30});
       if (!(sc <= scaled)) {
@@ -64,9 +76,9 @@ struct BoundCmp {
   }
   bool ok(double bound, double frac) const { return scaled <= bound && off <= frac * n; }
   std::string text() const {
-    char b[160];
-    std::snprintf(b, sizeof b, "worst %.2e of max(|ref|, rms) (dev %.6g ref %.6g), %zu / %zu differ (%.3f %%)", scaled, w_dev, w_ref, off, n,
-                  100.0 * off / std::max<size_t>(1, n));
+    char b[240];
+    std::snprintf(b, sizeof b, "worst %.2e of max(|ref|, rms) (dev %.6g ref %.6g), %zu / %zu differ (%.3f %%), max %.3g bf16 steps, %zu > 1 step", scaled,
+                  w_dev, w_ref, off, n, 100.0 * off / std::max<size_t>(1, n), steps, over1);
     return b;
   }
 };
@@ -1992,6 +2004,20 @@ int main() {
       const Model m6 = make_model(2560, 21, 12), im6 = make_int_model(2560, 23, 12);
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m6, kv, "group 6 (h 2560, 12 q / 2 kv heads)");
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im6, kv, 2000, 300, "group 6, integer data,");
+    }
+    // Qwen4-35B-A3B's group: 16 q / 2 kv heads = 8 q heads per kv head, one 8-row DPAS call (one card: 2 kv heads x 8; two
+    // cards: one kv head and its 8 q heads each)
+    if (section("g8")) {
+      const Model m8 = make_model(2048, 31, 16), im8 = make_int_model(2048, 33, 16);
+      const char *t8 = "group 8 (h 2048, 16 q / 2 kv heads)";
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m8, kv, t8);
+      test_segments(f, m8, k::QsaKv::i8v4, "group 8, int8-v4 KV:");
+      test_every(f, m8, k::QsaKv::i8v4, t8);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, m8, kv, {1500, 9000}, "group 8 trees");
+      test_rows(f, im8, k::QsaKv::i8, 6, 37, "group 8, integer data,");
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
+      if (f.size() > 1)
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_cards(f, m8, kv, (std::string("group 8, ") + kv_name(kv) + " KV").c_str());
     }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

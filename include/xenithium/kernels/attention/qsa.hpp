@@ -16,9 +16,10 @@
 //   score(b)  = sum_h relu(iq_h . kc[b]) / sqrt(128) over the complete blocks b < (p + 1) / 4
 //   select    the top 512 blocks (ties: lowest block; all of them when there are <= 512),
 //             ascending, then the open block's tail tokens 4 nblk .. p: <= 2,051 tokens
-//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / 12); a card's work-group
-//             takes its q heads of one kv head: 12 (one or two cards), 6 (four cards: the kv head on
-//             two cards, each with 6 of its q heads; the same bits per head)
+//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / G, G = q heads per kv head:
+//             12 for Flash-Next, 8 for Qwen4-35B-A3B's 16 q / 2 kv heads); a card's work-group takes its q heads of one
+//             kv head: G (one or two cards), 6 (Flash-Next on four cards: the kv head on two cards, each with 6 of its
+//             q heads; the same bits per head)
 //   out       bf16(bf16(attn) bf16(sigmoid(gate))) . Wo^T: per card a k slice -> fp32 partials,
 //             two-card sum (wire.hpp).
 //
