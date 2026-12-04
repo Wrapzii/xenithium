@@ -162,8 +162,7 @@ std::string qwen4_effort(const text::ChatOptions &opt, std::string &err) {
           effort = to;
           static std::once_flag logged;
           std::call_once(logged, [&] {
-            std::fprintf(stderr, "qwen4 chat: reasoning_effort '%s' taken as '%s' (and medium / minimal / none as high / low / off from now on)
-",
+            std::fprintf(stderr, "qwen4 chat: reasoning_effort '%s' taken as '%s' (and medium / minimal / none as high / low / off from now on)\n",
                          std::string(from).c_str(), std::string(to).c_str());
           });
         }
