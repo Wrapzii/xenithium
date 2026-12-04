@@ -54,6 +54,7 @@
 // experts per step (unique routed experts not in VRAM: per card per layer, and the critical path
 // = sum over layers of the larger card's count, since the combine waits for the slower card).
 #include <thread>
+#include <numeric>
 #include <filesystem>
 #include <algorithm>
 #include <chrono>
@@ -445,6 +446,13 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       auto score = [&](int p0, int rows) {
         static const int sleep_ms = std::getenv("XEN_PROBE_SCORE_SLEEP_MS") ? std::atoi(std::getenv("XEN_PROBE_SCORE_SLEEP_MS")) : 0;
         if (sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));  // the race study: host time per slice
+        static const int alloc_kb = std::getenv("XEN_PROBE_SCORE_ALLOC_KB") ? std::atoi(std::getenv("XEN_PROBE_SCORE_ALLOC_KB")) : 0;
+        if (alloc_kb > 0) {  // the race study: a large host allocation freed per slice (as the --lp-out dump's top-k)
+          std::vector<int32_t> big(static_cast<size_t>(alloc_kb) * 256);
+          std::iota(big.begin(), big.end(), 0);
+          volatile int32_t sink = big.back();
+          (void)sink;
+        }
         m.logits(rows, lg);
         const auto picks = m.tokens(rows);
         if (want_hidden) {
