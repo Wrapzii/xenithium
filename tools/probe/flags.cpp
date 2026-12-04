@@ -107,6 +107,7 @@ std::string g_pf_route_trace;
 // --pf-trace-out F: probe model (rows pf) writes the first prompt's prefill trace (every module's rows, card 0, bf16) to F
 // (XPT1: per point a u32 name length, the name, u32 width, u32 rows, the bf16 rows), for a per-layer diff against a reference.
 std::string g_pf_trace_out;
+std::string g_pf_trace_points;  // --pf-trace-points P,P: only those points (each drains the queues: a race bisect)
 // --lp-time N: probe serve times only a P-token prefill plain vs with prompt
 // logprobs on the many-row head, N alternating runs each, prints the medians and a hash of the records
 // (bit-compare variants by the hash), then exits.

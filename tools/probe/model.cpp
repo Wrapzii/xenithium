@@ -485,6 +485,11 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
         const bool trace = !g_pf_trace_out.empty() && si == 0 && ci == 0;
         if (trace) {
           tr.rows = len;
+          for (size_t a = 0; a < g_pf_trace_points.size();) {
+            const size_t e = std::min(g_pf_trace_points.find(',', a), g_pf_trace_points.size());
+            tr.points.push_back(g_pf_trace_points.substr(a, e - a));
+            a = e + 1;
+          }
           m.trace_prefill(&tr);
         }
         m.prefill(tok.data(), len, score);
