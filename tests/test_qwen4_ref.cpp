@@ -15,6 +15,7 @@
 // bf16(hn_s Wfh^T)).
 // Needs no device (SYCL-compiled only because the references live in the kernels' translation units).
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -111,6 +112,44 @@ struct Ckpt {
   std::vector<int64_t> i(const std::string &n) const {
     const auto &ti = ck.at(n);
     return ints(ck.shards().at(ti.shard).path, ti);
+  }
+  bool has(const std::string &n) const { return ck.find(n) != nullptr; }
+  // bytes [r * row_bytes, (r + 1) * row_bytes) of a 2-D tensor
+  std::vector<uint8_t> row(const std::string &n, int64_t r) const {
+    const auto &ti = ck.at(n);
+    const uint64_t rb = ti.bytes / static_cast<uint64_t>(ti.dim(0));
+    m::TensorInfo one = ti;
+    one.offset = ti.offset + static_cast<uint64_t>(r) * rb;
+    one.bytes = rb;
+    return raw(ck.shards().at(ti.shard).path, one);
+  }
+  // one bf16 row as floats
+  Vec row_bf16(const std::string &n, int64_t r) const {
+    const auto b = row(n, r);
+    Vec v(b.size() / 2);
+    for (size_t j = 0; j < v.size(); ++j) {
+      uint16_t h;
+      std::memcpy(&h, b.data() + 2 * j, 2);
+      v[j] = k::bf16_value(h);
+    }
+    return v;
+  }
+  // An FP8 block-scaled matrix [n][k] (F8_E4M3 + F32 weight_scale_inv [n / B][k / B]) as exact floats code x scale (the
+  // engine's W8A16: the widened code times the block scale, no bf16 rounding of the product).
+  Vec fp8(const std::string &w, const std::string &sname, int B) const {
+    const auto &ti = ck.at(w);
+    const auto b = raw(ck.shards().at(ti.shard).path, ti);
+    const Vec sc = f(sname);
+    const int64_t n = ti.dim(0), kd = ti.dim(1), sk = (kd + B - 1) / B;
+    Vec v(static_cast<size_t>(n * kd));
+    for (int64_t r = 0; r < n; ++r)
+      for (int64_t c = 0; c < kd; ++c) v[static_cast<size_t>(r * kd + c)] = e4m3(b[static_cast<size_t>(r * kd + c)]) * sc[static_cast<size_t>((r / B) * sk + c / B)];
+    return v;
+  }
+  static float e4m3(uint8_t x) {
+    const int s = x >> 7, e = (x >> 3) & 15, mt = x & 7;
+    const float v = e ? std::ldexp(1.f + mt / 8.f, e - 7) : std::ldexp(mt / 8.f, -6);
+    return s ? -v : v;
   }
 };
 
@@ -363,30 +402,49 @@ struct MoeW {
   k::MoeRefWeights w;
   std::vector<k::MoeRefExpert> ex;
 };
-MoeW moe_weights(const Model &M, const std::string &p) {
+MoeW moe_weights(const Model &M, const std::string &p, const Vec &x, int rows) {
   const auto &c = M.c;
-  const int H = c.hidden, I = c.moe_inter, E = c.experts, SI = c.shared_inter;
+  const int H = c.hidden, I = c.moe_inter, E = c.experts;
   MoeW r;
   r.w.router = M.w.f(p + "gate.weight");
   r.w.shared_gate = M.w.f(p + "shared_expert_gate.weight");
   r.w.s_gate = M.w.f(p + "shared_expert.gate_proj.weight");
   r.w.s_up = M.w.f(p + "shared_expert.up_proj.weight");
-  const Vec sd = M.w.f(p + "shared_expert.down_proj.weight");  // [H][SI]
-  r.w.s_down = sd;
-  const Vec gu = M.w.f(p + "experts.gate_up_proj"), dn = M.w.f(p + "experts.down_proj");  // [E][2I][H], [E][H][I]
+  r.w.s_down = M.w.f(p + "shared_expert.down_proj.weight");  // [H][SI]
   r.ex.resize(E);
-  for (int e = 0; e < E; ++e) {
-    auto &x = r.ex[e];
-    x.gate.resize(static_cast<size_t>(H) * I), x.up.resize(static_cast<size_t>(H) * I), x.down.resize(static_cast<size_t>(I) * H);
+  r.w.experts.assign(E, nullptr);
+  std::set<int> need;
+  {
+    k::MoeShape ms{H, I, E, c.topk, c.shared_inter, 1, 0};
+    k::MoeRefOut ro;
+    k::moe_route_ref(ms, rows, x.data(), r.w, ro);
+    need.insert(ro.ids.begin(), ro.ids.end());
+  }
+  auto put = [&](int e, const float *g, const float *u, const float *d) {  // g, u [I][H], d [H][I] (rows = outputs)
+    auto &xe = r.ex[e];
+    xe.gate.resize(static_cast<size_t>(H) * I), xe.up.resize(static_cast<size_t>(H) * I), xe.down.resize(static_cast<size_t>(I) * H);
     for (int j = 0; j < I; ++j)
       for (int i = 0; i < H; ++i) {
-        x.gate[static_cast<size_t>(i) * I + j] = gu[(static_cast<size_t>(e) * 2 * I + j) * H + i];
-        x.up[static_cast<size_t>(i) * I + j] = gu[(static_cast<size_t>(e) * 2 * I + I + j) * H + i];
+        xe.gate[static_cast<size_t>(i) * I + j] = g[static_cast<size_t>(j) * H + i];
+        xe.up[static_cast<size_t>(i) * I + j] = u[static_cast<size_t>(j) * H + i];
       }
     for (int o = 0; o < H; ++o)
-      for (int j = 0; j < I; ++j) x.down[static_cast<size_t>(j) * H + o] = dn[(static_cast<size_t>(e) * H + o) * I + j];
+      for (int j = 0; j < I; ++j) xe.down[static_cast<size_t>(j) * H + o] = d[static_cast<size_t>(o) * I + j];
+    r.w.experts[e] = &xe;
+  };
+  if (M.w.has(p + "experts.gate_up_proj")) {  // fused BF16 [E][2I][H], [E][H][I]
+    const Vec gu = M.w.f(p + "experts.gate_up_proj"), dn = M.w.f(p + "experts.down_proj");
+    for (int e : need)
+      put(e, gu.data() + static_cast<size_t>(e) * 2 * I * H, gu.data() + (static_cast<size_t>(e) * 2 * I + I) * H, dn.data() + static_cast<size_t>(e) * H * I);
+  } else {  // per-expert FP8 blocks
+    for (int e : need) {
+      const std::string q = p + "experts." + std::to_string(e) + ".";
+      const Vec g = M.w.fp8(q + "gate_proj.weight", q + "gate_proj.weight_scale_inv", c.fp8_block),
+                u = M.w.fp8(q + "up_proj.weight", q + "up_proj.weight_scale_inv", c.fp8_block),
+                d = M.w.fp8(q + "down_proj.weight", q + "down_proj.weight_scale_inv", c.fp8_block);
+      put(e, g.data(), u.data(), d.data());
+    }
   }
-  for (auto &x : r.ex) r.w.experts.push_back(&x);
   return r;
 }
 
@@ -415,10 +473,11 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
   const std::string LM = xenithium::arch::qwen38::kPrefix;
   const std::string tag = teacher ? "" : "free.";
   // embedding -> 4 streams
-  const Vec emb = M.w.f(LM + "embed_tokens.weight");
   Vec x(static_cast<size_t>(T) * W);
-  for (int t = 0; t < T; ++t)
-    for (int s = 0; s < S; ++s) std::copy_n(emb.data() + static_cast<size_t>(ids[t]) * H, H, x.data() + (static_cast<size_t>(t) * S + s) * H);
+  for (int t = 0; t < T; ++t) {
+    const Vec e = M.w.row_bf16(LM + "embed_tokens.weight", ids[t]);
+    for (int s = 0; s < S; ++s) std::copy_n(e.data(), H, x.data() + (static_cast<size_t>(t) * S + s) * H);
+  }
   // PLE state
   const auto L = k::PleLayout::derive(c.vocab, c.ngram, c.heads_per_ngram, c.ngram_vocab_base, c.ple_seed, 0, c.ple_divisor, c.eos.at(0));
   for (int l = 0; l < c.layers; ++l) {
@@ -435,21 +494,23 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
         ctx.push(L, ids[t]);
       }
       exact("ple n-gram row ids", rid == G.i(gl + "ngram_ids"));
-      // the rows from the shards
+      // the rows from the shards, one row read per id
       const int hd = c.ple_head_dim();
-      int64_t base = 0;
-      std::vector<std::pair<int64_t, Vec>> shards;
-      for (int s = 0; s < c.ple_split_parts; ++s) {
-        Vec sh = M.w.f(wl + "ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight");
-        shards.push_back({base, std::move(sh)});
-        base += static_cast<int64_t>(shards.back().second.size()) / hd;
-      }
+      const std::string tp = wl + "ple.ple_embedding.ngram_embedding.";
+      const int64_t rps = M.w.ck.at(tp + "shard_0.weight").dim(0);
+      const bool f8 = M.w.ck.at(tp + "shard_0.weight").dtype == m::DType::f8_e4m3;
+      std::array<uint16_t, 256> lut{};
+      if (f8) lut = k::ple_fp8_lut(k::bf16_bits(M.w.f(tp + "weight_scale")[0]));
       Vec e(static_cast<size_t>(T) * c.ple_dim);
       for (size_t j = 0; j < rid.size(); ++j) {
-        const int64_t row = rid[j];
-        size_t s = 0;
-        while (s + 1 < shards.size() && shards[s + 1].first <= row) ++s;
-        std::copy_n(shards[s].second.data() + static_cast<size_t>(row - shards[s].first) * hd, hd, e.data() + j * hd);
+        const std::string sn = tp + "shard_" + std::to_string(rid[j] / rps) + ".weight";
+        if (f8) {
+          const auto b = M.w.row(sn, rid[j] % rps);
+          for (int i = 0; i < hd; ++i) e[j * hd + i] = k::bf16_value(lut[b[i]]);
+        } else {
+          const Vec rr = M.w.row_bf16(sn, rid[j] % rps);
+          std::copy_n(rr.data(), hd, e.data() + j * hd);
+        }
       }
       Vec kvw = M.w.f(wl + "ple.key_proj.weight");
       const Vec vw = M.w.f(wl + "ple.value_proj.weight");
@@ -507,7 +568,7 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
     cmp(tag + "hc injection weights", inj_weights(M, ml), G.v(gl + "mlp_inj"));
     if (teacher) u2 = G.v(gl + "mlp_mix"), res2 = G.v(gl + "mid");
     // MoE
-    const MoeW mw = moe_weights(M, wl + "mlp.");
+    const MoeW mw = moe_weights(M, wl + "mlp.", u2, T);
     k::MoeShape ms{H, c.moe_inter, c.experts, c.topk, c.shared_inter, 1, 0};
     k::MoeRefOut mo;
     k::moe_ref(ms, T, u2.data(), mw.w, mo);
@@ -561,12 +622,12 @@ void run_mtp(const Model &M, const Golden &G, const std::string &pn) {
   const int T = static_cast<int>(ids.size()) - 1;
   if (T < 1) return;
   const auto rope = k::qsa_rope_table(T + 8, k::kQsaRot, c.rope_theta, k::QsaYarn{});
-  const Vec emb = M.w.f(std::string(xenithium::arch::qwen38::kPrefix) + "embed_tokens.weight");
   const Vec h = G.v(P + "L" + std::to_string(c.layers - 1) + ".out");
   const Vec ne = M.w.f("mtp.pre_fc_norm_embedding.weight"), nh = M.w.f("mtp.pre_fc_norm_hidden.weight");
   Vec e(static_cast<size_t>(T) * H), hn(static_cast<size_t>(T) * W);
   for (int t = 0; t < T; ++t) {
-    gemma_rms(emb.data() + static_cast<size_t>(ids[t + 1]) * H, ne.data(), H, static_cast<float>(c.rms_eps), e.data() + static_cast<size_t>(t) * H);
+    const Vec er = M.w.row_bf16(std::string(xenithium::arch::qwen38::kPrefix) + "embed_tokens.weight", ids[t + 1]);
+    gemma_rms(er.data(), ne.data(), H, static_cast<float>(c.rms_eps), e.data() + static_cast<size_t>(t) * H);
     gemma_rms(h.data() + static_cast<size_t>(t) * W, nh.data(), W, static_cast<float>(c.rms_eps), hn.data() + static_cast<size_t>(t) * W);
   }
   const Vec fe = gemm(e, T, M.w.f("mtp.fc_embedding.weight"), H, H), fh = gemm(hn, T * S, M.w.f("mtp.fc_hidden.weight"), H, H);
@@ -586,7 +647,7 @@ void run_mtp(const Model &M, const Golden &G, const std::string &pn) {
   auto q = run_qsa(M, L + "self_attn.", u, T, rope);
   Vec res2 = res, lora2;
   Vec u2 = run_mixer(M, mm, T, res2, &q.out, &al, &lora2);
-  const MoeW mw = moe_weights(M, L + "mlp.");
+  const MoeW mw = moe_weights(M, L + "mlp.", u2, T);
   k::MoeShape ms{H, c.moe_inter, c.experts, c.topk, c.shared_inter, 1, 0};
   k::MoeRefOut mo;
   k::moe_ref(ms, T, u2.data(), mw.w, mo);
@@ -608,55 +669,79 @@ void run_mtp(const Model &M, const Golden &G, const std::string &pn) {
   exact("mtp greedy draft == golden (positions)", same == T);
 }
 
+// One suite: every prompt of the golden file, teacher-forced then free-running (+ the MTP when the golden has it).
+void suite(const std::string &model_dir, const std::string &golden, const std::string &gate) {
+  g_cmp.clear();
+  g_exact.clear();
+  const Model M(model_dir);
+  expect(M.c.family == xenithium::arch::qwen38::Config::Family::qwen4, gate + " config parses as the qwen4 family");
+  const Golden G(golden);
+  std::set<std::string> prompts;
+  for (const auto &kv : G.f.t) prompts.insert(kv.first.substr(0, kv.first.find('.')));
+  int greedy_same = 0, greedy_n = 0;
+  for (const auto &pn : prompts) {
+    run_prompt(M, G, pn, true);
+    const Vec lf = run_prompt(M, G, pn, false);
+    const Vec gl = G.v(pn + ".logits");
+    const int V = static_cast<int>(M.c.vocab), T = static_cast<int>(gl.size()) / V;
+    std::string ours, theirs;
+    for (int t = 0; t < T; ++t) {
+      const auto a = std::max_element(lf.begin() + static_cast<size_t>(t) * V, lf.begin() + static_cast<size_t>(t + 1) * V) - lf.begin();
+      const auto b = std::max_element(gl.begin() + static_cast<size_t>(t) * V, gl.begin() + static_cast<size_t>(t + 1) * V) - gl.begin();
+      greedy_same += a == b;
+      ++greedy_n;
+      ours += " " + std::to_string(a), theirs += " " + std::to_string(b);
+    }
+    std::printf("       prompt %s greedy ours:%s
+       prompt %s greedy transformers:%s
+", pn.c_str(), ours.c_str(), pn.c_str(), theirs.c_str());
+    if (G.has(pn + ".mtp.x0")) run_mtp(M, G, pn);
+  }
+  std::printf("
+  %-44s %10s %12s %10s %12s
+", "module", "values", "<= 1 step", "max steps", "worst rel");
+  for (const auto &kv : g_cmp)
+    std::printf("  %-44s %10zu %11.4f%% %10.1f %12.2e
+", kv.first.c_str(), kv.second.n, 100.0 * kv.second.frac(), kv.second.max_steps, kv.second.worst_rel);
+  std::printf("
+");
+  for (const auto &kv : g_exact) std::printf("  %-44s %d / %d identical
+", kv.first.c_str(), kv.second.first, kv.second.second);
+  std::printf("  free-running greedy ids == transformers: %d / %d positions
+
+", greedy_same, greedy_n);
+  // Ids / routes / selections identical; teacher-forced modules >= 99 % within one bf16 step (the GEMM sums' order and the
+  // rounding points of transformers' bf16 module chain differ from the engine's); the free-running greedy ids identical.
+  for (const auto &kv : g_exact)
+    if (kv.first.rfind("free.", 0) != 0) expect(kv.second.first == kv.second.second, gate + " " + kv.first);
+  for (const auto &kv : g_cmp)
+    if (kv.first.rfind("free.", 0) != 0) expect(kv.second.frac() >= 0.99, gate + " " + kv.first + ": >= 99 % within one bf16 step");
+  expect(greedy_same == greedy_n, gate + " free-running greedy ids identical");
+}
+
 }  // namespace
 
+// XEN_QWEN4_GOLDEN=DIR: gate H1 on the tiny model (DIR/model, DIR/golden.safetensors).
+// XEN_QWEN4_REAL=FILE + XEN_QWEN4_CKPT=DIR: gate H2, the same on the real checkpoint against scripts/qwen4-real-golden.py.
 int main() {
   const char *dir = std::getenv("XEN_QWEN4_GOLDEN");
-  if (!dir || !*dir) {
-    std::printf("[SKIP] XEN_QWEN4_GOLDEN unset (scripts/qwen4-golden.py DIR writes DIR/model and DIR/golden.safetensors)\n");
+  const char *real = std::getenv("XEN_QWEN4_REAL");
+  const char *ckpt = std::getenv("XEN_QWEN4_CKPT");
+  if ((!dir || !*dir) && (!real || !*real)) {
+    std::printf("[SKIP] XEN_QWEN4_GOLDEN / XEN_QWEN4_REAL unset (scripts/qwen4-golden.py, scripts/qwen4-real-golden.py)
+");
     return 0;
   }
   try {
-    const std::string d = dir;
-    const Model M(d + "/model");
-    expect(M.c.family == xenithium::arch::qwen38::Config::Family::qwen4, "config parses as the qwen4 family");
-    const Golden G(d + "/golden.safetensors");
-    std::set<std::string> prompts;
-    for (const auto &kv : G.f.t) prompts.insert(kv.first.substr(0, kv.first.find('.')));
-    int greedy_same = 0, greedy_n = 0;
-    for (const auto &pn : prompts) {
-      run_prompt(M, G, pn, true);
-      const Vec lf = run_prompt(M, G, pn, false);
-      const Vec gl = G.v(pn + ".logits");
-      const int V = static_cast<int>(M.c.vocab), T = static_cast<int>(gl.size()) / V;
-      for (int t = 0; t < T; ++t) {
-        const auto a = std::max_element(lf.begin() + static_cast<size_t>(t) * V, lf.begin() + static_cast<size_t>(t + 1) * V) - lf.begin();
-        const auto b = std::max_element(gl.begin() + static_cast<size_t>(t) * V, gl.begin() + static_cast<size_t>(t + 1) * V) - gl.begin();
-        greedy_same += a == b;
-        ++greedy_n;
-      }
-      run_mtp(M, G, pn);
-      std::printf("       prompt %s done\n", pn.c_str());
-    }
-    std::printf("\n  %-44s %10s %12s %10s %12s\n", "module", "values", "<= 1 step", "max steps", "worst rel");
-    for (const auto &kv : g_cmp)
-      std::printf("  %-44s %10zu %11.4f%% %10.1f %12.2e\n", kv.first.c_str(), kv.second.n, 100.0 * kv.second.frac(), kv.second.max_steps, kv.second.worst_rel);
-    std::printf("\n");
-    for (const auto &kv : g_exact)
-      std::printf("  %-44s %d / %d identical\n", kv.first.c_str(), kv.second.first, kv.second.second);
-    std::printf("  free-running greedy ids == transformers: %d / %d positions\n\n", greedy_same, greedy_n);
-    // Gate H1. Ids / routes / selections identical; teacher-forced modules >= 99 % within one bf16 step (the GEMM
-    // sums' order and the rounding points of transformers' bf16 module chain differ from the engine's), the end-to-end
-    // logits within a small relative error and the greedy ids identical.
-    for (const auto &kv : g_exact)
-      if (kv.first.rfind("free.", 0) != 0) expect(kv.second.first == kv.second.second, "H1 " + kv.first);
-    for (const auto &kv : g_cmp)
-      if (kv.first.rfind("free.", 0) != 0) expect(kv.second.frac() >= 0.99, "H1 " + kv.first + ": >= 99 % within one bf16 step");
-    expect(greedy_same == greedy_n, "H1 free-running greedy ids identical");
+    if (dir && *dir) suite(std::string(dir) + "/model", std::string(dir) + "/golden.safetensors", "H1");
+    if (real && *real && ckpt && *ckpt) suite(ckpt, real, "H2");
   } catch (const std::exception &e) {
-    std::printf("[FAIL] exception: %s\n", e.what());
+    std::printf("[FAIL] exception: %s
+", e.what());
     ++g_fail;
   }
-  std::printf(g_fail ? "FAILED: %d failure(s)\n" : "OK: %d failure(s)\n", g_fail);
+  std::printf(g_fail ? "FAILED: %d failure(s)
+" : "OK: %d failure(s)
+", g_fail);
   return g_fail ? 1 : 0;
 }
