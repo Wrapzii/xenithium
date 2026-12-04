@@ -1,0 +1,29 @@
+{
+  "schema": "org.xenithium.xrv.fixture",
+  "schema_version": 2,
+  "fixture_id": "gdn-tree8-save2-synthetic",
+  "kernel": {"id": "gdn.tree_core", "version": 1, "implementation": "xenithium::kernels::xrv::gdn_core (gdn_core8.cpp core_launch8_tree / _nosave)"},
+  "operation": {"hidden": 2048, "k_heads": 2, "v_heads": 4, "k_dim": 128, "v_dim": 128, "cards": 1, "output_gate": "sigmoid", "eps": 1e-06, "log_rows": 8, "tree_rows": 8, "tree_parents": "0,1,2,1,4,0,6", "tree_word_hex": "60412101", "path_node": 5, "path": "0,1,4,5", "step_a": {"rows": 8, "parity": 0, "accept": 0, "commit": false, "tree": true}, "step_b": {"rows": 1, "parity": 1, "accept": 4, "commit": true, "tree": false, "replays": "the path's rows of step a's log"}},
+  "masks": ["tree: row j reads its ancestors only"],
+  "mutable_state": ["state (S, fp32) and window (bf16) in; after a: unchanged (accept 0), the window rewritten to win[0]; after b: expected_state_b, expected_window_b (win[1])"],
+  "model_fingerprint": {"model": "none (synthetic)", "shape": "Qwen4-35B-A3B GDN per head: hidden 2048, head dim 128, 2 value heads per key head (one TP2 card: 8 key / 16 value heads)"},
+  "runtime_fingerprint": {"generator": "tools/xrv/gdn_tree_ref.cpp make"},
+  "reference": {"independent": true, "source": "gdn.hpp's semantics in float64 per row, each tree row a chain over its ancestors (gdn_tree_ref.cpp core_row), bf16 where production rounds", "tolerance": {"core_scaled_error_max": 0.015625, "core_bf16_mismatch_fraction_max": 0.02, "state_error_over_head_rms_max": 0.0001, "windows": "bit exact", "state_after_a": "bit exact"}},
+  "provenance": {"origin": "synthetic", "seed": 52},
+  "tensors": {
+    "x": {"file": "x.u16le", "dtype": "uint16", "shape": [9, 2048], "byte_order": "little", "size_bytes": 36864, "sha256": "40ef3505951e58102931ed7e08376bd4fd64df1f36080be68b085da858cb0311"},
+    "projections": {"file": "projections.u16le", "dtype": "uint16", "shape": [9, 1536], "byte_order": "little", "size_bytes": 27648, "sha256": "a13e9bb8028e36dd6881e9c460ea7bef15587e356c411b66639905f2aaebf4f2"},
+    "in_proj_a": {"file": "in_proj_a.u16le", "dtype": "uint16", "shape": [4, 2048], "byte_order": "little", "size_bytes": 16384, "sha256": "7178cce2e27d776d83b6d0d1f1c3d2321845e600b7a5c40e6e6a25bee95fd945"},
+    "in_proj_b": {"file": "in_proj_b.u16le", "dtype": "uint16", "shape": [4, 2048], "byte_order": "little", "size_bytes": 16384, "sha256": "14ac02cc7ebc3d0844ac1eb61de8a0549e5ff37b8a631a4aa037c3be6f72fd25"},
+    "conv": {"file": "conv.u16le", "dtype": "uint16", "shape": [1024, 4], "byte_order": "little", "size_bytes": 8192, "sha256": "e5d98b3ca7973dad0f6922be9a1be75ad56cac36b6aa25ddd17886023fcd6f3e"},
+    "a_log": {"file": "a_log.u16le", "dtype": "uint16", "shape": [4], "byte_order": "little", "size_bytes": 8, "sha256": "1fed0076f0528a89d8eaf467fd2492c719b3bdf4448205de8b376fcbd06f49b9"},
+    "dt_bias": {"file": "dt_bias.u16le", "dtype": "uint16", "shape": [4], "byte_order": "little", "size_bytes": 8, "sha256": "d4291decfc96617f6a1e0c1347370183a4a4d39d1cca2dd1ed0d273d9210b53a"},
+    "norm": {"file": "norm.u16le", "dtype": "uint16", "shape": [128], "byte_order": "little", "size_bytes": 256, "sha256": "613a7a4e2f443bdc6dbbbfa96b09a811b38daec54027079cb616896a3d1feda4"},
+    "state": {"file": "state.f32le", "dtype": "float32", "shape": [4, 128, 128], "byte_order": "little", "size_bytes": 262144, "sha256": "0485031330e4b8906acadaf093ae1090c5f0c7f8e5388da4c4c4b3bb23705cd8"},
+    "window": {"file": "window.u16le", "dtype": "uint16", "shape": [3, 1024], "byte_order": "little", "size_bytes": 6144, "sha256": "0796499d85f10f484e86b187f8e5d5b0895d1feb84f858aec700be424a12a109"},
+    "expected_core_a": {"file": "expected_core_a.u16le", "dtype": "uint16", "shape": [8, 512], "byte_order": "little", "size_bytes": 8192, "sha256": "1a8f92448cc04515daa5b71d8ef19fe5bd003b42eb4f1a43d1fa9777160bee8c"},
+    "expected_core_b": {"file": "expected_core_b.u16le", "dtype": "uint16", "shape": [1, 512], "byte_order": "little", "size_bytes": 1024, "sha256": "57bcb0f504da7a38ea0b575ec44c094d488bca3fd80490cbceed38e04f19b526"},
+    "expected_state_b": {"file": "expected_state_b.f32le", "dtype": "float32", "shape": [4, 128, 128], "byte_order": "little", "size_bytes": 262144, "sha256": "3e8d5db7cfc79c08a639c75824f337859f91503f67326fa95090a768b950797f"},
+    "expected_window_b": {"file": "expected_window_b.u16le", "dtype": "uint16", "shape": [3, 1024], "byte_order": "little", "size_bytes": 6144, "sha256": "48cd406dc0f5ffce8430673715fd5651c0e4af07a0f1196f78c990b8de58bca7"}
+  }
+}

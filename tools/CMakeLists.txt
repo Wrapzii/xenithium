@@ -84,3 +84,6 @@ xenithium_tool(xenithium-probe
 # XRV (docs/XRV-QWEN4.md): the group-8 QSA attention's CPU emulation / fixtures (host only) and its XPU replay adapter.
 xenithium_tool(xenithium-xrv-qsa-pf-emu HOST SOURCES xrv/qsa_pf_emu.cpp)
 xenithium_tool(xenithium-xrv-qsa-attention-g8 SOURCES xrv/qsa_attention_g8_xpu.cpp LIBS xenithium_kernels)
+# the GDN decode core's 8-row tree instances: host reference / fixtures, XPU replay adapter (xrv::gdn_core)
+xenithium_tool(xenithium-xrv-gdn-tree-ref HOST SOURCES xrv/gdn_tree_ref.cpp)
+xenithium_tool(xenithium-xrv-gdn-tree SOURCES xrv/gdn_tree_xpu.cpp LIBS xenithium_kernels)

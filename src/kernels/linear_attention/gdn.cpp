@@ -1,5 +1,6 @@
 // Xenithium · Gated DeltaNet decode block.
 #include "xenithium/kernels/linear_attention/gdn.hpp"
+#include "xenithium/kernels/linear_attention/gdn_xrv.hpp"
 #include "linear_attention/gdn_core.hpp"
 
 #include <algorithm>
@@ -79,6 +80,17 @@ GdnEvents gdn_decode(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
+
+namespace xrv {
+sycl::event gdn_core(sycl::queue &q, const GdnShape &s, int rows, const gdn_bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
+                     gdn_bf16 *core_out) {
+  if (!st.seg || !ystep || !core_out || !x || rows < 1 || rows > kMaxRows || w.qkvz.n < s.qkvz_n() || !w.a || !w.b || !w.conv || !w.a_log || !w.dt_bias ||
+      !w.norm || s.k_dim != kD || s.v_dim != kD || s.cards != 1 || s.v_heads % s.k_heads || !seg_rows_ok(rows, st.seg_rows, kSegRec) ||
+      seg_size(rows, st.seg_rows) > st.log_rows || st.accept_max > st.log_rows || (st.tree && !st.tree_S))
+    throw std::invalid_argument("xrv gdn_core: records, projections, the core's weights, one card, segments within the log");
+  return s.swish ? core_launch<true>(q, s, rows, x, w, st, parity & 1, ystep, core_out) : core_launch<false>(q, s, rows, x, w, st, parity & 1, ystep, core_out);
+}
+}  // namespace xrv
 
 // ---- host reference ------------------------------------------------------------------------------
 namespace {
