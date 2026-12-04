@@ -1082,6 +1082,12 @@ void Model::pf_layers(int count) {
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
       }
       if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
+      // Qwen4: drain after the QSA block. Without it, a prompt call's rows come out wrong and differ from run to run
+      // (pf ppl 18-14,000 vs 6.67 on the H2 prompt; decode is right). A host wait anywhere after qsa_rows' KV prep
+      // and before the next layer's attention mixer removes it; one before the prep does not. The missing dependency
+      // is not found yet: this wait is the narrow fix until it is (eager calls only; a recorded graph cannot wait).
+      if (cfg_.family == Config::Family::qwen4 && !pf_recording_)
+        for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
       pf_kv_parity_ ^= 1;
@@ -1267,14 +1273,17 @@ bool Model::pf_record_graph(const PfGraphKey &key, int count) {
     for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].begin_recording(fab_.compute(c));
     pf_flag_set(e.flag_set);
     R.qsa_bound = key.qsa_bound;
+    pf_recording_ = true;
     try {
       pf_layers(count);
     } catch (...) {
+      pf_recording_ = false;
       for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
       restore();
       if (e.flag_set > 0) G.free_flag_sets.push_back(e.flag_set);
       throw;
     }
+    pf_recording_ = false;
     for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
     for (const k::HcState &st : R.cs) e.end_hc.push_back({st.cur, st.lcur, st.lora_ld});
     e.end_pair = pf_pair_parity_, e.end_kv = pf_kv_parity_, e.end_moe = pf_moe_parity_;
