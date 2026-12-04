@@ -576,7 +576,7 @@ void Model::mtp_record_graph(int pass, int rows, const std::vector<const bf16 *>
 
 // Every pass graph recorded so far, at every other bound bucket, from its own start
 // state (wire parities, the drafter's HC indices, input pointers); the host state is restored.
-void Model::mtp_record_buckets(const std::vector<int64_t> &buckets) {
+void Model::mtp_record_buckets(const std::vector<int64_t> &buckets, double min_free_mib, bool *stopped) {
   Mtp &M = *mtp_;
   struct Base {
     int pass, rows, seg_rows, pp, mp, kv_only;
@@ -611,6 +611,14 @@ void Model::mtp_record_buckets(const std::vector<int64_t> &buckets) {
     for (const int64_t bound : buckets) {
       const Mtp::GraphKey key{b.pass, b.rows, b.seg_rows, b.hidden[0], b.ids[0], b.pp, b.mp, bound, b.hc[0].cur, b.hc[0].lcur, b.hc[0].lora_ld, b.kv_only};
       if (M.graphs.count(key)) continue;
+      if (min_free_mib >= 0) {  // as record_bucket_graphs: before every graph
+        const double f = vram_free_mib();
+        if (f >= 0 && f < min_free_mib) {
+          if (stopped) *stopped = true;
+          set(pp0, mp0, hc0);
+          return;
+        }
+      }
       set(b.pp, b.mp, b.hc);
       mtp_record_graph(b.pass, b.rows, b.hidden, b.ids, b.seg_rows, bound, b.kv_only != 0);
     }

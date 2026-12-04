@@ -44,6 +44,9 @@ struct Options {
   // qwen38: the bound-bucket step / drafter graphs the warm-up records ahead, up to this many tokens of context (0 = up
   // to the capacity); the longer buckets record on first use (--graphs-ahead-max)
   int64_t graphs_ahead_max = 65536;
+  // qwen38: VRAM per card the placement sets aside for the graphs recorded after it (--graph-gib), so they do not eat
+  // into --reserve; < 0 = auto (kGraphGiBAuto with --graphs 1, 0 without)
+  double graph_gib = -1;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
 
   // ---- prefill ----

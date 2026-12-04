@@ -686,6 +686,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (opt.dflash_tree > 0 && !opt.mtp_dir.empty()) throw std::invalid_argument("qwen38 model: DFlash draft trees beside the MTP layer (drafters: one with trees)");
     dop.tree = opt.dflash_tree, dop.tree_cut = opt.dflash_tree_cut;
     dop.tree_seqs = std::max(1, opt.dflash_tree_seqs), dop.tree_temp = opt.dflash_tree_temp, dop.tree_noise = opt.dflash_tree_noise;
+    dop.graph_tight = [this] {  // its pass graphs hold VRAM outside the placement too: below the floor one goes per new one
+      const double f = vram_free_mib();
+      return f >= 0 && f < graph_floor_mib();
+    };
     arch::DFlashTarget tg;  // the target's sizes, its pinned embedding table, its int8 lm_head rows per card
     tg.hidden = cfg_.hidden, tg.layers = L, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < nc_; ++c) {
@@ -2013,7 +2017,7 @@ int Model::graphs_alive() const {
 }
 
 int Model::graph_room(bool all) {
-  constexpr double kRoom = kGraphRoomMiB;
+  const double kRoom = graph_floor_mib();  // --reserve (graph_floor_gib) + kGraphRoomMiB
   const double f0 = vram_free_mib();
   if (!all && (f0 < 0 || f0 >= kRoom)) return 0;
   // A destroyed graph's memory goes back to the driver's pool, which the next recording reuses, not to what sysman
@@ -2195,7 +2199,7 @@ void Model::run_graph(int rows, int seg_rows, int64_t need) {
 // bucket up to the capacity, recorded from that key's start state (parities and the head's HC
 // indices) without running; then the drafter's pass graphs the same way. The host state is
 // restored after each, so it can run between any two steps.
-int Model::record_bucket_graphs(int64_t max_bound) {
+int Model::record_bucket_graphs(int64_t max_bound, double min_free_mib, bool *stopped) {
   const int n0 = graphs_n_ + mtp_graphs_recorded();
   if (!opt_.graphs) return 0;
   auto buckets = bound_buckets();
@@ -2215,15 +2219,29 @@ int Model::record_bucket_graphs(int64_t max_bound) {
     const int sp0 = step_parity_, pp0 = pair_parity_, mp0 = moe_parity_;
     std::vector<Graphs::Entry::Hc> hc0;
     for (int c = 0; c < nc_; ++c) hc0.push_back({head_->state(c).cur, head_->state(c).lcur, head_->state(c).lora_ld});
+    bool low = false;
     for (const auto &[bk, b] : bases)
       for (const int64_t bound : buckets) {
+        if (low) break;
         if (graphs_->map.count(std::make_tuple(b.rows, b.seg_rows, b.sp, b.pp, b.mp, bound))) continue;
+        if (min_free_mib >= 0) {  // each graph holds ~10 MiB a card: checked before every one, not per bucket
+          const double f = vram_free_mib();
+          if (f >= 0 && f < min_free_mib) {
+            low = true;
+            if (stopped) *stopped = true;
+            break;
+          }
+        }
         set_step_start(b.sp, b.pp, b.mp, b.hc);
         record_step_graph(b.rows, b.seg_rows, bound);
       }
     set_step_start(sp0, pp0, mp0, hc0);
+    if (low) {
+      t_.record = 0;
+      return graphs_n_ + mtp_graphs_recorded() - n0;
+    }
   }
-  if (mtp_) mtp_record_buckets(buckets);
+  if (mtp_) mtp_record_buckets(buckets, min_free_mib, stopped);
   t_.record = 0;
   return graphs_n_ + mtp_graphs_recorded() - n0;
 }

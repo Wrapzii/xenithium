@@ -947,12 +947,18 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         const char *sg = std::getenv("XEN_STEP_GRAPHS");
         return sg && sg[0] == '1' ? size_t{72} : size_t{96};
       }();
-      while (graphs_.size() >= cap) {
+      // below the host's VRAM floor (opt_.graph_tight): one out per new one, so the population holds (more than 8 kept)
+      const bool tight = opt_.graph_tight && graphs_.size() > 8 && opt_.graph_tight();
+      if (tight && !tight_logged_) {
+        tight_logged_ = true;
+        std::fprintf(stderr, "dflash: below the VRAM floor with %zu pass graphs: a new one now replaces the least recently used\n", graphs_.size());
+      }
+      for (size_t out = graphs_.size() >= cap ? graphs_.size() - cap + 1 : tight ? 1 : 0; out > 0 && !graphs_.empty(); --out) {
         auto lru = graphs_.begin();
         for (auto g = graphs_.begin(); g != graphs_.end(); ++g)
           if (g->second.used < lru->second.used) lru = g;
         graphs_.erase(lru);
-        if (graphs_evicted_++ == 0)
+        if (graphs_evicted_++ == 0 && !tight)
           std::fprintf(stderr, "dflash: pass graphs at the cap of %zu (XEN_DRAFT_GRAPHS): the least recently used is evicted from now on\n", cap);
       }
       namespace sx = sycl::ext::oneapi::experimental;

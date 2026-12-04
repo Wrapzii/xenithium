@@ -52,6 +52,11 @@ std::string_view prefill_moe_of(const serve::Options &o) {
 // the tower loads after the model.
 serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig &cfg) { return serve::vision_plan(o, cfg, o.tp); }
 
+// --graph-gib auto: the graphs the warm-up and the record-ahead (up to 64K) hold at 8 slots, ~10 MiB each per card (the
+// 2M-token 8-slot MTP launch: ~1.3 GiB from the end of the load to the end of the record-ahead)
+constexpr double kGraphGiBAuto = 1.25;
+double graph_gib_of(const serve::Options &o) { return !o.graphs ? 0.0 : o.graph_gib >= 0 ? o.graph_gib : kGraphGiBAuto; }
+
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   if (o.prefill_gemm == "onednn-all")  // (qwen35's int4 trunk only; this arch's trunk is int8)
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
@@ -78,7 +83,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
   mo.mtp_kv = mo.kv;
   mo.hot = o.hot > 0 ? o.hot : -1;  // 0 = measured from the free VRAM
-  mo.reserve_gib = o.reserve_gib + vision_plan(o, cfg).max_gib();  // the tower's VRAM stays free for it
+  // the tower's VRAM and the graphs' stay free for them: the placement leaves --reserve free once both are in
+  mo.reserve_gib = o.reserve_gib + vision_plan(o, cfg).max_gib() + graph_gib_of(o);
+  mo.graph_floor_gib = o.reserve_gib;  // graph recordings keep --reserve free (Model::graph_room, the record-ahead)
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
@@ -323,6 +330,9 @@ class Backend final : public serve::Backend {
     record_buckets_ahead({buckets.begin(), split});
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
+    const double f = serve::vram_free_gib(*loader_, *fab_);
+    std::fprintf(stderr, "server: VRAM free after the warm-up %.3f GiB on the tighter card (--reserve %.2f GiB kept; %.2f GiB set aside for graphs)%s\n", f,
+                 o_.reserve_gib, graph_gib_of(o_), f >= 0 && f < o_.reserve_gib ? " - BELOW --reserve" : "");
   }
 
  private:
@@ -331,12 +341,12 @@ class Backend final : public serve::Backend {
   static constexpr int64_t kLayoutBoundMax = 65536;
 
   // The step and drafter graphs of these bound buckets for every key recorded so far, recorded ahead without running.
-  // Bucket by bucket, ascending, while the tighter card keeps kGraphVramFloorGiB free: the graphs hold VRAM outside the
-  // placement budget. Buckets past the floor record on first use.
+  // Bucket by bucket, ascending, graph by graph, while the tighter card keeps --reserve + kGraphRoomMiB free
+  // (Model::graph_floor_mib): the graphs hold VRAM outside the hot experts. Graphs past the floor record on first use.
   void record_buckets_ahead(std::span<const int64_t> buckets) {
     if (buckets.empty()) return;
-    constexpr double kGraphVramFloorGiB = 0.125;
     Model &m = *model_;
+    const double floor_mib = m.graph_floor_mib();
     const int g1 = m.graphs_recorded(), d1 = m.mtp_graphs_recorded();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);
     const auto tb = std::chrono::steady_clock::now();
@@ -346,17 +356,22 @@ class Backend final : public serve::Backend {
     bool floor_hit = false;
     for (const int64_t b : buckets) {
       const double f = serve::vram_free_gib(*loader_, *fab_);
-      if (f >= 0 && f < kGraphVramFloorGiB) {
+      if (f >= 0 && f * 1024.0 < floor_mib) {
         floor_hit = true;
         break;
       }
-      nb += m.record_bucket_graphs(b);
+      bool low = false;
+      nb += m.record_bucket_graphs(b, floor_mib, &low);
+      if (low) {  // part of this bucket: the rest record on first use
+        floor_hit = true;
+        break;
+      }
       upto = b;
       ++done;
     }
     std::fprintf(stderr, "server: bound-bucket graphs recorded ahead: %d (step %d, drafter %d) in %.0f ms, %zu of %zu buckets, up to %lld of %lld tokens%s; VRAM free %.3f -> %.3f GiB\n",
                  nb, m.graphs_recorded() - g1, m.mtp_graphs_recorded() - d1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count(), done,
-                 buckets.size(), static_cast<long long>(upto), static_cast<long long>(m.capacity()), floor_hit ? " (stopped at the VRAM floor)" : "", v0,
+                 buckets.size(), static_cast<long long>(upto), static_cast<long long>(m.capacity()), floor_hit ? " (stopped at --reserve)" : "", v0,
                  serve::vram_free_gib(*loader_, *fab_));
   }
 
@@ -365,8 +380,8 @@ class Backend final : public serve::Backend {
   // is not taken). They stop where the tighter card would keep less than kLayoutGraphFloorMiB free: the room first-use
   // recordings keep (kGraphRoomMiB) plus a margin, so serving still records its first new shapes before evicting any.
   void record_conf_layouts() {
-    constexpr double kLayoutGraphFloorMiB = kGraphRoomMiB + 32;
     Model &m = *model_;
+    const double kLayoutGraphFloorMiB = m.graph_floor_mib() + 32;
     const auto layouts = adapter_->conf_graph_layouts();
     if (layouts.empty()) {
       std::fprintf(stderr, "server: rows by the drafts' confidence: off (it needs the DFlash drafter alone and steps of 4-row blocks)\n");

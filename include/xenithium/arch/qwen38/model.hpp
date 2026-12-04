@@ -147,6 +147,11 @@ struct ModelOptions {
   kernels::QsaKvSplit kv_split = kernels::QsaKvSplit::heads;
   int64_t hot = -1;                   // hot experts per card; -1 = measured from free VRAM
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
+  // The VRAM the graphs recorded after the placement (step, drafter, prompt-call graphs: ~10 MiB each per card) leave
+  // free on the tighter card, plus kGraphRoomMiB: a first-use recording below it evicts the least recently replayed
+  // graphs (graph_room; DFlash's pass graphs too), the record-ahead stops at it. The server passes --reserve here and
+  // adds its graph budget (--graph-gib) to reserve_gib, so the graphs live in VRAM the placement set aside for them.
+  double graph_floor_gib = 0;
   int threads = 16;                   // load threads (dense + expert packing)
   int ple_threads = 64;               // PLE table row readers (and as many again for the read-ahead)
   bool verify_experts = false;        // hash every expert blob at load and verify after
@@ -666,7 +671,10 @@ class Model {
   // Records, without running them, the step and drafter pass graphs of every QSA bound bucket up to max_bound (default:
   // the capacity) for every key recorded so far but the layout keys (call after a warm-up has recorded the first
   // bucket's). Host state unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
-  int record_bucket_graphs(int64_t max_bound = -1);
+  // min_free_mib >= 0: before each graph, stop (and set *stopped) once the tighter card has less than that free.
+  int record_bucket_graphs(int64_t max_bound = -1, double min_free_mib = -1, bool *stopped = nullptr);
+  // The free VRAM graph recordings keep on the tighter card (ModelOptions::graph_floor_gib + kGraphRoomMiB)
+  double graph_floor_mib() const { return kGraphRoomMiB + opt_.graph_floor_gib * 1024.0; }
   // Records, without running them, the step graphs of these chain layouts ((rows, seg_rows code) pairs: the code as
   // verify_batch makes it) at every QSA bound bucket up to max_bound, from every step start state a recorded graph
   // holds (its parities and the head's HC indices), while the tighter card keeps more than min_free_mib free. For
@@ -963,7 +971,8 @@ class Model {
   // Records a pass graph from the current host state at `bound` without running it (state unchanged).
   void mtp_record_graph(int pass, int rows, const std::vector<const sycl::ext::oneapi::bfloat16 *> &hidden, const std::vector<const int32_t *> &ids,
                         int seg_rows, int64_t bound, bool kv_only = false);
-  void mtp_record_buckets(const std::vector<int64_t> &buckets);  // every recorded key at every bucket
+  // every recorded key at every bucket (min_free_mib / stopped as record_bucket_graphs)
+  void mtp_record_buckets(const std::vector<int64_t> &buckets, double min_free_mib = -1, bool *stopped = nullptr);
   // The drafter's pass 1 over a prefill chunk's m rows (drafter.cpp): cs = the chunk's HC
   // state per card after the target's last layer (its combine still pending on Card::Pf::ym); next[r]
   // = row r's next token. Reuses the chunk buffers (the target is done with them).

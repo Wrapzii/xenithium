@@ -137,6 +137,10 @@ struct DFlashOptions {
   // (ModelOptions::seg_rows 16).
   int wide = 0;
   int tree_wide = 15;
+  // Set = the host's VRAM check before a new pass graph is recorded: true (the tighter card is below the host's graph
+  // floor) evicts the least recently used pass graph first, so below it the population holds instead of growing to
+  // the cap (each graph ~10 MiB a card outside the placement). Empty = the cap alone.
+  std::function<bool()> graph_tight;
 };
 
 // --drafter-tree-noise's value (auto | on | off, checked by the server's options) as DFlashOptions::TreeNoise
@@ -354,6 +358,7 @@ class DFlash {
   std::map<GraphKey, Graph> graphs_;
   uint64_t graph_tick_ = 0;
   int graphs_n_ = 0, graphs_evicted_ = 0;
+  bool tight_logged_ = false;  // the graph_tight log line, once
   double graphs_ms_ = 0;
   void submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree = 0);
   double stage_ms_[kStages] = {};
