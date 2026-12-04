@@ -416,12 +416,18 @@ struct Tokenizer::Impl {
   void segment(std::string_view text, std::vector<int32_t> &out, bool first) const;
 };
 
-bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
+bool Tokenizer::Impl::load(const std::string &model_dir, std::string &err) {
   std::string text;
-  std::string path = dir + "/tokenizer.json";
+  std::string dir = model_dir, path = dir + "/tokenizer.json";
   if (!read_file(path, text)) {
-    err = "cannot read " + path;
-    return false;
+    // Qwen4 checkpoints ship tiktoken.model at the top and the same vocabulary as a conventional tokenizer.json (with
+    // its tokenizer_config.json) under tokenizer-compat/.
+    if (!read_file(model_dir + "/tokenizer-compat/tokenizer.json", text)) {
+      err = "cannot read " + path;
+      return false;
+    }
+    dir = model_dir + "/tokenizer-compat";
+    path = dir + "/tokenizer.json";
   }
   json::Value root;
   std::string perr;
@@ -855,6 +861,12 @@ bool Tokenizer::load(const std::string &model_dir, std::string &err) {
   if (!fresh->load(model_dir, err)) return false;
   impl_ = std::move(fresh);
   return true;
+}
+
+std::vector<int32_t> Tokenizer::encode_data(std::string_view text) const {
+  std::vector<int32_t> out;
+  impl_->segment(text, out, true);
+  return out;
 }
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text) const {
