@@ -332,7 +332,8 @@ bool tool_calls(const Value &m, const std::string &where0, Message &out, std::st
 }
 
 // keep_developer: the template has a 'developer' role of its own (Flint), so it is kept.
-bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer, bool images) {
+bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, bool keep_developer, bool images,
+                        bool join_tool_parts) {
   if (!messages.is_array()) return fail(err, "messages: Input should be a valid list");
   if (messages.arr.empty())
     return fail(err, "Cannot apply chat template to an empty conversation. Provide at least one message.");
@@ -355,8 +356,8 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
       if (!r || r->is_null()) r = m.get("reasoning_content");
       if (r && !r->is_null()) msg.reasoning = r;
     } else if (*role == "tool") {
-      // Tool results sent as text parts are joined with '\n' into one string.
-      msg.parts.assign(1, msg.joined("\n"));
+      // Tool results sent as text parts are joined with '\n' into one string (unless the format renders parts).
+      if (join_tool_parts) msg.parts.assign(1, msg.joined("\n"));
       if (const Value *id = m.get("tool_call_id"); id && !id->is_null()) msg.tool_call_id = id;
     }
     developer |= *role == "developer";

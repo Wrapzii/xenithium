@@ -16,7 +16,9 @@ namespace xenithium::text {
 // (qwen3 reasoning + XML tool calls: the reasoning / tool-call parsers the Nanbeige checkpoint names).
 // flint: Recursive Flint's template (role markers, no end-of-turn token) with its own output parser (GLM-4.7-style tool
 // calls <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>, reasoning on by default).
-enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint };
+// qwen4: Qwen4's encoder (encoding_qwen4.py): segments (render_segments), the reasoning_effort system turn, the qwen3
+// reasoning parser with Qwen4Detector's argument typing.
+enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint, qwen4 };
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t = ChatTemplate::qwen38);
 
 // A format whose prompts come from a Jinja template (text/jinja.hpp) over the normalised conversation (the request
@@ -24,8 +26,9 @@ std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t = ChatTemplate::qwen
 // content, else the parts joined with "\n"; tool-call arguments parsed; reasoning as reasoning_content; tools in
 // their normalised form), with globals (special tokens) and the request's kwargs; everything else (the parser,
 // thinking, the options) from `base. keep_developer: the template has a developer role of its own (else it is
-// renamed / merged into system).
+// renamed / merged into system). join_tool_parts: a tool message's text parts are joined with "\n" (vLLM's rule;
+// false for Qwen4, whose template concatenates them as its encoder does).
 std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> base, std::shared_ptr<const jinja::Template> tpl,
-                                                         json::Value globals, bool keep_developer);
+                                                         json::Value globals, bool keep_developer, bool join_tool_parts = true);
 
 }  // namespace xenithium:text

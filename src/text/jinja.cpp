@@ -2363,13 +2363,15 @@ std::string load_chat_template(const std::string &model_dir, json::Value *global
   std::string js;
   json::Value j;
   if (read(model_dir + "/chat_template.json", js) && json::parse(js, j) && j.get_string("chat_template")) return *j.get_string("chat_template");
-  if (!have_cfg) return {};
-  const json::Value *ct = tc.get("chat_template");
-  if (!ct) return {};
-  if (ct->is_string()) return ct->str;
-  if (ct->is_array())
-    for (const auto &e : ct->arr)
-      if (const std::string *n = e.get_string("name"); n && *n == "default" && e.get_string("template")) return *e.get_string("template");
+  if (have_cfg) {
+    const json::Value *ct = tc.get("chat_template");
+    if (ct && ct->is_string()) return ct->str;
+    if (ct && ct->is_array())
+      for (const auto &e : ct->arr)
+        if (const std::string *n = e.get_string("name"); n && *n == "default" && e.get_string("template")) return *e.get_string("template");
+  }
+  // Qwen4 checkpoints keep a compatibility template next to the conventional tokenizer, under tokenizer-compat/
+  if (read(model_dir + "/tokenizer-compat/chat_template.jinja", tpl)) return tpl;
   return {};
 }
 
