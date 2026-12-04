@@ -635,18 +635,23 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
           whole[at] += wv * yc;
         }
     }
-  Gate g[2], sum;
+  // The TP2 reference rounds each card's y_e half to bf16 (moe_ref: tp, down_bf16), so p0 + p1 is held to pr0 + pr1;
+  // against the unrounded whole (one card's y before its own rounding) it is reported only.
+  Gate g[2], sum, raw;
   std::vector<float> ps(whole.size());
-  for (size_t i = 0; i < ps.size(); ++i) ps[i] = part[0][i] + part[1][i];
+  std::vector<double> pref(whole.size());
+  for (size_t i = 0; i < ps.size(); ++i) ps[i] = part[0][i] + part[1][i], pref[i] = pr[0][i] + pr[1][i];
   for (int c = 0; c < 2; ++c) g[c].add_rows(part[c].data(), pr[c].data(), part[c].size(), static_cast<size_t>(H));
-  sum.add_rows(ps.data(), whole.data(), ps.size(), static_cast<size_t>(H));
+  sum.add_rows(ps.data(), pref.data(), ps.size(), static_cast<size_t>(H));
+  raw.add_rows(ps.data(), whole.data(), ps.size(), static_cast<size_t>(H));
   std::snprintf(what, sizeof what, "%s rows TP2 m %d: top-8 ids == reference on both cards", b.name.c_str(), M);
   expect(ids_ok, what);
   for (int c = 0; c < 2; ++c) {
     std::snprintf(what, sizeof what, "%s rows TP2 m %d card %d: expert sum %s", b.name.c_str(), M, c, g[c].text().c_str());
     expect(g[c].ok(), what);
   }
-  std::snprintf(what, sizeof what, "%s rows TP2 m %d: card 0 + card 1 vs the whole expert sum %s", b.name.c_str(), M, sum.text().c_str());
+  std::snprintf(what, sizeof what, "%s rows TP2 m %d: card 0 + card 1 vs the TP2 reference (each half's y in bf16) %s; vs the unrounded whole %.2f %%",
+                b.name.c_str(), M, sum.text().c_str(), 100.0 * raw.frac());
   expect(sum.ok(), what);
 }
 
@@ -719,7 +724,7 @@ int main() {
     const char *env = std::getenv("XEN_FP8_CKPT");
     const std::string dir = env ? env : "/mnt/wdblue/models/qwen4-35b-a3b-fp8";
     if (std::getenv("XEN_FP8_SKIP_REAL") || !std::ifstream(dir + "/config.json").good()) {
-      std::printf("[SKIP] real rows: no checkpoint at %s\n", dir.c_str());
+      std::printf("[SKIP] real rows: XEN_FP8_SKIP_REAL set, or no checkpoint at %s\n", dir.c_str());
     } else {
       auto rd = std::make_shared<Reader>(dir);
       const char *pl = std::getenv("XEN_FP8_PREFIXES");
