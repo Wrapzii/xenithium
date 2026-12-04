@@ -450,6 +450,39 @@ cold prompt at a time; decode uses short chat prompts.
   3.0 tokens per step at 16 streams with 64-row steps. TP2 takes them with `--step-rows 64`, which costs 0.42 GiB of
   scratch per card and so fits beside DFlash 2, not beside MTP.
 
+**The prompt call is not repeatable on short prompts** (`gw-w8`, race-fixed build):
+
+- `probe model --rows pf` on the 5 chat prompts, twice in a row: ppl 962.27, then 984.98. `--rows 1` gives 1013.17.
+- Every DFlash 2 lossless failure diverges at token 0, the prefill's own token, with graphs on and off.
+- So acceptance is counted only on passing runs (`gw-w9`, thinking on, cut 0): 5 of 5 pass, 2.415 tokens per step,
+  spec 176 vs plain 132.5 tok/s. Per draft position: 58.6 / 34.3 / 20.9 / 13.0 / 8.1 / 4.4 / 2.9 %.
+
+**Prefill, per 4,096-row chunk** (`gw-w10`, `XEN_PF_PROFILE`, 8 slots, no drafter, chunk 4096, depth ≥ 8K; ms):
+
+| stage | ms | inside |
+|---|---:|---|
+| HC mixers | 168-174 | every card runs all 81 mixers on every row at TP2: the owner lanes are 4-card only |
+| QSA | 256-273 | attention 162 (125 at depth 0), score 13-22, select 20-21, o_proj + sum 15, prep 8 |
+| GDN | 153-155 | projections 41.5, prep 16.3, scan pre 17.3, state 20.6, out + sum 45.2 |
+| MoE | 203-207 | the per-segment W4A8 kernels: the block kernels took 160 or 320 columns per card only |
+| PLE | 15-21 | the first chunk of a cold prompt: 767-990 (65K random table rows before layer 2) |
+| head | 1.2 | |
+
+The total is ~800 ms per chunk. 8,000 tok/s needs ≤ 512.
+
+**Prefill A/B in tok/s** (27.7K / 132.7K tokens):
+
+| run | 27.7K | 132.7K |
+|---|---:|---:|
+| drain, read-ahead on (profiled) | 3,676 | 4,386 |
+| drain, read-ahead off | 3,803 | 3,685 |
+| no drain (`XEN_QWEN4_PF_NODRAIN=1`; rows wrong, speed only) | 4,855 | 5,042 |
+
+- The drain costs 20-28%.
+- PLE read-ahead is worth +19% at 128K.
+
+**64-row steps need four cards** ("steps above 32 rows need four cards"): TP2 takes 32 at most.
+
 **Per-op step times against QFN** (in-graph stamps, `probe seqs`, `XEN_PROBE_SEQS_CTX=4096`, TP2, graphs on, the same
 build; ms per step, max over the cards; Qwen4 / QFN Coder):
 
