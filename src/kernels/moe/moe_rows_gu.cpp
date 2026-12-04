@@ -1,4 +1,4 @@
-// Xenithium · moe_rows' W4A16 gate_up and down, and the W4A8 block pair at 160 or 320 columns per card. Their own TU because
+// Xenithium · moe_rows' W4A16 gate_up and down, and the W4A8 block pair at 160, 256 or 320 columns per card. Their own TU because
 // they need 256 GRF (gate_up spills at 128): built in xenithium_kernels_xl (-doubleGRF). gate_up is one item for both
 // projections, down two tiles per item.
 #include <algorithm>
@@ -458,18 +458,19 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
 }
 
 
-// ---- W4A8 blocks at 160 (TP4) or 320 (TP2) columns per card -------------------------------------------------------
+// ---- W4A8 blocks at 160 (TP4), 256 or 320 (TP2) columns per card ---------------------------------------------------
 //
 // x: int8 rows with one scale per (row, 128-k group) (row_quant_item). h: int8 list rows with one scale per (row,
 // segment), a segment = this card's k range cut at the down scales' 128-k group bounds (160 columns: two segments,
-// 4 + 1 or 1 + 4 pieces of 32; 320 columns: three, 4 + 4 + 2 or 2 + 4 + 4), so down sums a segment's 32-k pieces in
-// int32 and scales once per segment. The int4 codes are not widened: gate_up loads its stored s4 operands as they are
-// (pack.hpp w4_blocks_to_s4), down reorders its nibble-order codes per use by w4a8::to_s4 (hidden under its y stores).
+// 4 + 1 or 1 + 4 pieces of 32; 256 columns: two, 4 + 4 on either card; 320 columns: three, 4 + 4 + 2 or 2 + 4 + 4),
+// so down sums a segment's 32-k pieces in int32 and scales once per segment. The int4 codes are not widened: gate_up
+// loads its stored s4 operands as they are (pack.hpp w4_blocks_to_s4), down reorders its nibble-order codes per use by
+// w4a8::to_s4 (hidden under its y stores).
 constexpr int kK8 = w4a8::kK8, kOp8 = w4a8::kOp8;
 constexpr int kSegPieces8 = kGroup / kK8;  // 32-k pieces in a full segment (one 128-k scale group)
 
-// 32-k pieces per card: 5 (160 columns) or 10 (320)
-constexpr bool blk8_pieces_ok(int np) { return np == 5 || np == 10; }
+// 32-k pieces per card: 5 (160 columns), 8 (256: Qwen4's 512 at two cards) or 10 (320)
+constexpr bool blk8_pieces_ok(int np) { return np == 5 || np == 8 || np == 10; }
 // the first segment's pieces on card `card` (the next ones have kSegPieces8 each, the last the rest)
 inline int blk8_first_pieces(int I, int card) {
   const int k0 = card * I, e = std::min(k0 + I, (k0 / kGroup + 1) * kGroup);
@@ -614,10 +615,10 @@ sycl::event gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const 
 // down: 16 threads per block, the block's int8 h rows staged as s8 A tiles [piece][8-row block][8][32] with their
 // segment scales; each thread walks the output tile pairs p = j, j + 16..., and per segment runs an int32 chain over
 // its 32-k pieces (one s8 x s4 call each) per (tile, 8-row block), then acc += float(sum) x (column scale x row scale).
-// NP: 32-k pieces per card (5 or 10); P1: the first segment's pieces (compile time, one body per card's split); PK: the
+// NP: 32-k pieces per card (5, 8 or 10); P1: the first segment's pieces (compile time, one body per card's split); PK: the
 // blob's k piece (32 at TP4, 64 at TP2: a 64-k piece holds two 32-k pieces back to back in each tile's bytes). Five
-// pieces load every piece's codes of the pair at once; ten load a segment's at a time (registers). Bounded by the bf16
-// y stores (y is the rows x topk x hidden partials).
+// pieces load every piece's codes of the pair at once; eight and ten load a segment's at a time (registers). Bounded by
+// the bf16 y stores (y is the rows x topk x hidden partials).
 template <int NP, int P1, int PK, int NRB>
 inline void down8_blk_body(int j, int n, int p0, int H, int I, const uint8_t *codes, const sycl::half *scales, const int8_t *hq, const float *hs,
                            bf16 *y) SYCL_ESIMD_FUNCTION {
@@ -782,14 +783,19 @@ bool moe_rows_blk8_shape(const MoeShape &s) {
 }
 int moe_rows_blk8_hsegs(const MoeShape &s) { return blk8_segments_of(s.inter_local(), s.card); }
 sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_gate_up8_blk: 160 or 320 columns per card");
+  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_gate_up8_blk: 160, 256 or 320 columns per card");
   const bool even = (s.hidden / kGroup) % 2 == 0;
   if (s.inter_local() / kW == 10) return even ? gate_up8_blk<10, 2>(q, s, max_blks, w, sc) : gate_up8_blk<10, 1>(q, s, max_blks, w, sc);
+  if (s.inter_local() / kW == 16) return even ? gate_up8_blk<16, 2>(q, s, max_blks, w, sc) : gate_up8_blk<16, 1>(q, s, max_blks, w, sc);
   return even ? gate_up8_blk<20, 2>(q, s, max_blks, w, sc) : gate_up8_blk<20, 1>(q, s, max_blks, w, sc);
 }
 sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_down8_blk: 160 or 320 columns per card");
+  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_down8_blk: 160, 256 or 320 columns per card");
   const int p1 = blk8_first_pieces(s.inter_local(), s.card);
+  if (s.inter_local() / kK8 == 8) {  // two cards of 256: each starts on a 128-k group bound (4 + 4)
+    if (p1 == 4) return down8_blk<8, 4, 2 * kK8>(q, s, max_blks, w, sc);
+    throw std::invalid_argument("moe_rows_down8_blk: a 256-column card starts on a 128-k bound");
+  }
   if (s.inter_local() / kK8 == 10) {  // two cards: card 0 starts on a group bound (4 + 4 + 2), card 1 halfway in one (2 + 4 + 4)
     if (p1 == 4) return down8_blk<10, 4, 2 * kK8>(q, s, max_blks, w, sc);
     if (p1 == 2) return down8_blk<10, 2, 2 * kK8>(q, s, max_blks, w, sc);
