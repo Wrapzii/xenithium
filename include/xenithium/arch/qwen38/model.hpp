@@ -863,6 +863,7 @@ class Model {
   void pf_layers_run(int count);
   [[nodiscard]] std::optional<PfGraphKey> pf_graph_key(int count) const;
   bool pf_record_graph(const PfGraphKey &key, int count);  // false: the recording failed twice (the layers ran eagerly)
+  bool pf_recording_ = false;  // pf_layers runs inside pf_record_graph (no host waits)
   void pf_replay_graph(const PfGraphKey &key);
   void pf_flag_set(int set);  // every card's split flag lines: set 0 = the launches', 1 + i = prompt-call graph flag set i
   int pf_graphs_n_ = 0;

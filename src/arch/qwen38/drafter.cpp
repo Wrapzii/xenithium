@@ -708,6 +708,8 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
     k::qsa_rows(q, mtp_shape(qs_, opt_.mtp_kv, c), m, K.pf.xa, X.qw, X.qc, K.rope, K.pf.words, k::kSegRec, pos0, K.qsc, qrs, wire_of(K.pf.pw), pf_pair_parity_,
                 K.pf.ya);
   }
+  if (cfg_.family == Config::Family::qwen4 && !pf_recording_)  // the target's prefill QSA drain (prefill.cpp), for the MTP layer's
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
   pf_pair_parity_ ^= 1;
   pf_kv_parity_ ^= 1;
   // calib_mtp's capture points (calib_layer_ == layers marks the drafter's layer)
