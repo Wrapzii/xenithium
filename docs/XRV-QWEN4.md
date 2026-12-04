@@ -77,6 +77,121 @@ These two are device replays with generated data. They have no fixtures in git: 
 Not covered yet: k4v4 on the CPU, the KV split by tokens, PLE, the GDN chain cores, and fixtures captured from real
 public text.
 
+## The prefill MoE rewrite: the fused W4A8 kernel
+
+Status: the code and its CPU proof are done; no device numbers yet. `xw2` measures the baseline and `xw3` the new
+kernel with the same reporting.
+
+### The kernel (`src/kernels/moe/moe_rows_t8.cpp`, `XEN_MOE_PF_FUSED=32|64|64w`)
+
+One launch runs gate_up, SwiGLU, the int8 h and down for each tile, at 256 columns per card (TP2 of 512).
+- **Bits:** the same as the W4A8 block pair (`gate_up8_blk` + `down8_blk`). Every (row, column) keeps that pair's int32
+  chains, fp32 scale order and rounding points; only the tiling and the order of tiles change.
+- **Grouping:**
+  - `group()` already sorts the rows by expert into one contiguous list.
+  - With the variable set, it lists tiles of 32 or 64 rows longest first: every full tile (by expert), then the partial
+    tiles by rows, descending.
+  - Padding is only to the next 8 rows (one DPAS M), at most 7 rows per expert. That is 2.8 % of the rows at a
+    4,096-row chunk, measured on the CPU.
+- **Register tiles:** a work-group per tile, 16 threads, each owning one 16-column gate tile and one up tile.
+  - 64 rows x 16 columns x 2 projections of fp32 accumulators is 128 of 256 GRF.
+  - The int32 group sums are folded per 8-row block, so only one block's partial sums are live.
+  - Each 1 KB s4 weight block a thread loads feeds 8 blocks x 4 calls = 32 DPAS per projection (block pair: 16).
+- **Fusion:**
+  - h never leaves the work-group: the bf16 SwiGLU, the segment amax across threads, and the int8 h are written into
+    SLM as the down's A tiles.
+  - down then reads them for 1 or 2 output tiles per pass. Its codes are reordered once per (tile, segment) and used for
+    every 8-row block.
+- **SLM:** 25 KB (32 rows) or 33 KB (64 rows) per work-group, against 2 x 8.4 KB for the block pair's gate_up.
+- **Not done yet:** the prefetch of the next weight block is only the loads' scheduling. A register double buffer
+  would not fit beside 64-row accumulators.
+
+### The CPU proof (`xenithium-xrv-moe-fused-emu`, measured)
+
+The emulator mirrors the kernel's indexing:
+- the tile list;
+- the SLM slots and layouts, filled with stale bytes before every tile;
+- each thread's B operand addresses into the real packed blobs (`pack.cpp`, and `moe_split_tp`'s TP cut for each card);
+- s8 x s4 DPAS on the s4 nibbles;
+- `w4a8::to_s4`, the quantisers, and the down segments.
+
+Each form's y, h, int8 h and h scales are checked against a plain loop over the unpacked GPTQ ints in the block pair's
+operation order. Results:
+
+| case | forms | y bits differing | h / hq / hs differing |
+|---|---|---|---|
+| 256 rows, Zipf S 1 A 20, both cards | 32, 64 | 0 / 4,194,304 each | 0 / 0 / 0 |
+| 256 rows, Zipf S 2.5 A 3 (experts up to 251 rows: full 64-row tiles, 8-row blocks 1-8), both cards | 32, 64, 64w | 0 / 4,194,304 each | 0 / 0 / 0 |
+| two planted index errors (a down piece's half; the staging block order) | all | 1,047,613 / 1,048,219 of 1,048,576 | caught |
+
+- The in-expert list order is shuffled in every case, as the device's atomics shuffle it.
+- Against float64 W4A8 (the same int8 x and h), the card's expert sum is within 1.63e-3 rel rms (bf16 y per expert).
+- W4A8's own error against float64 W4A16 is 2.8e-2 rel rms on this synthetic data (Gaussian x, 0.2 % of values at 20x:
+  the outliers widen the 128-k groups' int8 steps). Real-text KL decides.
+
+### The s8 x s4 default
+
+`--prefill-moe auto` serves W4A16 at TP2. W4A8 becomes the default only if its KL on `kl.tok` (int8-v4h, rows pf,
+4,096-row chunks, against w20's rows-1 reference) is negligible next to W4A16's. `xw3` measures both, plus the fused
+kernel, which must reproduce the block pair's ppl and KL exactly.
+
+Proposed bar (to be agreed):
+- KL mean within +0.002 of W4A16's;
+- KL p99 within +10 %;
+- top-1 agreement within -0.1 point.
+
+### Where the time can go: floors per 4,096-row chunk (estimates)
+
+- **Per MoE layer, one card, expert TP:**
+  - 32,768 assignments make 68.7 G ops of gate_up and 34.4 G ops of down.
+  - Nominal peaks (EUs x 2.4 GHz x 256 / 512 ops) are 98 TFLOPS bf16 and 197 TOPS int8.
+  - That is 1.05 ms (W4A16) or 0.52 ms (W4A8) of DPAS at 100 %.
+- **Memory traffic per layer (at 456 GB/s):**
+  - the card's 192 MB of expert weights, at least once: 0.42 ms;
+  - y: 128 MB written by down and read by combine, 0.28 ms each way;
+  - the fp32 partial: 32 MB, 0.07 ms.
+- **The y round trip is the largest movable cost.** Expert TP writes a bf16 y per assignment on both cards. A
+  deterministic in-kernel combine needs the ascending-expert order per row, which a tile of one expert cannot give.
+
+| option | per layer, floor | per chunk (40 layers), floor | what bounds it |
+|---|---|---|---|
+| W4A16 block kernels (served today) | 0.70 + 0.42 + 0.35 = 1.47 ms | 59 ms | gate_up DPAS; down's y writes; combine |
+| W4A8 block pair (`--prefill-moe w4a8`, exists) | 0.35 + 0.42 + 0.35 = 1.12 ms | 45 ms | down's y writes; combine |
+| fused W4A8, 32 or 64 rows | max(0.52, 0.70) + 0.35 = 1.05 ms | 42 ms | weights + y bytes; combine |
+| fused W4A16 (bf16 tiles, same structure; not written) | max(1.05, 0.70) + 0.35 = 1.40 ms | 56 ms | DPAS |
+| fused W4A8 + EP2 | max(0.52, 0.56) + 0.21 = 0.77 ms x 1.00-1.16 imbalance | 31-36 ms | DPAS ~ weights + half y |
+
+The floors say what each option can still win. What it does win depends on how far today's kernels sit above their
+floors.
+- `xw2` measures that as achieved TOPS against peak, per kernel.
+- `xw1` measures the MoE share of the 655 ms chunk (w20, XEN_PF_PROFILE).
+
+What the new tiling changes, per DPAS (estimates):
+- **gate_up:** the L2 bytes per DPAS halve (64 B -> 32 B for W4A8). Each tile restreams its expert's 768 KB, so the
+  64-row tiles halve those restreams too: 1,148 -> 631 tiles at a 4,096-row chunk (Zipf), 0.88 -> 0.48 GB from L2.
+- **The h round trip** (8 MB) and one launch go away.
+- **Scheduling:** longest first changes the modelled makespan by under 3 %.
+  - Tile cost model: max(10.2, 5.1 x 8-row blocks) us on 40 work-groups.
+  - The work is DPAS-bound (0.54-0.55 ms per layer per card in that model).
+  - So the scheduling and padding are not where today's time goes, if today's kernels are far from their floors.
+
+### EP2 for prefill (design note only)
+
+- **Placement:** each card holds 128 whole experts (512 columns) instead of half of every expert.
+- **Per card:**
+  - half the assignments at twice the columns: the same DPAS and the same 192 MB of weights;
+  - half the y bytes (64 MB each way): a 0.28 ms per layer floor saving, about 11 ms per chunk (estimate);
+  - one h segment of 512 instead of two of 256 (a numerics change: the h scales differ);
+  - 32 gate|up tiles per work-group.
+- **The exchange:** the same as today's split mode (each card holds a partial for every row).
+- **The cost is balance:** a card's share is the sum of its experts' rows.
+  - Splitting the 4,096-row Zipf chunk by counts (greedy) balances it to 1.000; a random split reaches 1.16 at worst in
+    200 draws (CPU, measured on the synthetic routing).
+  - Real routing changes per chunk, so a static placement from route counts (model/route_counts) sits in between.
+- **Also costs:** a second blob layout, and the decode path's expert TP (EP2 would be prefill-only, a second copy of the
+  experts, or a new decode path).
+- **Verdict:** worth it only after the fused kernel is at its floor.
+
 ## The XMX prefill kernel's failure: root cause
 
 test_qsa failed at group 8 on every 4-bit-V KV that reached the first XMX form. On the GPU the worst error was
