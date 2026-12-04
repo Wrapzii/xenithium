@@ -287,6 +287,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.pw.inbox);
     }
     K.pw.error = static_cast<uint32_t *>(dev(64));
+    K.pw.bf16 = opt.decode_wire_bf16 && nc_ > 1;  // --decode-wire bf16 (both cards alike)
     K.lp = static_cast<float *>(dev(static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4));
     // MoE
     const auto msh = ms_.shape_of(c);
@@ -1730,6 +1731,7 @@ void Model::dec_owner_init() {
     };
     auto share = [&](const k::OwnerMail &mail) { return k::OwnerShare{on_card(mail), K.pw.error, K.pw.wait_cycles}; };
     K.own.pw = K.pw;
+    K.own.pw.bf16 = false;  // the owner sums take fp32 partials (comm/wire.hpp)
     K.own.pw.owner = on_card(attn_sum);
     K.own.mw = K.mw;
     K.own.mw.owner = on_card(moe_sum);

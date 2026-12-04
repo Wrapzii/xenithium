@@ -36,6 +36,8 @@ struct Options {
   std::string emu_card = "off";  // off | b60 | b65: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
+  // qwen38's decode attention-side two-card sums: bf16 partials or fp32; auto = fp32 (qwen38 ignores --wire)
+  std::string decode_wire = "auto";
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
   int threads = 16;
   bool graphs = true;
@@ -119,6 +121,7 @@ struct Options {
   // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count);
   // step_rows_or(d) reads it
   int step_rows = 0;  // llama / flint run 8 at any setting above 8
+  int rows32_from = 0;  // (qwen38, step_rows >= 32): streams from which a step takes the 32-row budget, 2..6; 0 = 6
   int step_rows_or(int def) const { return step_rows > 0 ? step_rows : def; }
   int seg_rows = 16;  // llama / flint run 8 at any setting
   std::string draft_depths;

@@ -211,6 +211,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   }
   mo.w4_mse = g_w4_mse != 0;
   mo.gdn_w4 = g_gdn_w4;
+  mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
   mo.moe_down_bf16 = moe_down_bf16;
   mo.moe_dn_ksplit = moe_dn_ks;
   mo.moe_gu_ksplit = g_moe_gu_ks;

@@ -84,6 +84,7 @@ extern bool g_kv_lend_idle;  // --kv-lend-idle 1: probe model refills (Model:len
 extern int g_moe_gu_ks;
 extern std::string g_w4_tensors;
 extern int g_w4_mse;  // model --w4-mse 1
+extern bool g_q38_dec_wire_bf16;  // --dec-wire bf16|fp32 (ModelOptions::decode_wire_bf16)
 extern int g_gdn_w4;  // model --gdn-w4 0..3 (ModelOptions:gdn_w4): bit 1 qkv | z, bit 2 out_proj from the dir's int4 GPTQ tensors
 extern std::string g_gdn_cap;  // model --gdn-cap FILE: the GDN trunk's calibration inputs (XGC1)
 extern int g_gdn_cap_rows, g_gdn_cap_every;  // model --w4 PAT.., int8 plan matrices loaded as int4 RTN (ModelOptions:w4_tensors)

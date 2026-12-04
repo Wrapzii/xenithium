@@ -23,11 +23,17 @@ class StepModelAdapter final : public core::StepModel {
   // the four-card default) a step of fewer than kRows64From sequences keeps the 32-row budget and its rule.
   int step_rows_at(int sequences) const override {
     if (step_rows_ <= kernels::kStepRows16) return step_rows_;
-    if (sequences < kRows32From) return kernels::kStepRows16;
+    if (sequences < rows32_from_) return kernels::kStepRows16;
     return step_rows_ > kernels::kStepRows32 && sequences < kRows64From ? kernels::kStepRows32 : step_rows_;
   }
   // Sequences from which a step takes the 32-row budget (step_rows_at).
   static constexpr int kRows32From = 6;
+  // (--rows32-from N, with --step-rows 32 or 64): the sequence count from which a step takes the 32-row budget,
+  // 2..kRows32From (lower = 3-5 streams may draft deeper, e.g. 4 x 8 rows, at the 32-row shape's cost; the adaptive
+  // depth / layouts still choose by measured step times). Default kRows32From (unchanged).
+  void set_rows32_from(int n) { rows32_from_ = std::clamp(n, 2, kRows32From); }
+  int rows32_from() const { return rows32_from_; }
+  int rows32_from_ = kRows32From;
   // Sequences from which a step takes the 64-row budget (step_rows_at): served, 9 / 10 / 12 streams decode +3 / +3 /
   // +19 % per stream on it, 7 and 8 streams lose (their steps grow by more than their tokens).
   static constexpr int kRows64From = 9;

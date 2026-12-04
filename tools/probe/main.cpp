@@ -1939,6 +1939,7 @@ int main(int argc, char **argv) {
     else if (a == "--w4") g_w4_tensors = val;
     else if (a == "--w4-mse") g_w4_mse = v;
     else if (a == "--gdn-w4") g_gdn_w4 = v;
+    else if (a == "--dec-wire") g_q38_dec_wire_bf16 = val == "bf16";
     else if (a == "--gdn-cap") g_gdn_cap = val;
     else if (a == "--gdn-cap-rows") g_gdn_cap_rows = v;
     else if (a == "--gdn-cap-every") g_gdn_cap_every = v;

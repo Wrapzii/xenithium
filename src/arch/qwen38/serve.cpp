@@ -86,6 +86,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
+  mo.decode_wire_bf16 = o.decode_wire == "bf16";    // auto = fp32 (a numerics change: opt-in)
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
@@ -264,6 +265,11 @@ class Backend final : public serve::Backend {
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
+    if (o_.rows32_from > 0) {  // --rows32-from
+      if (adapter_->max_rows() < kernels::kStepRows32) throw serve::OptionError("--rows32-from needs 32-row steps (--step-rows 32 or 64)");
+      adapter_->set_rows32_from(o_.rows32_from);
+      std::fprintf(stderr, "server: steps of %d+ streams take the 32-row budget (--rows32-from)\n", adapter_->rows32_from());
+    }
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
