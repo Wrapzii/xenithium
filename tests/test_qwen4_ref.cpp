@@ -679,6 +679,35 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
   return logits;
 }
 
+// Greedy ids of ours vs the reference's logits at T positions: misses, the misses that are not a bf16 tie (the
+// reference's best two logits more than 2 bf16 steps apart), and transformers' bf16 run's own misses (the yardstick).
+struct Greedy {
+  int n = 0, same = 0, hard = 0, tf_miss = 0;
+  std::string ours, theirs;
+};
+Greedy greedy_of(const Vec &got, const std::string &key, int V) {
+  const Vec gl = g_golden->v(key);
+  Vec tf;
+  if (g_golden->tf) tf = floats(g_golden->tf->path, g_golden->tf->t.at(key));
+  const int T = static_cast<int>(gl.size()) / V;
+  Greedy g;
+  auto am = [&](const Vec &v, int t) { return std::max_element(v.begin() + static_cast<size_t>(t) * V, v.begin() + static_cast<size_t>(t + 1) * V) - v.begin() - static_cast<long>(t) * V; };
+  for (int t = 0; t < T; ++t) {
+    const auto a = am(got, t), b = am(gl, t);
+    ++g.n;
+    g.same += a == b;
+    if (a != b) {
+      std::vector<float> lg(gl.begin() + static_cast<size_t>(t) * V, gl.begin() + static_cast<size_t>(t + 1) * V);
+      std::partial_sort(lg.begin(), lg.begin() + 2, lg.end(), std::greater<float>());
+      g.hard += lg[0] - lg[1] > 2 * step_of(lg[0]);
+    }
+    if (!tf.empty()) g.tf_miss += am(tf, t) != b;
+    g.ours += " " + std::to_string(a), g.theirs += " " + std::to_string(b);
+  }
+  return g;
+}
+Greedy g_mtp_greedy;
+
 // MTP, teacher-forced on the golden target state (positions 0..T-2).
 void run_mtp(const Model &M, const Golden &G, const std::string &pn) {
   const auto &c = M.c;
@@ -725,14 +754,8 @@ void run_mtp(const Model &M, const Golden &G, const std::string &pn) {
   cmpk("mtp final mixer", fin, P + "mtp.final");
   const Vec logits = gemm(G.v(P + "mtp.final"), T, M.w.f("lm_head.weight"), V, H);
   cmpk("mtp logits", logits, P + "mtp.logits");
-  int same = 0;
-  const Vec gl = G.v(P + "mtp.logits");
-  for (int t = 0; t < T; ++t) {
-    const auto a = std::max_element(logits.begin() + static_cast<size_t>(t) * V, logits.begin() + static_cast<size_t>(t + 1) * V) - logits.begin();
-    const auto b = std::max_element(gl.begin() + static_cast<size_t>(t) * V, gl.begin() + static_cast<size_t>(t + 1) * V) - gl.begin();
-    same += a == b;
-  }
-  exact("mtp greedy draft == golden (positions)", same == T);
+  const Greedy g = greedy_of(logits, P + "mtp.logits", V);
+  g_mtp_greedy.n += g.n, g_mtp_greedy.same += g.same, g_mtp_greedy.hard += g.hard, g_mtp_greedy.tf_miss += g.tf_miss;
 }
 
 // One suite: every prompt of the golden file, teacher-forced then free-running (+ the MTP when the golden has it).
@@ -746,26 +769,14 @@ void suite(const std::string &model_dir, const std::string &golden, const std::s
   g_golden = &G;
   std::set<std::string> prompts;
   for (const auto &kv : G.f.t) prompts.insert(kv.first.substr(0, kv.first.find('.')));
-  int greedy_same = 0, greedy_n = 0, greedy_hard = 0;
+  Greedy fr;  // free-running, over the prompts
+  g_mtp_greedy = Greedy{};
   for (const auto &pn : prompts) {
     run_prompt(M, G, pn, true);
     const Vec lf = run_prompt(M, G, pn, false);
-    const Vec gl = G.v(pn + ".logits");
-    const int V = static_cast<int>(M.c.vocab), T = static_cast<int>(gl.size()) / V;
-    std::string ours, theirs;
-    for (int t = 0; t < T; ++t) {
-      const auto a = std::max_element(lf.begin() + static_cast<size_t>(t) * V, lf.begin() + static_cast<size_t>(t + 1) * V) - lf.begin();
-      const auto b = std::max_element(gl.begin() + static_cast<size_t>(t) * V, gl.begin() + static_cast<size_t>(t + 1) * V) - gl.begin();
-      greedy_same += a == b;
-      ++greedy_n;
-      if (a != b) {  // a hard miss unless the reference's best two logits are within 2 bf16 steps (a tie at bf16)
-        std::vector<float> lg(gl.begin() + static_cast<size_t>(t) * V, gl.begin() + static_cast<size_t>(t + 1) * V);
-        std::partial_sort(lg.begin(), lg.begin() + 2, lg.end(), std::greater<float>());
-        greedy_hard += lg[0] - lg[1] > 2 * step_of(lg[0]);
-      }
-      ours += " " + std::to_string(a), theirs += " " + std::to_string(b);
-    }
-    std::printf("       prompt %s greedy ours:%s\n       prompt %s greedy transformers:%s\n", pn.c_str(), ours.c_str(), pn.c_str(), theirs.c_str());
+    const Greedy g = greedy_of(lf, pn + ".logits", static_cast<int>(M.c.vocab));
+    fr.n += g.n, fr.same += g.same, fr.hard += g.hard, fr.tf_miss += g.tf_miss;
+    std::printf("       prompt %s greedy ours:%s\n       prompt %s greedy reference:%s\n", pn.c_str(), g.ours.c_str(), pn.c_str(), g.theirs.c_str());
     if (G.has(pn + ".mtp.x0")) run_mtp(M, G, pn);
   }
   std::printf("\n  %-40s %9s %10s %9s %10s %11s %11s\n", "module (vs the reference forward)", "values", "<= 1 step", "max steps", "worst rel", "rel rms", "tf-bf16 rel");
@@ -776,9 +787,15 @@ void suite(const std::string &model_dir, const std::string &golden, const std::s
   }
   std::printf("\n");
   for (const auto &kv : g_exact) std::printf("  %-44s %d / %d identical\n", kv.first.c_str(), kv.second.first, kv.second.second);
-  std::printf("  free-running greedy ids == transformers: %d / %d positions\n\n", greedy_same, greedy_n);
-  // Ids / routes / selections identical; teacher-forced modules >= 99 % within one bf16 step (the GEMM sums' order and the
-  // rounding points of transformers' bf16 module chain differ from the engine's); the free-running greedy ids identical.
+  auto gline = [&](const char *what, const Greedy &g) {
+    std::printf("  %-44s %d / %d identical; %d misses not at a bf16 tie%s\n", what, g.same, g.n, g.hard,
+                g_golden->tf ? (", transformers-bf16 misses " + std::to_string(g.tf_miss)).c_str() : "");
+  };
+  gline("free-running greedy ids", fr);
+  if (g_mtp_greedy.n) gline("mtp greedy drafts (teacher-forced)", g_mtp_greedy);
+  std::printf("\n");
+  // Ids identical, routes / selections identical but at ties; teacher-forced modules no further from the fp32 forward
+  // than transformers' own bf16 chain (the rounding points differ from the engine's; both approximate fp32).
   for (const auto &kv : g_exact)
     if (kv.first.rfind("free.", 0) != 0) expect(kv.second.first == kv.second.second, gate + " " + kv.first);
   for (const auto &kv : g_cmp)
@@ -789,7 +806,11 @@ void suite(const std::string &model_dir, const std::string &golden, const std::s
       const double bar = std::max(1.0 / 256, it == g_tf.end() ? 0.0 : 1.25 * it->second.rel());
       expect(kv.second.rel() <= bar, gate + " " + kv.first + ": normwise error " + std::to_string(kv.second.rel()) + " <= " + std::to_string(bar));
     }
-  expect(greedy_hard == 0, gate + " free-running greedy ids identical but at bf16 ties (" + std::to_string(greedy_n - greedy_same) + " tie positions)");
+  // greedy ids: every miss at a bf16 tie, or no more misses than transformers' own bf16 run has
+  expect(fr.hard <= fr.tf_miss, gate + " free-running greedy ids: " + std::to_string(fr.hard) + " misses not at a tie <= transformers-bf16's " + std::to_string(fr.tf_miss));
+  if (g_mtp_greedy.n)
+    expect(g_mtp_greedy.hard <= g_mtp_greedy.tf_miss,
+           gate + " mtp greedy drafts: " + std::to_string(g_mtp_greedy.hard) + " misses not at a tie <= transformers-bf16's " + std::to_string(g_mtp_greedy.tf_miss));
 }
 
 }  // namespace

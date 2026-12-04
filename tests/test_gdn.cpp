@@ -857,12 +857,18 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
     std::vector<void *> mem[2];
     setup(2, d, rs, rw, xd, xap, xnp, mem);
     const RowsRun t = run_path(f, d, 2, M, false, rs, rw, xd, xap, xnp);
+    // y against the one-card y of its heads under the one-card run's decode k split (as the four-card case; at
+    // Flash-Next's dims the card's own split happens to be the same, at Qwen4's 2048 it is not)
+    k::GdnShape s1 = m.s;
+    s1.cards = 1;
+    const int qks1 = k::dense_auto_ksplit(s1.qkvz_n(), H);
+    const RowsRun ty = run_path(f, d, 2, M, false, rs, rw, xd, xap, xnp, nullptr, 0, nullptr, -1, -1, qks1);
     const int VW1 = d[0].s.val_w();
-    bool yeq = !t.ycard1.empty();
+    bool yeq = !ty.ycard1.empty();
     for (int r = 0; r < M && yeq; ++r) {
-      yeq &= std::equal(t.y.begin() + static_cast<size_t>(r) * VW1, t.y.begin() + static_cast<size_t>(r + 1) * VW1,
+      yeq &= std::equal(ty.y.begin() + static_cast<size_t>(r) * VW1, ty.y.begin() + static_cast<size_t>(r + 1) * VW1,
                         b.y.begin() + static_cast<size_t>(r) * 2 * VW1);
-      yeq &= std::equal(t.ycard1.begin() + static_cast<size_t>(r) * VW1, t.ycard1.begin() + static_cast<size_t>(r + 1) * VW1,
+      yeq &= std::equal(ty.ycard1.begin() + static_cast<size_t>(r) * VW1, ty.ycard1.begin() + static_cast<size_t>(r + 1) * VW1,
                         b.y.begin() + static_cast<size_t>(r) * 2 * VW1 + VW1);
     }
     // each card quantises its own k slice of out_proj: compare with the two-card decode path
