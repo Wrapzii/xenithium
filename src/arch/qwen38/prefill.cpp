@@ -1082,13 +1082,6 @@ void Model::pf_layers(int count) {
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
       }
       if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
-      // Qwen4: drain after the QSA block. Without it, a prompt call's rows come out wrong and differ from run to run
-      // (pf ppl 18-14,000 vs 6.67 on the H2 prompt; decode is right). A host wait anywhere after qsa_rows' KV prep
-      // and before the next layer's attention mixer removes it; one before the prep does not. The missing dependency
-      // is not found yet: this wait is the narrow fix until it is (eager calls only; a recorded graph cannot wait).
-      static const bool no_drain = std::getenv("XEN_QWEN4_PF_NODRAIN") != nullptr;  // the race study turns it off
-      if (cfg_.family == Config::Family::qwen4 && !pf_recording_ && !no_drain)
-        for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
       pf_kv_parity_ ^= 1;
@@ -1345,6 +1338,12 @@ void Model::pf_replay_graph(const PfGraphKey &key) {
 
 void Model::pf_finish() {
   PfRun &R = *pf_run_;
+  // Qwen4: the call's layers done before its head. Without this wait the head's rows come out wrong and differ from
+  // run to run (pf ppl 18-14,000 vs 6.67 on the H2 prompt, worse after a decode on the slot); a device barrier here does
+  // not remove it. Outside the recorded layers, and the head waits per slice anyway (no measurable cost).
+  static const bool no_wait = std::getenv("XEN_QWEN4_PF_NOWAIT") != nullptr;  // the race study turns it off
+  if (cfg_.family == Config::Family::qwen4 && !no_wait)
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
   slot_ = R.slot;  // the drafter's pass 1 names it (decode steps between the parts do not move it)
   const int H = cfg_.hidden, W = hs_.shape.width();
   const int m = R.m, slices = R.slices, row_base = R.row_base;
