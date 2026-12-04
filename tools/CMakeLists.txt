@@ -87,3 +87,9 @@ xenithium_tool(xenithium-xrv-qsa-attention-g8 SOURCES xrv/qsa_attention_g8_xpu.c
 # the GDN decode core's 8-row tree instances: host reference / fixtures, XPU replay adapter (xrv::gdn_core)
 xenithium_tool(xenithium-xrv-gdn-tree-ref HOST SOURCES xrv/gdn_tree_ref.cpp)
 xenithium_tool(xenithium-xrv-gdn-tree SOURCES xrv/gdn_tree_xpu.cpp LIBS xenithium_kernels)
+# the DFlash 2 drafter's pass kernels (df_attn causal, df_topk, df_tree / df_select): host reference / fixtures, XPU replay adapter
+xenithium_tool(xenithium-xrv-dflash-ref HOST SOURCES xrv/dflash_ref.cpp)
+xenithium_tool(xenithium-xrv-dflash SOURCES xrv/dflash_xpu.cpp LIBS xenithium_kernels)
+# the accept / commit path's cache move (qsa_kv_move): host reference / fixtures, XPU replay adapter
+xenithium_tool(xenithium-xrv-qsa-move-ref HOST SOURCES xrv/qsa_move_ref.cpp)
+xenithium_tool(xenithium-xrv-qsa-move SOURCES xrv/qsa_move_xpu.cpp LIBS xenithium_kernels)
