@@ -1,0 +1,23 @@
+{
+  "schema": "org.xenithium.xrv.fixture",
+  "schema_version": 2,
+  "fixture_id": "dflash-tree-synthetic",
+  "kernel": {"id": "dflash.tree", "version": 1, "implementation": "xenithium::kernels::df_tree and df_select"},
+  "operation": {"segs": 1, "seg_rows": 8, "rank": 256, "vocab": 512, "sub_k": 0, "budget": 15, "cut": 0, "inv_temp": 1, "noise": null},
+  "tp": {"rank": 0, "size": 2},
+  "masks": [],
+  "mutable_state": [],
+  "model_fingerprint": {"model": "none (synthetic)", "shape": "RadixArk/Qwen4-35B-A3B-Dflash2: 16 q / 2 kv heads of 128, block 8, window 2048, causal, selector rank 256, top 16"},
+  "runtime_fingerprint": {"generator": "tools/xrv/dflash_ref.cpp"},
+  "reference": {"independent": true, "source": "the host walk (dflash.cpp df_tree_ref / df_select_ref restated: probe --dflash-check's reference for the drafts)", "tolerance": "exact"},
+  "provenance": {"origin": "synthetic", "seed": 63},
+  "tensors": {
+    "keys": {"file": "keys.u64le", "dtype": "uint64", "shape": [8, 16], "byte_order": "little", "size_bytes": 1024, "sha256": "46963b34aff062618fe05ccd4982fd70dc8a9de09cfa1f10562f3ce518c8bd2a"},
+    "hidden_projection": {"file": "hidden_projection.f32le", "dtype": "float32", "shape": [8, 256], "byte_order": "little", "size_bytes": 8192, "sha256": "2e3e2f6c2d8931519241bc90ca2067136568389dad701951b14c22e10ed74093"},
+    "pred_codebook": {"file": "pred_codebook.u16le", "dtype": "uint16", "shape": [512, 256], "byte_order": "little", "size_bytes": 262144, "sha256": "6ebe7f2981bc628d691a4434b2e0dc3737a3613afb62d527e16e02db0906257f"},
+    "succ_codebook": {"file": "succ_codebook.u16le", "dtype": "uint16", "shape": [512, 256], "byte_order": "little", "size_bytes": 262144, "sha256": "3dde2b9188ac66a5cd500288ca05f87e0c2e3b1247e25febaa0705d4bdd102f2"},
+    "anchors": {"file": "anchors.i32le", "dtype": "int32", "shape": [1], "byte_order": "little", "size_bytes": 4, "sha256": "97d9e77242b7286d9cd95210158d544b3ceefc01c7238788d5fd55550041d035"},
+    "expected_tree": {"file": "expected_tree.i32le", "dtype": "int32", "shape": [1, 33], "byte_order": "little", "size_bytes": 132, "sha256": "8a2f08d1e17a071f2af4840fda4dfa34b3f92d97aa0eed2cff0b4ced3fb5f4c5"},
+    "expected_drafts": {"file": "expected_drafts.i32le", "dtype": "int32", "shape": [1, 7], "byte_order": "little", "size_bytes": 28, "sha256": "1f36401c08bba817726dbda3f15ddf03a9e07e9d4f36427854ff57d9f5f5ac6c"}
+  }
+}
