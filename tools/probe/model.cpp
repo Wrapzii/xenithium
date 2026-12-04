@@ -53,6 +53,7 @@
 // The timed steps also report the MoE split: each launch's time on both cards and the cold
 // experts per step (unique routed experts not in VRAM: per card per layer, and the critical path
 // = sum over layers of the larger card's count, since the combine waits for the slower card).
+#include <filesystem>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -481,7 +482,31 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       };
       if (R == 0) {  // prefill: the whole chunk, the head on every 4-row slice
         const auto ts = std::chrono::steady_clock::now();
+        q38::Model::PfTrace tr;
+        const bool trace = !g_pf_trace_out.empty() && si == 0 && ci == 0;
+        if (trace) {
+          tr.rows = len;
+          for (size_t a = 0; a < g_pf_trace_points.size();) {
+            const size_t e = std::min(g_pf_trace_points.find(',', a), g_pf_trace_points.size());
+            tr.points.push_back(g_pf_trace_points.substr(a, e - a));
+            a = e + 1;
+          }
+          m.trace_prefill(&tr);
+        }
         m.prefill(tok.data(), len, score);
+        if (trace) {
+          m.trace_prefill(nullptr);
+          std::FILE *f = std::fopen(g_pf_trace_out.c_str(), "wb");
+          bool ok = f && std::fwrite("XPT1", 1, 4, f) == 4;
+          for (size_t i = 0; i < tr.names.size() && ok; ++i) {
+            const uint32_t hd[3] = {static_cast<uint32_t>(tr.names[i].size()), 0, 0};
+            const uint32_t wr[2] = {static_cast<uint32_t>(tr.widths[i]), static_cast<uint32_t>(tr.data[i].size() / std::max(1, tr.widths[i]))};
+            ok = std::fwrite(hd, 4, 1, f) == 1 && std::fwrite(tr.names[i].data(), 1, tr.names[i].size(), f) == tr.names[i].size() &&
+                 std::fwrite(wr, 4, 2, f) == 2 && std::fwrite(tr.data[i].data(), 2, tr.data[i].size(), f) == tr.data[i].size();
+          }
+          ok = f && std::fclose(f) == 0 && ok;
+          check(ok, "prefill trace: " + std::to_string(tr.names.size()) + " points -> " + g_pf_trace_out);
+        }
         step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
       } else {
         for (int p0 = 0; p0 < len; p0 += R) {
@@ -515,6 +540,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     if (want_hidden) {
       const std::string base = files[si].substr(files[si].find_last_of('/') + 1);
       const std::string path = hidden_out + "/" + base.substr(0, base.find_last_of('.')) + ".xmh";
+      std::error_code mk;
+      std::filesystem::create_directories(hidden_out, mk);
       std::FILE *f = std::fopen(path.c_str(), "wb");
       if (!f) throw std::runtime_error("model: cannot write " + path);
       const uint32_t magic = 0x31484D58u;  // 'XMH1'
@@ -528,6 +555,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     if (want_dump) {
       const std::string stem = files[si].substr(0, files[si].find_last_of('.'));
       const std::string path = lp_out + "/" + stem + ".rows" + rlabel(R) + ".xlp";
+      std::error_code mk;
+      std::filesystem::create_directories(lp_out, mk);  // the directory as given (the gate scripts name a new one)
       std::string err;
       check(ev::write_lp(path, dump, &err), "log-probs (top " + std::to_string(kLpK) + ") -> " + path + (err.empty() ? "" : ": " + err));
     }
