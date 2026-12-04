@@ -305,6 +305,52 @@ void dpas_s8(int32_t *C, const int8_t *B, const int8_t *A) {
     }
 }
 
+// u8 x s4: A [8][32] bytes row-major (unsigned), B dwords (k / 8) * 16 + n holding 8 signed nibbles (k % 8 at bits 4 (k % 8)):
+// the s4 operand's layout as qsa_pf.cpp's k4v4 scores use it (B dword = 8 consecutive K elements of a column)
+void dpas_u8s4(int32_t *C, const uint32_t *B, const uint8_t *A) {
+  for (int m = 0; m < 8; ++m)
+    for (int n = 0; n < 16; ++n) {
+      int32_t s = C[m * 16 + n];
+      for (int k = 0; k < 32; ++k) {
+        const uint32_t w = B[(k / 8) * 16 + n];
+        const int32_t nib = static_cast<int32_t>(w << (28 - 4 * (k % 8))) >> 28;
+        s += static_cast<int32_t>(A[m * 32 + k]) * nib;
+      }
+      C[m * 16 + n] = s;
+    }
+}
+// the 8 x 8 nibble transpose of qsa_pf2.cpp's integer P V (three delta swaps): r[i] nibble j -> r[j] nibble i
+void nib_transpose8(uint32_t *r) {
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t t = ((r[i] >> 16) ^ r[i + 4]) & 0x0000FFFFu;
+    r[i + 4] ^= t;
+    r[i] ^= t << 16;
+  }
+  for (int i : {0, 1, 4, 5}) {
+    const uint32_t t = ((r[i] >> 8) ^ r[i + 2]) & 0x00FF00FFu;
+    r[i + 2] ^= t;
+    r[i] ^= t << 8;
+  }
+  for (int i : {0, 2, 4, 6}) {
+    const uint32_t t = ((r[i] >> 4) ^ r[i + 1]) & 0x0F0F0F0Fu;
+    r[i + 1] ^= t;
+    r[i] ^= t << 4;
+  }
+}
+bool nib_transpose8_selftest() {
+  Rng g(7);
+  for (int it = 0; it < 1000; ++it) {
+    uint32_t r[8], o[8] = {};
+    for (auto &x : r) x = static_cast<uint32_t>(g.next());
+    for (int i = 0; i < 8; ++i)
+      for (int j = 0; j < 8; ++j) o[j] |= ((r[i] >> (4 * j)) & 15u) << (4 * i);
+    nib_transpose8(r);
+    for (int j = 0; j < 8; ++j)
+      if (r[j] != o[j]) return false;
+  }
+  return true;
+}
+
 // The partials: [M][tile groups][8][272] (o unnormalised in the stored basis | max, sum), as sc.part
 struct Parts {
   int tpw;
@@ -633,7 +679,7 @@ Parts emu_xmx(const Data &d, QMode qm, XmxProbe *probe) {
 // ---- qsa_pf2.cpp transcribed: 64-token steps; item i scores tokens 16 i .. of the step (q as a 24-bit code per head,
 // hi / mid / lo int8 on s8 x s8 DPAS chained over the dim groups), heads 2 i, 2 i + 1's softmax over the step, P V as
 // qsa_pf.cpp's over the item's 64 dims ----
-Parts emu_pf2(const Data &d, XmxProbe *probe) {
+Parts emu_pf2(const Data &d, XmxProbe *probe, bool ipv = false) {
   constexpr int kDQ = 4, kDims = kD / kDQ, kNT = kDims / 16, kStep = 64, kKDw = kD / 4, kHalfDw = kKDw / 2, kVDw = kDims / 8, kScDw = kNGrp / 2;
   constexpr int kTG = (kTiles + kPfTiles - 1) / kPfTiles;
   Parts P{kPfTiles, std::vector<float>(static_cast<size_t>(d.M) * kTiles * kG * kPartStride, 0.f)};
@@ -762,6 +808,68 @@ Parts emu_pf2(const Data &d, XmxProbe *probe) {
             for (int h = 0; h < kG; ++h)
               for (int j = 0; j < 16; ++j) od[(nt * kG + h) * 16 + j] *= AL[h];
           const int d0 = dq * kDims;
+          if (ipv) {
+            // XEN_QSA_PF_XMX=3: P V on u8 x s4 DPAS, 32 tokens a call. P' = p x the token's V scale (fp32) per (head, group of
+            // 32 dims) as a 24-bit unsigned code against S = the smallest power of two >= the 32 tokens' largest P' of the
+            // head (Q = min(rne(P' 2^24 / S), 2^24 - 1), bytes hi | mid | lo); V's int4 codes as they lie, 8 tokens' nibbles
+            // of a dim per dword (an 8 x 8 nibble transpose); (hi . v << 8) + mid . v exact in int32 (< 2^25), lo . v apart,
+            // o += (fp32(hm) 256 + fp32(lo)) x S / 2^24. (A 16-bit code: 1.2-3.8 % of outputs off the decode path's bf16.)
+            for (int c = 0; c < 2; ++c) {
+              if (t0 + 32 * c >= t_hi) break;
+              const int *sl = ts + 32 * c;
+              uint32_t vsd[32], vt[32 * kVDw];
+              for (int L = 0; L < 32; ++L) vsd[L] = vs32[static_cast<size_t>(sl[L]) * kScDw + dq];
+              for (int t = 0; t < 32; ++t)
+                for (int w = 0; w < kVDw; ++w) vt[t * kVDw + w] = v32[(static_cast<size_t>(sl[t]) * (kD / 2) + d0 / 2) / 4 + w];
+              uint32_t tr[4][kVDw][8];  // [8-token group][dword w][dim j of the dword]: the 8 tokens' nibbles
+              for (int tq = 0; tq < 4; ++tq)
+                for (int w = 0; w < kVDw; ++w) {
+                  uint32_t r8[8];
+                  for (int i = 0; i < 8; ++i) r8[i] = vt[(8 * tq + i) * kVDw + w];
+                  nib_transpose8(r8);
+                  for (int j = 0; j < 8; ++j) tr[tq][w][j] = r8[j];
+                }
+              for (int gg = 0; gg < 2; ++gg) {
+                const int g = 2 * dq + gg;
+                uint8_t ah[kG * 32], am8[kG * 32], al8[kG * 32];
+                float sh[kG];
+                for (int h = 0; h < kG; ++h) {
+                  float pw[32], mx = 0.f;
+                  for (int L = 0; L < 32; ++L) {
+                    pw[L] = Pm[h][32 * c + L] * scale_of(vsd[L], g);
+                    mx = std::max(mx, pw[L]);
+                  }
+                  // (the kernel's: a power of two >= 2^-100, so 2^24 / S stays finite next to denormal P)
+                  const float S = std::max(f_of((u_of(mx) + 0x007FFFFFu) & 0x7F800000u), f_of(27u << 23));
+                  for (int L = 0; L < 32; ++L) {
+                    const int32_t Q = std::min(static_cast<int32_t>(rint_f(pw[L] * (16777216.f / S))), 16777215);
+                    ah[h * 32 + L] = static_cast<uint8_t>(Q >> 16);
+                    am8[h * 32 + L] = static_cast<uint8_t>((Q >> 8) & 255);
+                    al8[h * 32 + L] = static_cast<uint8_t>(Q & 255);
+                  }
+                  sh[h] = S * (1.f / 16777216.f);
+                }
+                for (int tt = 0; tt < 2; ++tt) {
+                  const int nt = gg * 2 + tt, base = 4 * gg + 2 * tt;
+                  uint32_t B[64];
+                  for (int tq = 0; tq < 4; ++tq)
+                    for (int n = 0; n < 16; ++n) B[tq * 16 + n] = tr[tq][base + n / 8][n % 8];
+                  int32_t acc[128] = {}, acl[128] = {};
+                  dpas_u8s4(acc, B, ah);
+                  for (int i = 0; i < 128; ++i) acc[i] <<= 8;
+                  dpas_u8s4(acc, B, am8);
+                  dpas_u8s4(acl, B, al8);
+                  float *ot = od + nt * 128;
+                  for (int h = 0; h < kG; ++h)
+                    for (int n = 0; n < 16; ++n) {
+                      const float f = static_cast<float>(acc[h * 16 + n]) * 256.f + static_cast<float>(acl[h * 16 + n]);
+                      ot[h * 16 + n] += f * sh[h];
+                    }
+                }
+              }
+            }
+            continue;
+          }
           for (int u = 0; u < kDQ; ++u) {
             if (t0 + 16 * u >= t_hi) break;
             const int *sl = ts + 16 * u;
@@ -1183,6 +1291,7 @@ int cmd_cpu(const std::string &dir) {
     check("simd prefill (tpw 8)", emu_simd(d, kPfTiles));
     check("xmx form 1 (q24 per group)", emu_xmx(d, QMode::q24, nullptr));
     check("xmx form 2 (pf2)", emu_pf2(d, nullptr));
+    check("xmx form 3 (pf2, u8 x s4 P V)", emu_pf2(d, nullptr, true));
   }
   std::printf("%s\n", fails ? "FAIL" : "ok");
   return fails ? 1 : 0;
@@ -1232,6 +1341,10 @@ int run_suite(int argc, char **argv) {
     cases.push_back({kv, Dist::massive, 2000, quick ? 16 : 48, 15});
   }
   int fails = 0;
+  if (!nib_transpose8_selftest()) {
+    std::printf("FAIL: the 8 x 8 nibble transpose\n");
+    return 1;
+  }
   for (const Case &c : cases) {
     const Data d = make_data(c);
     std::printf("== %s, %s, %d rows at %d ==\n", kv_name(c.kv), c.dist == Dist::gauss ? "gauss" : c.dist == Dist::peaky ? "peaky" : "massive", c.M, c.p0);
@@ -1263,6 +1376,15 @@ int run_suite(int argc, char **argv) {
       std::printf("  pf2 (q24 per head) vs decode path: %s %s | vs f64: %s | scores vs f64: max abs %.3e, max rel %.3e\n", cx.text().c_str(),
                   ok ? "ok" : "FAIL", cmp_attn_ref(d, ox, R).text().c_str(), pr.score_max_abs, pr.score_max_rel);
       localise(d, ox, R, "pf2");
+      if (!ok) ++fails;
+    }
+    {
+      Parts px = emu_pf2(d, nullptr, true);
+      const Out ox = merge(d, px);
+      const Cmp cx = cmp_attn(ox, o1);
+      const bool ok = cx.ok(1.0 / 64, 0.10);
+      std::printf("  pf3 (pf2 + u8 x s4 P V) vs decode path: %s %s | vs f64: %s\n", cx.text().c_str(), ok ? "ok" : "FAIL", cmp_attn_ref(d, ox, R).text().c_str());
+      localise(d, ox, R, "pf3");
       if (!ok) ++fails;
     }
   }
