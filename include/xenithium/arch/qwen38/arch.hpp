@@ -1,4 +1,5 @@
-// Xenithium · arch module "qwen38": Qwen3.8-Flash-Next (HF model_type qwen4_exp).
+// Xenithium · arch module "qwen38": the Qwen4-Exp network: Qwen3.8-Flash-Next (HF model_type qwen4_exp)
+// and Qwen4-35B-A3B (qwen4_moe, the same network at hidden 2048 with its MTP layer in the checkpoint).
 //
 // The typed configuration, read from config.json and checked for the invariants the
 // engine relies on. Semantics follow the model's own configuration and checkpoint.
@@ -14,6 +15,11 @@
 namespace xenithium::arch::qwen38 {
 
 struct Config {
+  // The checkpoint family: Flash-Next (qwen4_exp) or Qwen4 (qwen4_moe). Only names and defaults differ
+  // (describe(), the MTP layer's source); every dimension comes from config.json.
+  enum class Family : uint8_t { flash_next, qwen4 };
+  Family family = Family::flash_next;
+
   // trunk
   int hidden = 0;
   int layers = 0;
@@ -62,6 +68,11 @@ struct Config {
   // bake); 16 (absent) = bf16 activations (the GPTQ / AutoRound W4A16 export). Picks the decode MoE numerics by default.
   int act_bits = 16;
   bool w_rotate = false;  // quantization_config.xenithium_rotation == "hadamard-x128-h64" // no quantization_config: a BF16 source (fused BF16 experts), the bake's input
+  // quantization_config.quant_method "fp8" (Qwen/Qwen4-35B-A3B-FP8): every routed expert (and the MTP layer's) as
+  // F8_E4M3 [out][in] + F32 weight_scale_inv [out / B][in / B] (B = fp8_block = 128: one scale per 128 x 128 block),
+  // value = code x scale; the rest of the trunk BF16. The quality reference build (experts widened in the GEMM, W8A16).
+  bool w_fp8 = false;
+  int fp8_block = 0;
 
   int64_t bos = -1;
   std::vector<int64_t> eos;

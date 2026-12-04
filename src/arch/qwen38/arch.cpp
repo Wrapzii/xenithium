@@ -27,11 +27,20 @@ int as_int(int64_t v, const char *key) {
   return static_cast<int>(v);
 }
 
+// Qwen4-35B-A3B and its quantised exports: model_type qwen4_moe (text_config qwen4_moe_text) or a Qwen4Moe* class.
+bool is_qwen4(const ModelConfig &mc) {
+  if (mc.model_type() == "qwen4_moe" || mc.model_type() == "qwen4_moe_text") return true;
+  for (const auto &a : mc.architectures())
+    if (a.rfind("Qwen4Moe", 0) == 0) return true;
+  return false;
+}
+
 }  // namespace
 
 Config Config::parse(const ModelConfig &mc) {
   const json::Value &t = mc.text();
   Config c;
+  c.family = is_qwen4(mc) ? Family::qwen4 : Family::flash_next;
   c.hidden = as_int(ModelConfig::need_int(t, "hidden_size"), "hidden_size");
   c.layers = as_int(ModelConfig::need_int(t, "num_hidden_layers"), "num_hidden_layers");
   c.vocab = ModelConfig::need_int(t, "vocab_size");
@@ -91,7 +100,19 @@ Config Config::parse(const ModelConfig &mc) {
   // A BF16 source (the bake's input) has no quantization_config: its experts are fused BF16 tensors
   // the bake quantises to this engine's format (int4 g128 sym, auto_gptq packing), so that format is
   // assumed; validate() checks the fused tensors instead of the per-expert ones.
-  if (const json::Value *q = mc.root().get("quantization_config")) {
+  const json::Value *q = mc.root().get("quantization_config");
+  if (q && ModelConfig::str_or(*q, "quant_method", "") == "fp8") {
+    // FP8 block-scaled experts (the published Qwen4 FP8 checkpoint): 128 x 128 blocks, F32 weight_scale_inv.
+    // activation_scheme "dynamic" is the reference runtime's FP8 activation quantisation; this engine widens the
+    // weights and keeps bf16 activations (W8A16).
+    const json::Value &bs = ModelConfig::need(*q, "weight_block_size");
+    if (!bs.is_array() || bs.arr.size() != 2 || bs.arr[0].num != bs.arr[1].num) invariant("quantization_config.weight_block_size (want [B, B])");
+    c.fp8_block = as_int(static_cast<int64_t>(bs.arr[0].num), "weight_block_size");
+    if (c.fp8_block != 128) invariant("quantization_config.weight_block_size " + std::to_string(c.fp8_block) + " (only 128 x 128 blocks)");
+    if (ModelConfig::str_or(*q, "fmt", "e4m3") != "e4m3") invariant("quantization_config.fmt (only e4m3)");
+    c.w_fp8 = true;
+    c.w_bits = 8, c.w_group = c.fp8_block, c.w_sym = true, c.w_packing = "fp8_e4m3_block";
+  } else if (q) {
     c.w_bits = as_int(ModelConfig::need_int(*q, "bits"), "quantization_config.bits");
     c.w_group = as_int(ModelConfig::need_int(*q, "group_size"), "quantization_config.group_size");
     c.w_sym = ModelConfig::need_bool(*q, "sym");
@@ -120,8 +141,9 @@ Config Config::parse(const ModelConfig &mc) {
   if (c.q_heads % c.kv_heads) invariant("num_attention_heads not a multiple of num_key_value_heads");
   if (c.lin_v_heads % c.lin_k_heads) invariant("linear value heads not a multiple of key heads");
   if (c.output_gate != "sigmoid") invariant("output_gate_type '" + c.output_gate + "' (only sigmoid is implemented)");
-  if (c.w_bits != 4 || c.w_group != 128 || !c.w_sym) invariant("experts must be symmetric int4, group 128");
-  if (c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
+  if (!c.w_fp8 && (c.w_bits != 4 || c.w_group != 128 || !c.w_sym)) invariant("experts must be symmetric int4, group 128 (or FP8 128 x 128 blocks)");
+  if (!c.w_fp8 && c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
+  if (const json::Value *n = t.get("norm_topk_prob"); n && n->is_bool() && !n->b) invariant("norm_topk_prob false (the router renormalises its top-k)");
   if (c.hidden % c.w_group || c.moe_inter % c.w_group) invariant("hidden / moe_intermediate_size not multiples of the group");
   if (c.ngram < 2 || c.ple_heads() * c.ple_head_dim() != c.ple_dim) invariant("ple_embed_dim is not heads x head_dim");
   if (c.ple_layer_ids.size() != 1) invariant("exactly one PLE layer is supported");
@@ -176,7 +198,7 @@ class Qwen38 final : public model::Arch {
 
   std::string describe() const override {
     std::ostringstream o;
-    o << "qwen38 (Qwen3.8-Flash-Next, qwen4_exp): " << c_.layers << " layers (" << c_.full_layers() << " full-attention QSA, "
+    o << (c_.family == Config::Family::qwen4 ? "qwen38 (Qwen4 MoE, qwen4_moe): " : "qwen38 (Qwen3.8-Flash-Next, qwen4_exp): ") << c_.layers << " layers (" << c_.full_layers() << " full-attention QSA, "
       << c_.layers - c_.full_layers() << " Gated DeltaNet), hidden " << c_.hidden << ", vocab " << c_.vocab << "\n"
       << "  QSA: " << c_.q_heads << " q / " << c_.kv_heads << " kv heads x " << c_.head_dim << ", rotary "
       << static_cast<int>(c_.head_dim * c_.partial_rotary) << " dims, theta " << c_.rope_theta << ", gate " << c_.output_gate
@@ -185,7 +207,9 @@ class Qwen38 final : public model::Arch {
       << "  GDN: " << c_.lin_k_heads << " k / " << c_.lin_v_heads << " v heads x " << c_.lin_k_dim << "/" << c_.lin_v_dim
       << ", conv " << c_.conv_kernel << "\n"
       << "  MoE: " << c_.experts << " experts top-" << c_.topk << ", inter " << c_.moe_inter << ", shared " << c_.shared_inter
-      << "; int" << c_.w_bits << " group " << c_.w_group << (c_.w_sym ? " sym" : " asym") << " (" << c_.w_packing << ")\n"
+      << (c_.w_fp8 ? "; FP8 e4m3, " + std::to_string(c_.fp8_block) + " x " + std::to_string(c_.fp8_block) + " block scales\n"
+                   : "; int" + std::to_string(c_.w_bits) + " group " + std::to_string(c_.w_group) + (c_.w_sym ? " sym" : " asym") + " (" +
+                         c_.w_packing + ")" + (c_.w_unquantized ? " [BF16 source]" : "") + "\n")
       << "  hyper-connections: " << c_.hc << " streams, low rank " << c_.hc_lowrank << "\n"
       << "  PLE: config ple_layer_ids [" << c_.ple_layer_ids[0] << "] -> decoder layer " << c_.ple_layer << "; " << c_.ngram
       << "-gram, " << c_.ple_heads() << " heads x " << c_.ple_head_dim() << " = " << c_.ple_dim << ", conv " << c_.ple_conv_kernel
@@ -248,7 +272,7 @@ class Qwen38 final : public model::Arch {
     want(T("hyper_connection_mixer.hc_norm.weight"), bf, {HC});
     want(T("hyper_connection_mixer.input_mix_weight_down.weight"), bf, {c_.hc_lowrank, HC});
     want(T("hyper_connection_mixer.input_mix_weight_up.weight"), bf, {HC, c_.hc_lowrank});
-    const int64_t G = c_.w_group, I = c_.moe_inter, pack = 32 / c_.w_bits;
+    const int64_t I = c_.moe_inter;
     for (int l = 0; l < c_.layers; ++l) {
       for (const char *mix : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
         const std::string m = mix;
@@ -290,17 +314,7 @@ class Qwen38 final : public model::Arch {
         want(L(l, "mlp.experts.gate_up_proj"), bf, {c_.experts, 2 * I, H});
         want(L(l, "mlp.experts.down_proj"), bf, {c_.experts, H, I});
       }
-      for (int e = 0; !c_.w_unquantized && e < c_.experts; ++e) {
-        const std::string p = "mlp.experts." + std::to_string(e) + ".";
-        for (const char *proj : {"gate_proj.", "up_proj."}) {
-          want(L(l, p + proj + "qweight"), DType::i32, {H / pack, I});
-          want(L(l, p + proj + "qzeros"), DType::i32, {H / G, I / pack});
-          want(L(l, p + proj + "scales"), DType::f16, {H / G, I});
-        }
-        want(L(l, p + "down_proj.qweight"), DType::i32, {I / pack, H});
-        want(L(l, p + "down_proj.qzeros"), DType::i32, {I / G, H / pack});
-        want(L(l, p + "down_proj.scales"), DType::f16, {I / G, H});
-      }
+      if (!c_.w_unquantized) want_experts(want, L(l, "mlp.experts."));
     }
     // PLE: the config's 1-based id must name the layer the checkpoint holds it under.
     const int pl = find_ple_layer(&ck, c_);
@@ -359,7 +373,9 @@ class Qwen38 final : public model::Arch {
         if (other_names.size() < 8) other_names[t.name] = 1;
       }
     }
+    if (mtp > 0 && c_.mtp_layers > 0) validate_mtp(ck, want);
     if (warnings) {
+      if (mtp > 0) warnings->push_back(std::to_string(mtp) + " MTP tensors in the checkpoint (the drafter loads from here when no --mtp directory is given)");
       if (c_.mtp_layers > 0 && mtp == 0)
         warnings->push_back("config declares " + std::to_string(c_.mtp_layers) +
                             " MTP layer(s) but the checkpoint has no MTP tensors: a drafter must come from another directory");
@@ -371,6 +387,81 @@ class Qwen38 final : public model::Arch {
   }
 
   model::Budget budget(const model::Checkpoint &ck, const model::DeployParams &p) const override;
+
+  // The routed experts under prefix ("...mlp.experts."): int4 GPTQ (qweight / qzeros / scales, k-major) or FP8 blocks
+  // (weight [out][in] + weight_scale_inv [out / B][in / B]).
+  template <class Want>
+  void want_experts(Want &want, const std::string &prefix) const {
+    const int64_t H = c_.hidden, I = c_.moe_inter;
+    for (int e = 0; e < c_.experts; ++e) {
+      const std::string p = prefix + std::to_string(e) + ".";
+      if (c_.w_fp8) {
+        const int64_t B = c_.fp8_block;
+        for (const char *proj : {"gate_proj.", "up_proj."}) {
+          want(p + proj + "weight", DType::f8_e4m3, {I, H});
+          want(p + proj + "weight_scale_inv", DType::f32, {(I + B - 1) / B, (H + B - 1) / B});
+        }
+        want(p + "down_proj.weight", DType::f8_e4m3, {H, I});
+        want(p + "down_proj.weight_scale_inv", DType::f32, {(H + B - 1) / B, (I + B - 1) / B});
+        continue;
+      }
+      const int64_t G = c_.w_group, pack = 32 / c_.w_bits;
+      for (const char *proj : {"gate_proj.", "up_proj."}) {
+        want(p + proj + "qweight", DType::i32, {H / pack, I});
+        want(p + proj + "qzeros", DType::i32, {H / G, I / pack});
+        want(p + proj + "scales", DType::f16, {H / G, I});
+      }
+      want(p + "down_proj.qweight", DType::i32, {I / pack, H});
+      want(p + "down_proj.qzeros", DType::i32, {I / G, H / pack});
+      want(p + "down_proj.scales", DType::f16, {I / G, H});
+    }
+  }
+
+  // The MTP layer shipped in the checkpoint (Qwen4: mtp.*): the fusion (fc_embedding / fc_hidden, their norms), one
+  // full-attention decoder layer (QSA + indexer, HC mixers, MoE with the target's expert format) and its own final mixer.
+  template <class Want>
+  void validate_mtp(const model::Checkpoint &ck, Want &want) const {
+    const DType bf = DType::bf16;
+    const int64_t H = c_.hidden, HC = static_cast<int64_t>(c_.hc) * c_.hidden, R = c_.hc_lowrank;
+    const std::string m = ck.find("mtp.fc_hidden.weight") ? "mtp." : "model.mtp.";
+    want(m + "fc_embedding.weight", bf, {H, H});
+    want(m + "fc_hidden.weight", bf, {H, H});
+    want(m + "pre_fc_norm_embedding.weight", bf, {H});
+    want(m + "pre_fc_norm_hidden.weight", bf, {HC});
+    want(m + "hyper_connection_mixer.hc_norm.weight", bf, {HC});
+    want(m + "hyper_connection_mixer.input_mix_weight_down.weight", bf, {R, HC});
+    want(m + "hyper_connection_mixer.input_mix_weight_up.weight", bf, {HC, R});
+    for (int l = 0; l < c_.mtp_layers; ++l) {
+      const std::string p = m + "layers." + std::to_string(l) + ".";
+      for (const char *mix : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
+        want(p + mix + "block_inject_weight.weight", bf, {c_.hc, HC});
+        want(p + mix + "hc_norm.weight", bf, {HC});
+        want(p + mix + "input_mix_weight_down.weight", bf, {R, HC});
+        want(p + mix + "input_mix_weight_up.weight", bf, {HC, R});
+      }
+      const int64_t QD = static_cast<int64_t>(c_.q_heads) * c_.head_dim, KD = static_cast<int64_t>(c_.kv_heads) * c_.head_dim;
+      want(p + "self_attn.q_proj.weight", bf, {2 * QD, H});
+      want(p + "self_attn.k_proj.weight", bf, {KD, H});
+      want(p + "self_attn.v_proj.weight", bf, {KD, H});
+      want(p + "self_attn.o_proj.weight", bf, {H, QD});
+      want(p + "self_attn.q_norm.weight", bf, {c_.head_dim});
+      want(p + "self_attn.k_norm.weight", bf, {c_.head_dim});
+      want(p + "self_attn.indexer.index_qk_proj.weight", bf, {static_cast<int64_t>(c_.idx_heads + c_.idx_kv_heads) * c_.idx_head_dim, H});
+      want(p + "self_attn.indexer.q_layernorm.weight", bf, {c_.idx_head_dim});
+      want(p + "self_attn.indexer.k_layernorm.weight", bf, {c_.idx_head_dim});
+      want(p + "mlp.gate.weight", bf, {c_.experts, H});
+      want(p + "mlp.shared_expert.gate_proj.weight", bf, {c_.shared_inter, H});
+      want(p + "mlp.shared_expert.up_proj.weight", bf, {c_.shared_inter, H});
+      want(p + "mlp.shared_expert.down_proj.weight", bf, {H, c_.shared_inter});
+      want(p + "mlp.shared_expert_gate.weight", bf, {1, H});
+      if (c_.w_unquantized) {
+        want(p + "mlp.experts.gate_up_proj", bf, {c_.experts, 2 * static_cast<int64_t>(c_.moe_inter), H});
+        want(p + "mlp.experts.down_proj", bf, {c_.experts, H, static_cast<int64_t>(c_.moe_inter)});
+      } else {
+        want_experts(want, p + "mlp.experts.");
+      }
+    }
+  }
 
   // Placement of every non-expert tensor (TP over the cards, by head):
   //   GDN: in_proj_qkv / conv1d rows = q | k | v sections, each split by head; z, a, b, A_log,
@@ -590,7 +681,8 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
     const std::string e0 = L(0, "mlp.experts.0.");
     double eb = 0;
     for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
-      eb += static_cast<double>(ck.at(e0 + proj + "qweight").bytes + ck.at(e0 + proj + "scales").bytes);
+      eb += c_.w_fp8 ? static_cast<double>(ck.at(e0 + proj + "weight").bytes + ck.at(e0 + proj + "weight_scale_inv").bytes)
+                     : static_cast<double>(ck.at(e0 + proj + "qweight").bytes + ck.at(e0 + proj + "scales").bytes);
     b.expert_bytes = eb;
   }
   b.experts_per_card = static_cast<int64_t>(c_.layers) * c_.experts / p.cards;
@@ -624,11 +716,11 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
 model::ArchEntry entry() {
   return {
       "qwen38",
-      "Qwen3.8-Flash-Next (qwen4_exp): hybrid GDN + sparse-indexed GQA, 512-expert int4 MoE, hyper-connections, PLE",
+      "Qwen4-Exp (Qwen3.8-Flash-Next qwen4_exp, Qwen4 qwen4_moe): hybrid GDN + sparse-indexed GQA, int4 / FP8 MoE, hyper-connections, PLE",
       "Flash-Next MoE",
       "qwen4_exp",
       [](const ModelConfig &mc) {
-        if (mc.model_type() == "qwen4_exp") return true;
+        if (mc.model_type() == "qwen4_exp" || is_qwen4(mc)) return true;
         for (const auto &a : mc.architectures())
           if (a.rfind("Qwen4Exp", 0) == 0) return true;
         return false;
