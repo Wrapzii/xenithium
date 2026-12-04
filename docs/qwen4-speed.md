@@ -507,3 +507,62 @@ build; ms per step, max over the cards; Qwen4 / QFN Coder):
 - For the prefill phase, the 33-token prompt prefill took `MrGateUp8` + `PfPipeA8R`, where QFN takes
   `MrGateUp8Blk<20, 2>` + `PfDirectA8R` / `PfDirectA8RKs`. Check this once the rows path is repaired: it may be a shape
   pick (inter 256 vs 320) or a missed fast path.
+  - **Answered:** the shape pick. The W4A8 block kernels took 160 or 320 columns per card, and Qwen4's 256 fell back to
+    the segment kernels. 4bcca50 adds the 256-column forms (gate_up `<16, 1|2>`, down `<8, 4, 64>`). test-moe's
+    qwen4-dims W4A8 cases pass with them: bit-identical reruns, the 8- and 32-row shapes match their split steps bit
+    for bit, and they sit 1.2e-2 relative rms from W4A16 (the int8 bound is 2e-2).
+
+### 2026-12-04 the build with one wait before the head (cb04461) and the W4A8 blocks at 256 (0dc57ee + 4bcca50)
+
+The build agent's cb04461 replaces the drain after each QSA block with one host wait before the head (`pf_finish`).
+So every prefill number in this section runs without the drain.
+
+**DFlash 2 lossless re-gate** (window `gw-w12`, `probe dflash`, 5 prompts x 384 tokens, depth 7, greedy):
+
+| prompts | gate | tokens per step | first / 2nd / 3rd position accepted | spec vs plain |
+|---|---|---|---|---|
+| thinking off | PASS every prompt | 2.394 | 55.2 / 33.2 / 21.2 % | 171 vs 131 tok/s |
+| thinking on | PASS every prompt | 2.415 | 58.6 / 34.3 / 20.9 % | 173 vs 132 tok/s |
+
+- Per prompt (thinking off): code 2.61, prose 1.60, math 4.26, json 2.64, chat 2.14 tokens per step.
+- The drafter card's 4.664 greedy AL is pooled: GSM8K 5.80 (1,319 calls), MATH-500 5.39, HumanEval 4.93, MBPP 4.82,
+  AIME 4.33, MT-Bench 3.01. The like-for-like check against it is the GSM8K / HumanEval-style set below.
+- Taps: the feature is the 4-stream mean of the residual entering layer t + 1. That is how SGLang's DeepSeek-V4 mHC
+  feeds its draft head (`mhc_stream_mean` of the attention input of the capture layers). The Qwen4 taps live in a
+  fork (`radixark/sglang-day0-qwen4`) that is not public.
+
+**KL of the prompt rows** (kl.tok, 12,288 tokens):
+
+- rows 1: ppl 1.2680, greedy hits 11,591.
+- rows pf: ppl 1.3040, greedy hits 11,577.
+- Decode after prefill passes the gate.
+
+**Prefill** (window `gw-w11`, 8 slots, k4v4, no drafter, tok/s by TTFT):
+
+| build / flags | 27.7K | 132.7K |
+|---|---|---|
+| W4A8 blocks at 256 (default) | 4,532 | 5,200 |
+| `--prefill-moe w4a16` | 4,181 | 5,205 |
+| `--prefill-graphs 1` | 4,144 | 5,335 |
+| segment kernels, NODRAIN (window 10, for reference) | 4,855 | 5,042 |
+
+- The 27.7K column swings with the cold first chunk's PLE read: 56.5K distinct rows in 0.75-1.0 s.
+- Read-ahead covers every later chunk (`XEN_PF_LOG`: 40 of 40 taken, 0 ms waited). So a smaller first chunk only
+  moves the stall to chunk 1, and I dropped it.
+- At 8,000 tok/s the table needs ~112K distinct rows/s. The root SSD gave ~102K IOPS at 64 threads, so past
+  ~6.5K tok/s the PLE reads become the limit unless the table gets a faster home.
+- The blocks give only +3% at 128K. Graphs are within noise.
+
+**16 users at 32-row steps** (window `gw-w13`, 16 slots, `--step-rows 32 --unequal-segments 1`, the 2,097,152-token
+pool; tok/s per request, aggregate including TTFT):
+
+| drafter | 1 user | 4 users mean / aggregate | 16 users mean / min / aggregate | tokens per step at 16 |
+|---|---|---|---|---|
+| DFlash 2 | 132-193 by category (edit 443) | 117 / 351 | 48.1 / 39.0 / 606 | 1.72 |
+| MTP | - | 112 / 329 | 53.8 / 44.8 / 690 | 1.90 |
+| raw | - | - | 41.6 / 39.4 / 580 | - |
+
+- At 16-row steps (window 7) the same runs were: DFlash 548 aggregate at 1.03 tokens per step, MTP 632, raw 660.
+- The drafters only help at 16 users once the steps are 32 rows.
+- VRAM free after the bound-bucket graphs: MTP 0.05 GiB (too tight to ship), DFlash 0.72, raw 4.0.
+- The gain over raw at 16 users is x1.04-1.19: the 16-row verify step costs ~24 ms against 6.9 ms at 1 row.
