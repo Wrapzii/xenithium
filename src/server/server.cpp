@@ -1447,9 +1447,11 @@ struct Server::Impl final : core::EventSink {
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
       prompt.clear();
+      std::string rendered;  // the whole text (a quoted image placeholder is re-read from it as text)
       for (const auto& seg : segments) {  // scaffolding with special tokens, message data as plain text (Qwen4)
         const auto ids = seg.special ? tok.encode(seg.text) : tok.encode_data(seg.text);
         prompt.insert(prompt.end(), ids.begin(), ids.end());
+        rendered += seg.text;
       }
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         std::vector<server::MediaHook::Tokens> imgs;
