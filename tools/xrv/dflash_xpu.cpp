@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
   std::vector<double> ev, wall;
   for (int it = 0; it < warmup + repeat; ++it) {
     const auto t0 = std::chrono::steady_clock::now();
-    const sycl::event e = run();
+    sycl::event e = run();
     e.wait_and_throw();
     const auto t1 = std::chrono::steady_clock::now();
     if (it < warmup) continue;

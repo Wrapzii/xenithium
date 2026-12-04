@@ -145,7 +145,7 @@ int main(int argc, char **argv) {
   std::vector<double> ev_ms, wall_ms;
   for (int it = 0; it < warmup + repeat; ++it) {
     const auto t0 = std::chrono::steady_clock::now();
-    const k::QsaEvents e = k::xrv::qsa_attention(q, s, rows, c, rec, stride, seg_rows, sc, ldy, tiles, tw != 0);
+    k::QsaEvents e = k::xrv::qsa_attention(q, s, rows, c, rec, stride, seg_rows, sc, ldy, tiles, tw != 0);
     e.merge.wait_and_throw();
     const auto t1 = std::chrono::steady_clock::now();
     if (it < warmup) continue;
