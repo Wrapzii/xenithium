@@ -1,0 +1,120 @@
+# XRV for Qwen4: the group-8 QSA attention and its XMX prefill kernel
+
+Qwen4-35B-A3B's QSA layers have 16 q / 2 kv heads (8 q heads per kv head, one kv head per card at TP2) and int8-v4h KV:
+K int8 with an fp32 scale per token, V int4 rotated per 32-dim block (Hadamard-32) with a bf16 scale per 32 dims.
+
+## What XRV covers
+
+- `tools/xrv/qsa_pf_emu.cpp` (`xenithium-xrv-qsa-pf-emu`, host only): a float64 reference of the sparse attention over
+  the dequantised cache, and CPU transcripts of four production kernels with their operand layouts and index arithmetic:
+  - qsa.cpp `attn<i8v4, 8, TPW>` at the decode tiling (TPW 1) and the prefill's (TPW 8);
+  - qsa_pf.cpp (XEN_QSA_PF_XMX=1);
+  - qsa_pf2.cpp (XEN_QSA_PF_XMX=2);
+  - merge_kv.
+  - With no arguments it runs a synthetic suite at test_qsa's bound (int8-v4 / int8-v4h; gaussian, peaky, and q with
+    a 64x outlier dim). `make` writes a fixture, `cpu` checks a fixture's golden and the CPU candidates, and
+    `compare` checks a device output against the golden.
+- Fixtures `tests/data/xrv/qsa-g8-i8v4h-{prefill,decode}-synthetic` (kernel id `qsa.attention.g8`):
+  - prefill: 16 rows at positions 2040..2055, crossing the 512-block budget (every block, then the selection);
+  - decode: 4 rows at 700.
+  - The golden is the float64 reference rounded the way production rounds it.
+  - Tolerance: scaled error <= 1/64 (test_qsa's) and bf16 mismatches <= 0.5 % (XRV's K8V4 bound). The SIMD paths
+    measure 0.04-0.22 % here.
+- `tools/xrv/qsa_attention_g8_xpu.cpp` (`xenithium-xrv-qsa-attention-g8`): replays a fixture through
+  `xrv::qsa_attention` (attn_kv + merge_kv, include/xenithium/kernels/attention/qsa_xrv_attn.hpp) on one card. Use
+  `--tiles 1` for the decode tiling, or `--tiles 8` with XEN_QSA_PF_XMX for the prefill kernel. It writes output.u16le
+  and prints device-event and host-wall timing.
+
+      xenithium-xrv-qsa-pf-emu cpu tests/data/xrv/qsa-g8-i8v4h-prefill-synthetic
+      XEN_QSA_PF_XMX=2 xenithium-xrv-qsa-attention-g8 --fixture tests/data/xrv/qsa-g8-i8v4h-prefill-synthetic --tiles 8 --output /tmp/o.u16le
+      xenithium-xrv-qsa-pf-emu compare tests/data/xrv/qsa-g8-i8v4h-prefill-synthetic /tmp/o.u16le
+
+Not covered yet: k4v4 on the CPU, tree-verify rows (TREE, ancestor words), the KV split by tokens, MoE route / rows,
+GDN, the HC mixer and PLE.
+
+## The XMX prefill kernel's failure: root cause
+
+test_qsa failed at group 8 on every 4-bit-V KV that reached the first XMX form. On the GPU the worst error was
+4.0-5.4e-2 of max(|ref|, rms), with 64-71 % of o_proj inputs differing. The CPU transcript of that kernel reproduces it:
+
+| Data | Worst | Differ |
+|---|---|---|
+| int8-v4h, 300 rows at 2000 | 4.56e-2 | 67.7 % |
+| int8-v4, 300 rows at 2000 | 4.59e-2 | 67.7 % |
+| 37 rows at 6 | 4.1e-2 | 62 % |
+
+Swapping only q for fp32 q, with the same B operands and the same V int4 path, scales, rotation, online softmax and
+partials, gives 0.05-0.24 %, the SIMD path's level. So the V path is correct.
+
+**The cause is q's rounding to one int8 code per (head, 32-dim group).** It moves the scores by up to 2.9e-2 against
+float64.
+
+A 16-bit code, two int8 digits with a power-of-two scale, passes test_qsa's shapes (0.24-0.40 %). It still fails with a
+64x q outlier dim: 19 % differ, scores off by 5e-3.
+
+**The fix: q as a 24-bit code.** Q = rne(q 65536 / s), where s is the smallest power of two >= amax / 127. Q is split
+into balanced base-256 digits, each in [-128, 127], and they run on chained s8 x s8 DPAS:
+
+- the error is at most amax 2^-24;
+- every element >= amax 2^-15 keeps bf16 q's bits;
+- scores land within 6.6e-6 of float64, outlier case included;
+- both XMX forms now match the SIMD 8-tile path on every emulated case.
+
+Measured on the CPU, worst / differ against the decode path:
+
+| Data | SIMD 8-tile | Form 1 (q24 per group) | Form 2 (q24 per head) |
+|---|---|---|---|
+| int8-v4h gauss 300 @ 2000 | 1.25e-2 / 0.21 % | 1.21e-2 / 0.23 % | 1.25e-2 / 0.21 % |
+| int8-v4h peaky 96 @ 2000 | 6.3e-3 / 0.10 % | 4.4e-3 / 0.11 % | 6.0e-3 / 0.12 % |
+| int8-v4h peaky 16 @ 9000 | 2.9e-3 / 0.09 % | 1.0e-3 / 0.09 % | 2.9e-3 / 0.09 % |
+| int8-v4h 64x outlier 48 @ 2000 | 9.0e-3 / 0.22 % | 5.3e-3 / 0.22 % | 9.0e-3 / 0.22 % |
+| int8-v4 gauss 300 @ 2000 | 1.10e-2 / 0.22 % | 1.10e-2 / 0.24 % | 1.10e-2 / 0.22 % |
+
+The GPU still has to confirm these, along with the KL on kl.tok.
+
+## Speed: where the time goes and the plan
+
+Measured:
+- prefill chunks of 4,096 rows take ~655 ms with the SIMD kernel (w20, int8-v4h, chunk 0) and 814.6 ms with the
+  first XMX form;
+- card 0's QSA attention stage is 162.56 ms per chunk at position 16384 (w14, k4v4 KV, 10 QSA layers), so 16.3 ms per
+  layer;
+- one layer is ~34 GMAC (4,096 rows x 8 heads x 2,051 tokens x 256 x 2), about 4 % of the B60's bf16 XMX peak.
+
+The kernels are bound by the work around the DPAS (operand widening, shuffles, softmax, SLM) and by latency, not by
+the XMX.
+
+Why the first form lost:
+- its four items each computed the whole tile's scores (4x the DPAS, K loads and softmax);
+- it was built at 256 GRF (the XL list: half the threads per EU of the SIMD kernel's 128);
+- each 16-token step waited on a dependent sel -> page -> K load chain with nothing in flight.
+
+Estimates below use an instruction-count model per (row, 64 tokens) at the SIMD kernel's issue efficiency. They are
+not measurements. ms is attention per 4,096-row chunk at full selection, against the SIMD path's measured ~163.
+
+| Option | ALU per row-tile (est.) | ms / chunk (est.) | Exact? |
+|---|---|---|---|
+| SIMD (today) | ~16.4K | 163 (measured) | reference |
+| Form 1 + q24 (XEN_QSA_PF_XMX=1) | ~17.6K at 256 GRF | 330-400 | yes (q24) |
+| q.k on bf16 / fp16 DPAS, K widened in registers | ~11.8K | ~115 | yes (as SIMD) |
+| Form 2 (XEN_QSA_PF_XMX=2, built) | ~10.1K | 90-130 | yes (q24) |
+| Form 2 + packed int4 -> bf16 unpack, offset folded into the accumulator | ~6.8K | ~70 | needs an emulator proof (offset cancellation ~1e-5) |
+| Form 2 + P V on s8 x s4 DPAS (V nibbles transposed per 4-token block) | ~4.9K | ~50 | needs an emulator proof (P as a 16-bit code per 32 tokens) |
+| Row batching (rows that share tokens reuse the V operand) | V cost / R | 35-45 at R = 2-4 | exact; only where rows share tokens (every row below 2,048 blocks; selections overlap by an unmeasured amount) |
+| One s8 code with per-row / per-tile scales | - | - | rejected: measured 62-68 % differ (per group), 19 % (16-bit, outlier) |
+
+Form 2 is implemented, in `qsa_pf2.cpp` at 128 GRF:
+- the four items split the tile's scores by tokens (16 each) through SLM;
+- q is one 24-bit code per head, quantised once per work-group into SLM, so the 8 dim groups' DPAS chain in int32
+  (hi.k << 8 + mid.k; lo.k on its own) with one convert and one multiply per 16 tokens;
+- the softmax is split by heads (two per item);
+- the next step's slots and K scales are found a step ahead and its K / V rows prefetched to L1.
+
+Remaining in form 2, about 85 % of its instructions per the model: the V int4 -> bf16 unpack and the VNNI shuffle,
+the same as the SIMD kernel's. That is the next lever, as the two P V rows above.
+
+What the GPU has to show (the window scripts):
+- test_qsa at XEN_QSA_PF_XMX=0 / 1 / 2;
+- XRV replays of both fixtures and two 2,048-row timing fixtures, at full selection and at chunk 0, each per form;
+- KL on kl.tok against rows 1, per form;
+- card 0's attention ms by stage on 32K tokens of public text, per form.
