@@ -85,7 +85,7 @@ struct Rng {
 };
 
 enum class Kv { i8v4, i8v4h };
-enum class Dist { gauss, peaky };
+enum class Dist { gauss, peaky, massive };
 
 struct Case {
   Kv kv = Kv::i8v4h;
@@ -131,6 +131,7 @@ Data make_data(const Case &c) {
         if ((t % 97) == 3) kk += 1.5 * dir[j];          // tokens q attends to strongly
         if (j % 64 == 17) vv *= 12.0;                   // V outlier dims (one per 64)
       }
+      if (c.dist == Dist::massive && j % 32 == 5) kk *= 0.05;  // K small where q is massive (bounded scores)
       kf[static_cast<size_t>(t) * kD + j] = bfr(static_cast<float>(kk));
       vf[static_cast<size_t>(t) * kD + j] = bfr(static_cast<float>(vv));
     }
@@ -180,6 +181,7 @@ Data make_data(const Case &c) {
           if (j < 4) qq = 0.8 + 0.3 * qq;  // q's outlier dims against K's shared bias: large scores
           qq += 0.25 * dir[j];
         }
+        if (c.dist == Dist::massive && j % 32 == 5) qq *= 64.0;  // a massive q dim per 32-dim group (per-head scales' worst case)
         d.q[(static_cast<size_t>(r) * kG + h) * kD + j] = bf16_bits(static_cast<float>(qq));
         d.gate[(static_cast<size_t>(r) * kG + h) * kD + j] = bf16_bits(static_cast<float>(rng.gauss()));
       }
@@ -382,8 +384,9 @@ Parts emu_simd(const Data &d, int tpw) {
 }
 
 // ---- qsa_pf.cpp attn_pf<false> transcribed: the arrays are the kernel's registers, the index arithmetic its selects ----
-enum class QMode { int8, hilo, hilo2, exact };
-const char *qmode_name(QMode m) { return m == QMode::int8 ? "int8" : m == QMode::hilo ? "hilo" : m == QMode::hilo2 ? "hilo2" : "exact"; }
+enum class QMode { int8, hilo, hilo2, hilo2h, q24, exact };
+const char *qmode_name(QMode m) { return m == QMode::int8 ? "int8" : m == QMode::hilo ? "hilo" : m == QMode::hilo2 ? "hilo2" : m == QMode::hilo2h ? "hilo2h" : m == QMode::q24 ? "q24" : "exact"; }
+bool q16(QMode m) { return m == QMode::hilo || m == QMode::hilo2 || m == QMode::hilo2h; }
 struct XmxProbe {
   double score_max_abs = 0, score_max_rel = 0;  // the kernel's scores vs the reference's (pre-softmax, x 1 / 16 included)
 };
@@ -408,23 +411,32 @@ Parts emu_xmx(const Data &d, QMode qm, XmxProbe *probe) {
       if (t_lo >= ntok) continue;
       const int t_hi = ntok < t_lo + kTPW * kTile ? ntok : t_lo + kTPW * kTile;
       // q's A operands per mode: [group][head][32] codes (hilo: hi and lo), scales [head][group] (x 1 / 16)
-      int8_t qa[kNGrp * kG * kGrp], ql[kNGrp * kG * kGrp];
+      int8_t qa[kNGrp * kG * kGrp], qmd[kNGrp * kG * kGrp], ql[kNGrp * kG * kGrp];
       float qs[kG * kNGrp];
       for (int h = 0; h < kG; ++h) {
         float qf[kD];
         for (int j = 0; j < kD; ++j) qf[j] = bf16_val(d.q[(static_cast<size_t>(r) * kG + h) * kD + j]);
+        float amh = 0.f;  // hilo2h: one scale per head (all 8 groups' sums chain in int32)
+        for (int j = 0; j < kD; ++j) amh = std::max(amh, std::fabs(qf[j]));
         for (int g = 0; g < kNGrp; ++g) {
           float am = 0.f;
           for (int j = 0; j < kGrp; ++j) am = std::max(am, std::fabs(qf[g * kGrp + j]));
+          if (qm == QMode::hilo2h) am = amh;
           float s = am > 1e-30f ? am / 127.f : 1.f;
           // hilo2: the smallest power of two >= am / 127 (its bits rounded up to the next exponent): 256 / s and the
           // codes' products exact, so q's elements down to about am / 128 are represented exactly
-          if (qm == QMode::hilo2) s = f_of((u_of(s) + 0x007FFFFFu) & 0x7F800000u);
+          if (qm == QMode::hilo2 || qm == QMode::hilo2h || qm == QMode::q24) s = f_of((u_of(s) + 0x007FFFFFu) & 0x7F800000u);
           for (int j = 0; j < kGrp; ++j) {
-            int8_t hi = 0, lo = 0;
-            if (qm == QMode::int8) {
+            int8_t hi = 0, lo = 0, md = 0;
+            if (qm == QMode::q24) {  // qsa_pf.cpp as fixed: a 24-bit code, balanced base-256 digits
+              const int32_t Q = static_cast<int32_t>(rint_f(qf[g * kGrp + j] * (65536.f / s)));
+              const int32_t l = ((Q + 128) & 255) - 128, q1 = (Q - l) >> 8, m = ((q1 + 128) & 255) - 128;
+              hi = static_cast<int8_t>((q1 - m) >> 8);
+              md = static_cast<int8_t>(m);
+              lo = static_cast<int8_t>(l);
+            } else if (qm == QMode::int8) {
               hi = static_cast<int8_t>(static_cast<int32_t>(rint_f(qf[g * kGrp + j] * (1.f / s))));
-            } else if (qm == QMode::hilo || qm == QMode::hilo2) {  // the fix: a 16-bit code q (256 / s), split hi * 256 + lo, lo in [-128, 127]
+            } else if (q16(qm)) {  // the fix: a 16-bit code q (256 / s), split hi * 256 + lo, lo in [-128, 127]
               const int32_t q16 = static_cast<int32_t>(rint_f(qf[g * kGrp + j] * (256.f / s)));
               const int32_t h8 = (q16 + 128) >> 8;
               hi = static_cast<int8_t>(h8);
@@ -432,8 +444,13 @@ Parts emu_xmx(const Data &d, QMode qm, XmxProbe *probe) {
             }
             qa[(g * kG + h) * kGrp + j] = hi;
             ql[(g * kG + h) * kGrp + j] = lo;
+            qmd[(g * kG + h) * kGrp + j] = md;
           }
-          qs[h * kNGrp + g] = (qm == QMode::hilo || qm == QMode::hilo2 ? s * (1.f / 256.f) : s) * (1.f / 16.f);
+          if (qm == QMode::q24) {
+            qs[h * kNGrp + g] = s * (1.f / 1048576.f);
+            continue;
+          }
+          qs[h * kNGrp + g] = (q16(qm) ? s * (1.f / 256.f) : s) * (1.f / 16.f);
         }
       }
       std::vector<float> o(kDQ * kNT * kG * 16, 0.f);  // per item dq: [dim tile][head][16 dims]
@@ -486,11 +503,20 @@ Parts emu_xmx(const Data &d, QMode qm, XmxProbe *probe) {
               }
           } else {
             dpas_s8(acc, b, &qa[g * 256]);
-            if (qm == QMode::hilo || qm == QMode::hilo2) {  // acc = hi . k; then (acc << 8) + lo . k on the same B: exact in int32
+            if (q16(qm)) {  // acc = hi . k; then (acc << 8) + lo . k on the same B: exact in int32
               for (int i = 0; i < 128; ++i) acc[i] <<= 8;
               dpas_s8(acc, b, &ql[g * 256]);
             }
             for (int i = 0; i < 128; ++i) af[i] = static_cast<float>(acc[i]);
+          }
+          if (qm == QMode::q24) {  // (hi . k << 8) + mid . k, lo . k apart, the last step in fp32
+            int32_t acl[128] = {};
+            std::fill(acc, acc + 128, 0);
+            dpas_s8(acc, b, &qa[g * 256]);
+            for (int i = 0; i < 128; ++i) acc[i] <<= 8;
+            dpas_s8(acc, b, &qmd[g * 256]);
+            dpas_s8(acl, b, &ql[g * 256]);
+            for (int i = 0; i < 128; ++i) af[i] = static_cast<float>(acc[i]) * 256.f + static_cast<float>(acl[i]);
           }
           for (int h = 0; h < kG; ++h) {
             const float qsc = qm == QMode::exact ? 1.f / 16.f : qs[h * kNGrp + g];
@@ -564,6 +590,182 @@ Parts emu_xmx(const Data &d, QMode qm, XmxProbe *probe) {
             float *ot = od + nt * 128;
             dpas_bf16(ot, bv, ph);
             dpas_bf16(ot, bv, pl);
+          }
+        }
+      }
+      for (int h = 0; h < kG; ++h) {
+        float *pp = P.at(r, tg, h);
+        for (int dq = 0; dq < kDQ; ++dq)
+          for (int nt = 0; nt < kNT; ++nt)
+            for (int j = 0; j < 16; ++j) pp[dq * kDims + nt * 16 + j] = o[(static_cast<size_t>(dq) * kNT * kG + nt * kG + h) * 16 + j];
+        pp[kD] = mrun[h];
+        pp[kD + 1] = lrun[h];
+      }
+    }
+  }
+  return P;
+}
+
+// ---- qsa_pf2.cpp transcribed: 64-token steps; item i scores tokens 16 i .. of the step (q as a 24-bit code per head,
+// hi / mid / lo int8 on s8 x s8 DPAS chained over the dim groups), heads 2 i, 2 i + 1's softmax over the step, P V as
+// qsa_pf.cpp's over the item's 64 dims ----
+Parts emu_pf2(const Data &d, XmxProbe *probe) {
+  constexpr int kDQ = 4, kDims = kD / kDQ, kNT = kDims / 16, kStep = 64, kKDw = kD / 4, kHalfDw = kKDw / 2, kVDw = kDims / 8, kScDw = kNGrp / 2;
+  constexpr int kTG = (kTiles + kPfTiles - 1) / kPfTiles;
+  Parts P{kPfTiles, std::vector<float>(static_cast<size_t>(d.M) * kTiles * kG * kPartStride, 0.f)};
+  const uint32_t *k32 = reinterpret_cast<const uint32_t *>(d.k.data());
+  const uint32_t *v32 = reinterpret_cast<const uint32_t *>(d.v.data());
+  const uint32_t *vs32 = reinterpret_cast<const uint32_t *>(d.vs.data());
+  auto scale_of = [](uint32_t dw, int g) { return f_of((g & 1) ? (dw & 0xFFFF0000u) : (dw << 16)); };
+  for (int r = 0; r < d.M; ++r) {
+    const int p = d.pos[r], nblk = (p + 1) / kCompress;
+    const bool every = nblk <= kTopBlocks;
+    const int nsel = every ? nblk : d.sel_n[r];
+    const int ntok = nsel * kCompress + (p + 1 - nblk * kCompress);
+    for (int tg = 0; tg < kTG; ++tg) {
+      const int t_lo = tg * kPfTiles * kTile;
+      if (t_lo >= ntok) continue;
+      const int t_hi = std::min(ntok, t_lo + kPfTiles * kTile);
+      auto slots_at = [&](int t0, int dq, int *slot) {  // the item's 16 tokens
+        for (int L = 0; L < 16; ++L) {
+          int lt = t0 + 16 * dq + L;
+          if (lt >= t_hi) lt = t_hi - 1;
+          int tok;
+          if (every) {
+            tok = lt;
+          } else {
+            const int bi = lt / kCompress;
+            const int bc = bi >= nsel ? (nsel - 1 > 0 ? nsel - 1 : 0) : bi;
+            const int sb = d.sel[static_cast<size_t>(r) * kTopBlocks + bc];
+            tok = bi >= nsel ? nblk * kCompress + (lt - nsel * kCompress) : sb * kCompress + (lt % kCompress);
+          }
+          slot[L] = d.pages[tok / kPage] * kPage + tok % kPage;
+        }
+      };
+      // prologue: q codes [part][group][head][32], q scales
+      int8_t qc[3][kNGrp * kG * kGrp];
+      float qsc[kG];
+      for (int h = 0; h < kG; ++h) {
+        float qf[kD], am = 0.f;
+        for (int j = 0; j < kD; ++j) {
+          qf[j] = bf16_val(d.q[(static_cast<size_t>(r) * kG + h) * kD + j]);
+          am = std::max(am, std::fabs(qf[j]));
+        }
+        const float s0 = am > 1e-30f ? am / 127.f : 1.f;
+        const float s = f_of((u_of(s0) + 0x007FFFFFu) & 0x7F800000u);
+        for (int j = 0; j < kD; ++j) {
+          const int32_t Q = static_cast<int32_t>(rint_f(qf[j] * (65536.f / s)));
+          const int32_t lo = ((Q + 128) & 255) - 128, q1 = (Q - lo) >> 8, mid = ((q1 + 128) & 255) - 128, hi = (q1 - mid) >> 8;
+          const int g = j / kGrp, e = j % kGrp;
+          qc[0][(g * kG + h) * kGrp + e] = static_cast<int8_t>(hi);
+          qc[1][(g * kG + h) * kGrp + e] = static_cast<int8_t>(mid);
+          qc[2][(g * kG + h) * kGrp + e] = static_cast<int8_t>(lo);
+        }
+        qsc[h] = s * (1.f / 1048576.f);
+      }
+      int ts[kStep];  // the step's slots (SLM)
+      std::vector<float> o(static_cast<size_t>(kDQ) * kNT * kG * 16, 0.f);
+      float mrun[kG], lrun[kG];
+      std::fill(mrun, mrun + kG, -INFINITY);
+      std::fill(lrun, lrun + kG, 0.f);
+      for (int t0 = t_lo; t0 < t_hi; t0 += kStep) {
+        float S[kG][kStep], Pm[kG][kStep], AL[kG];
+        // A
+        for (int dq = 0; dq < kDQ; ++dq) {
+          int slot[16];
+          slots_at(t0, dq, slot);
+          std::copy(slot, slot + 16, ts + 16 * dq);
+          const int my0 = t0 + 16 * dq;
+          for (int h = 0; h < kG; ++h)
+            for (int L = 0; L < 16; ++L) S[h][16 * dq + L] = -INFINITY;
+          if (my0 >= t_hi) continue;
+          int32_t ah[128] = {}, amd[128] = {}, alo[128] = {};
+          for (int hf = 0; hf < 2; ++hf) {
+            std::vector<uint32_t> kt(16 * kHalfDw);
+            for (int t = 0; t < 16; ++t)
+              for (int w = 0; w < kHalfDw; ++w) kt[t * kHalfDw + w] = k32[static_cast<size_t>(slot[t]) * kKDw + hf * kHalfDw + w];
+            for (int g4 = 0; g4 < 4; ++g4) {
+              const int g = hf * 4 + g4;
+              uint32_t bd[128];
+              for (int q4 = 0; q4 < 8; ++q4)
+                for (int L = 0; L < 16; ++L) bd[q4 * 16 + L] = kt[L * kHalfDw + g4 * 8 + q4];
+              int8_t bb[512];
+              std::memcpy(bb, bd, 512);
+              dpas_s8(ah, bb, &qc[0][g * kG * kGrp]);
+              dpas_s8(amd, bb, &qc[1][g * kG * kGrp]);
+              dpas_s8(alo, bb, &qc[2][g * kG * kGrp]);
+            }
+          }
+          for (int h = 0; h < kG; ++h)
+            for (int L = 0; L < 16; ++L) {
+              const int i = h * 16 + L;
+              const int32_t hm = (ah[i] << 8) + amd[i];
+              const float f = static_cast<float>(hm) * 256.f + static_cast<float>(alo[i]);
+              const float v = f * (d.ks[slot[L]] * qsc[h]);
+              if (my0 + L < t_hi) {
+                S[h][16 * dq + L] = v;
+                if (probe) {
+                  double s = 0;
+                  for (int j = 0; j < kD; ++j)
+                    s += static_cast<double>(bf16_val(d.q[(static_cast<size_t>(r) * kG + h) * kD + j])) * d.k[static_cast<size_t>(slot[L]) * kD + j];
+                  s = s * d.ks[slot[L]] / 16.0;
+                  const double e = std::fabs(v - s);
+                  probe->score_max_abs = std::max(probe->score_max_abs, e);
+                  probe->score_max_rel = std::max(probe->score_max_rel, e / std::max(std::fabs(s), 1.0));
+                }
+              }
+            }
+        }
+        // B
+        for (int h = 0; h < kG; ++h) {
+          float mx = -INFINITY;
+          for (int t = 0; t < kStep; ++t) mx = std::max(mx, S[h][t]);
+          const float mn = mrun[h] > mx ? mrun[h] : mx;
+          const float a0 = std::exp(mrun[h] - mn);
+          float sum = 0.f;
+          for (int t = 0; t < kStep; ++t) {
+            Pm[h][t] = std::exp(S[h][t] - mn);
+            sum += Pm[h][t];
+          }
+          lrun[h] = lrun[h] * a0 + sum;
+          mrun[h] = mn;
+          AL[h] = a0;
+        }
+        // C
+        for (int dq = 0; dq < kDQ; ++dq) {
+          float *od = &o[static_cast<size_t>(dq) * kNT * kG * 16];
+          for (int nt = 0; nt < kNT; ++nt)
+            for (int h = 0; h < kG; ++h)
+              for (int j = 0; j < 16; ++j) od[(nt * kG + h) * 16 + j] *= AL[h];
+          const int d0 = dq * kDims;
+          for (int u = 0; u < kDQ; ++u) {
+            if (t0 + 16 * u >= t_hi) break;
+            const int *sl = ts + 16 * u;
+            uint32_t vsd[16], vt[16 * kVDw];
+            for (int L = 0; L < 16; ++L) vsd[L] = vs32[static_cast<size_t>(sl[L]) * kScDw + dq];
+            for (int t = 0; t < 16; ++t)
+              for (int w = 0; w < kVDw; ++w) vt[t * kVDw + w] = v32[(static_cast<size_t>(sl[t]) * (kD / 2) + d0 / 2) / 4 + w];
+            for (int nt = 0; nt < kNT; ++nt) {
+              const int g = (d0 + nt * 16) / kGrp;
+              float pw[kG * 16], ph[kG * 16], pl[kG * 16], bv[256];
+              for (int h = 0; h < kG; ++h)
+                for (int L = 0; L < 16; ++L) pw[h * 16 + L] = Pm[h][16 * u + L] * scale_of(vsd[L], g);
+              for (int i = 0; i < kG * 16; ++i) {
+                ph[i] = bfr(pw[i]);
+                pl[i] = bfr(pw[i] - ph[i]);
+              }
+              for (int w = 0; w < 2; ++w)
+                for (int j = 0; j < 8; ++j) {
+                  const int n = w * 8 + j;
+                  for (int L = 0; L < 16; ++L) {
+                    const int32_t di = static_cast<int32_t>(vt[L * kVDw + nt * 2 + w]);
+                    bv[(L / 2) * 32 + 2 * n + (L % 2)] = static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(di) << (28 - 4 * j)) >> 28);
+                  }
+                }
+              float *ot = od + nt * 128;
+              dpas_bf16(ot, bv, ph);
+              dpas_bf16(ot, bv, pl);
+            }
           }
         }
       }
@@ -708,16 +910,16 @@ const char *kv_name(Kv kv) { return kv == Kv::i8v4 ? "int8-v4" : "int8-v4h"; }
 
 int main(int argc, char **argv) {
   std::vector<Case> cases;
-  std::vector<QMode> modes = {QMode::int8, QMode::hilo, QMode::hilo2, QMode::exact};
+  std::vector<QMode> modes = {QMode::int8, QMode::hilo2, QMode::q24, QMode::exact};
   bool quick = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--quick") quick = true;
     else if (a == "--q" && i + 1 < argc) {
       const std::string m = argv[++i];
-      modes = {m == "int8" ? QMode::int8 : m == "hilo" ? QMode::hilo : m == "hilo2" ? QMode::hilo2 : QMode::exact};
+      modes = {m == "int8" ? QMode::int8 : m == "hilo" ? QMode::hilo : m == "hilo2" ? QMode::hilo2 : m == "hilo2h" ? QMode::hilo2h : m == "q24" ? QMode::q24 : QMode::exact};
     } else {
-      std::fprintf(stderr, "usage: qsa_pf_emu [--quick] [--q int8|hilo|hilo2|exact]\n");
+      std::fprintf(stderr, "usage: qsa_pf_emu [--quick] [--q int8|hilo|hilo2|hilo2h|q24|exact]\n");
       return 2;
     }
   }
@@ -727,11 +929,12 @@ int main(int argc, char **argv) {
     cases.push_back({kv, Dist::gauss, 6, 37, 12});
     cases.push_back({kv, Dist::peaky, 2000, quick ? 24 : 96, 13});
     if (!quick) cases.push_back({kv, Dist::peaky, 9000, 16, 14});
+    cases.push_back({kv, Dist::massive, 2000, quick ? 16 : 48, 15});
   }
   int fails = 0;
   for (const Case &c : cases) {
     const Data d = make_data(c);
-    std::printf("== %s, %s, %d rows at %d ==\n", kv_name(c.kv), c.dist == Dist::gauss ? "gauss" : "peaky", c.M, c.p0);
+    std::printf("== %s, %s, %d rows at %d ==\n", kv_name(c.kv), c.dist == Dist::gauss ? "gauss" : c.dist == Dist::peaky ? "peaky" : "massive", c.M, c.p0);
     const Ref R = reference(d);
     Parts p1 = emu_simd(d, 1), p8 = emu_simd(d, kPfTiles);
     const Out o1 = merge(d, p1), o8 = merge(d, p8);
@@ -749,9 +952,20 @@ int main(int argc, char **argv) {
       std::printf("  xmx q=%-5s vs decode path: %s %s | vs f64: %s | scores vs f64: max abs %.3e, max rel %.3e\n", qmode_name(qm), cx.text().c_str(),
                   ok ? "ok" : "FAIL", cmp_attn_ref(d, ox, R).text().c_str(), pr.score_max_abs, pr.score_max_rel);
       localise(d, ox, R, qmode_name(qm));
-      if (qm != QMode::int8 && !ok) ++fails;
+      if ((qm == QMode::exact || qm == QMode::q24) && !ok) ++fails;
+    }
+    {
+      XmxProbe pr;
+      Parts px = emu_pf2(d, &pr);
+      const Out ox = merge(d, px);
+      const Cmp cx = cmp_attn(ox, o1);
+      const bool ok = cx.ok(1.0 / 64, 0.10);
+      std::printf("  pf2 (q24 per head) vs decode path: %s %s | vs f64: %s | scores vs f64: max abs %.3e, max rel %.3e\n", cx.text().c_str(),
+                  ok ? "ok" : "FAIL", cmp_attn_ref(d, ox, R).text().c_str(), pr.score_max_abs, pr.score_max_rel);
+      localise(d, ox, R, "pf2");
+      if (!ok) ++fails;
     }
   }
-  std::printf("%s\n", fails ? "FAIL" : "ok: the fixed q modes pass test_qsa's bound on every case");
+  std::printf("%s\n", fails ? "FAIL" : "ok: qsa_pf.cpp (q24) and qsa_pf2.cpp pass test_qsa's bound on every case");
   return fails ? 1 : 0;
 }
