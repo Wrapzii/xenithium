@@ -954,19 +954,23 @@ bool Tokenizer::strips_leading_space() const { return impl_->sp && impl_->sp_str
 // flush) ends the run: valid UTF-8 as a whole -> its text, else one U+FFFD per byte (the decoder's ByteFallback); a
 // skipped special token is dropped before the decoder, so a run continues across it. The first non-empty text loses
 // one leading ' ' (Strip). pending_ holds only resolved text there.
+bool Detokenizer::skips(int32_t id) const {
+  return skip_special_ && std::find(keep_.begin(), keep_.end(), id) == keep_.end();
+}
+
 void Detokenizer::push(int32_t id) {
   if (!tok_->byte_fallback()) {
-    tok_->decode_piece(id, pending_, skip_special_);
+    tok_->decode_piece(id, pending_, skips(id));
     return;
   }
-  if (id < 0 || id >= tok_->vocab_size() || (skip_special_ && tok_->is_special(id))) return;
+  if (id < 0 || id >= tok_->vocab_size() || (skips(id) && tok_->is_special(id))) return;
   const int b = tok_->byte_value(id);
   if (b >= 0) {
     run_.push_back(static_cast<char>(b));
     return;
   }
   end_run();
-  tok_->decode_piece(id, pending_, skip_special_);
+  tok_->decode_piece(id, pending_, skips(id));
 }
 
 void Detokenizer::end_run() {

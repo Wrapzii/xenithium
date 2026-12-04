@@ -445,6 +445,8 @@ struct Server::Impl final : core::EventSink {
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
+    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})  // special in Qwen4's vocabulary
+      if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
   }
@@ -454,6 +456,7 @@ struct Server::Impl final : core::EventSink {
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   int32_t think_end = -1;
+  std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
@@ -1748,10 +1751,12 @@ struct Server::Impl final : core::EventSink {
       auto ch = std::make_unique<Choice>(tok);
       ch->engine_id = ++next_id;
       ch->stop = text::StopMatcher(p.stops);
-      if (chat)
+      if (chat) {
         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
+        ch->detok.keep_special(parser_markup);  // the parser reads the markup as text
+      }
       ch->echo_text = p.prompt_text;
       ch->token_ids = token_ids;
       if (echo && sp.prompt_logprobs >= 0) ch->prompt_ids = prompt;
