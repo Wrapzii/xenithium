@@ -1,0 +1,271 @@
+# Qwen4-35B-A3B on two B60: capacity and speed plan
+
+The targets on two Arc Pro B60 (TP2): a KV pool of at least 2,000,000 tokens, prefill at 6,500 tok/s or more, and
+generation at 450 tok/s or more per request (single stream, speculative). This file has the plan. The measurements
+are added below it as they come. The model and its gates are in [qwen4-moe.md](qwen4-moe.md) and
+[qwen4-executor.md](qwen4-executor.md).
+
+**Starting point.** The Flash-Next (QFN) serving path in `qwen38` is the baseline, and it is already tuned. The work
+is in three steps:
+
+1. Check that Qwen4's geometry takes the same fast kernels.
+2. Check that QFN's flags carry over.
+3. Optimize only where Qwen4 differs, or where the measurements miss a target.
+
+## Geometry: Qwen4 against the QFN Coder, per card at TP2
+
+| | QFN Coder (qwen38-coder-w4a16) | Qwen4-35B-A3B |
+|---|---|---|
+| hidden / HC low rank | 2560 / 320 | 2048 / 256 |
+| layers (QSA + GDN) | 48 (12 + 36) | 40 (10 + 30) |
+| q heads per card per kv head | 12 | 8 |
+| GDN v heads per card | 24 | 16 |
+| experts, top-k, inter per card | 256, top-10, 320 | 256, top-8, 256 |
+| all experts in VRAM at TP2 | no (an 89 GB checkpoint: cold experts over PCIe) | yes (7.73 GiB per card) |
+
+QFN's 110-210 tok/s single on ai01 comes with cold experts. Upstream measured Flash-Next on four B70s with every expert
+hot: 344-352 tok/s single and 8.5-10.3K tok/s prefill. Qwen4 fits hot on two B60s.
+
+## Capacity: 2M tokens of KV
+
+### Bytes per token per card
+
+TP2 splits the KV by heads (one kv head per card). The figures cover 10 QSA layers, plus the MTP layer with `--mtp self`.
+The indexer's compressed keys are counted too: bf16 at 64 B per token per layer, or fp8 + an fp32 scale at 33 B.
+
+| KV | per layer | with MTP (11 layers) | 2,097,152 tokens | without MTP (10 layers) |
+|---|---:|---:|---:|---:|
+| bf16 | 1,088 | 11,968 B | 23.38 GiB | 10,880 B |
+| int8 | 584 | 6,424 B | 12.55 GiB | 5,840 B |
+| int8-v4 / int8-v4h | 468 | 5,148 B | 10.05 GiB | 4,680 B |
+| int8-v4h + fp8 index keys | 437 | 4,807 B | 9.39 GiB | 4,370 B |
+| **k4v4** | 352 | **3,872 B** | **7.56 GiB** | 3,520 B |
+| k4v4 + fp8 index keys | 321 | 3,531 B | 6.90 GiB | 3,210 B |
+
+Notes on these formats:
+
+- **k4v4** stores K and V as rotated int4 with a bf16 scale per 32 dims. It is inside Qwen4's training: the model was
+  QAT-trained for an NVFP4 KV.
+- **fp8 index keys** exist only as a host study (`test_qsa_host`), with no device kernel. That study marks them FAIL:
+  the top-512 overlap is 0.978 on spread keys and 0.887 on near-tie keys. Each differing block is within 0.031 of the
+  512th score.
+
+### Weights per card
+
+From the inventory, with the int8 trunk that `qwen38` serves (`dense_bytes` 1).
+
+| part | per card |
+|---|---:|
+| routed experts: 10,240 halves of 811,008 B (int4 + fp16 g128 scales) | 7.73 GiB |
+| GDN (int8, heads split) | 509 MB |
+| hyper-connections (int8, replicated: each card runs all 81 mixers) | 345 MB |
+| lm_head (int8, vocab split) | 255 MB |
+| attention q/k/v/o (int8) + indexer (bf16, replicated) | 163 MB |
+| shared experts (int8, replicated) | 127 MB |
+| routers (bf16) + PLE projections | 63 MB |
+| MTP layer (256 expert halves + dense) | 0.23 GiB |
+| **weights** | **9.33 GiB** |
+
+The embedding is pinned host memory.
+
+### Other VRAM per card
+
+- **Runtime.** `--plan`'s fitted `kRuntimeGiB` = 1.153 + 0.0525 x slots + 0.000533 x (chunk - 512).
+  - At 8 slots and chunk 4096 that is 3.48 GiB. It was fitted on QFN (hidden 2560), so it is probably high for 2048.
+  - It includes the GDN state: 31.5 MB per slot per card (30 layers x 16 v heads x 128 x 128 fp32), plus conv rows.
+- **Bound-bucket graphs:** 0.0625 + 0.64 GiB per Mi tokens of context, so 0.22 GiB at 256K.
+- **Vision tower:** 0.70 GiB. This was measured on the 27B, and the tower is the same 27 x 1152 geometry.
+- **Reserve:** 3 GiB in QFN's launcher.
+  - The 27B measured its real margin (xq.24): warm-up 0.33 + load extras 0.1 + runtime growth 0.80 = 1.23 GiB.
+  - So 2 GiB keeps about 0.8 GiB over the measured peak.
+- **Prefix cache: host RAM, not VRAM** (pinned snapshots on first use). The cards hold only one snapshot's staging
+  buffer and the fork page pairs. A smaller `--prefix-cache-gib` frees no VRAM.
+
+### What fits
+
+The usable VRAM per card is assumed to be 23.6 GiB. The load's `free_after_dense` and `--plan` will confirm it.
+"Room" is the VRAM left for the pool after weights, runtime, graphs, vision and reserve.
+
+| setup | room | int8-v4h | k4v4 | k4v4 + fp8 idx | k4v4 without MTP |
+|---|---:|---:|---:|---:|---:|
+| A: 8 x 256K, chunk 4096, vision, reserve 3 (QFN's reserve) | 6.82 GiB | 1.42 M | 1.89 M | 2.07 M | 2.08 M |
+| **B: as A, reserve 2** | **7.82 GiB** | 1.63 M | **2.17 M** | 2.38 M | 2.38 M |
+| C: as B, vision off | 8.52 GiB | 1.78 M | 2.36 M | 2.59 M | 2.60 M |
+| D: 4 x 512K, vision, reserve 2 | 7.87 GiB | 1.64 M | 2.18 M | 2.39 M | 2.40 M |
+| E: reserve 1.5, vision off, chunk 2048 | 10.11 GiB | 2.11 M | 2.80 M | 3.07 M | 3.08 M |
+
+**Plan: k4v4, `--slots 8 --context 262144 --kv-pool-tokens 2097152 --reserve 2`, vision on (setup B).**
+
+- Every expert stays in VRAM, with about 0.3 GiB of slack by the fitted runtime. The real runtime at hidden 2048 is
+  probably smaller.
+- The pool is capped at slots x context, so 2M needs slots x context ≥ 2,097,152: 8 x 256K, 4 x 512K or 2 x 1M.
+- Qwen4's 1M positions are native, so `--yarn-tiers off`.
+
+Fallbacks, in order:
+
+1. Vision off: +0.7 GiB.
+2. k4v4 + fp8 index keys: −0.66 GiB of KV. This needs the device kernel and a selection gate (the host study fails on
+   near ties).
+3. `--kv-lend on` with an oversized pool. Cold experts are lent into the free pages. The pool can be nominally 2M even
+   with int8-v4h, but it gives the experts back as the KV fills: at a full pool with int8-v4h, ~2.2 GiB of experts per
+   card (~28 %) would be cold and read over PCIe. That makes it a fallback, not the plan.
+
+int8-v4h holds 2M only in setup E: no vision, chunk 2048 (slower prefill), and a 1.5 GiB reserve.
+
+**Lossy-KV gate for k4v4:** k4v4 against bf16 KV on the same int4 weights. bf16 KV fits at ≤ 128K (1.5 GiB per card).
+
+1. Greedy agreement: the 32-token continuations of the G4 prompts, plus the first divergence position on 8K / 32K
+   documents.
+2. `xenithium-kl` KL and top-1 agreement, by position bucket, on held-out text (548-token set + 32K documents). The
+   proposed bar is mean KL ≤ the int4-vs-FP8 KL of the weights, and top-1 ≥ 97 %.
+3. Needle: the 8-needle probe at 32K and 121K, plus a 3-turn passphrase. It must be 16 / 16 as bf16 KV.
+
+int8-v4h runs the same gate as a reference point.
+
+## Speed
+
+### The bandwidth floor of a decode step, per card
+
+**Bytes per step.** One row reads 1,658 MB per card:
+
+- the 8 routed expert halves of 40 layers: 260 MB;
+- half the shared experts: 63 MB;
+- the dense trunk: GDN 509, HC 345, lm_head 255, attention 163, routers + PLE 63.
+
+At ~400 GB/s achievable (88 % of 456) that is **4.1 ms: a 240 tok/s ceiling without a drafter**. Of the 1,658 MB,
+1,398 MB is fixed per step whatever the row count.
+
+**Experts per step.** A verify step of R rows reads the union of the rows' experts. With independent routing that is
+256 (1 - (1 - 8/256)^R) per layer: 8 / 30.5 / 57 / 101 at R = 1 / 4 / 8 / 16. The real union is smaller where adjacent
+tokens share experts; the baseline will measure it.
+
+**Overheads.** Besides the reads, each step has fixed costs:
+
+- the TP reduces: ~8 µs each, 2-3 per layer;
+- the QSA indexer: it scores every compressed key, 16 MB per layer at 256K (0.4 ms per step), and selects the top 512;
+- the attention over at most 2,051 selected tokens;
+- the GDN cores and state (63 MB of read + write);
+- the drafter pass;
+- sampling.
+
+On the 27B and QFN these added ~2 ms.
+
+| step | bytes per card | floor | + ~2 ms fixed | tokens per step for 450 tok/s |
+|---|---:|---:|---:|---:|
+| R = 1 (raw) | 1.66 GB | 4.1 ms | ~6 ms (~165 tok/s) | not reachable raw |
+| R = 4 (MTP depth 3) | 2.39 GB | 6.0 ms | ~8 ms + MTP ~1 ms | 4.1 of 4: not reachable |
+| R = 8 (DFlash 2 block 8 / MTP chain) | 3.26 GB | 8.1 ms | ~10 ms + drafter ~1.5 ms | ≥ 5.2 |
+| R = 16 (draft trees) | 4.67 GB | 11.7 ms | ~14 ms + drafter | ≥ 6.9 |
+
+So **450 tok/s single needs 8-row steps that accept ≥ 5.2 tokens**, or copies. QFN on four B70s accepts 3.8-3.9 tokens
+per step; the 27B with DSpine accepts 4.95 on the easy mix, and lookup copies reach 15 tokens per step.
+
+Expected results:
+
+- Code, JSON, edits and copies: plausible.
+- Prose: unlikely without making the step cheaper.
+
+Per-category numbers will be reported against the target, not one blended figure. The MTP drafter must not read the
+full lm_head per draft step (3 x 255 MB = 1.9 ms per step), so `--draft-vocab` matters for MTP.
+
+**Levers that shorten every step.** Each lossy one needs its quality gate.
+
+- **Lossy:**
+  - GDN int8 -> int4 (`--gdn-w4 int4`): −255 MB, −0.64 ms.
+  - lm_head int4: −127 MB, −0.32 ms.
+  - HC int4 or HC split over the cards: −172 MB, −0.43 ms. The split adds 81 small exchanges, which the code
+    comments measured as a loss.
+- **Lossless:** step graphs (already on), fewer launches and fused reduces, a cheaper 16-row GDN core (the 27B's
+  open item), the fa-body decode attention for long chains (xq.21).
+
+### Prefill: 6,500 tok/s = a 4,096-row chunk in 630 ms
+
+**Compute.** It is not the limit:
+
+- About 6 GFLOP per token; the GEMMs at ~150 int8 TOPS per card come to ~80 ms per chunk.
+- The rest is the GDN chunk scan, QSA prefill attention with selection, HC, norms, activation quantisation and the
+  split sums.
+- Upstream Flash-Next reads 10K tok/s on four B70s; on the 27B, the GEMMs were ~50 % of a chunk.
+
+**Risk 1: the n-gram table gather.**
+
+- A token reads 16 random rows from the SSD table: 65,536 preads per 4,096-row chunk.
+- Measured on ai01 (O_DIRECT 4 KiB random reads, `qwen4-speed-tools/randread`):
+
+  | disk | 8 threads | 32 threads (`ple_threads` default) | 64 threads |
+  |---|---:|---:|---:|
+  | `/mnt/projects` (sdd, where the bake puts the table) | 34K IOPS | 63K | 77K |
+  | root (sda) | 42K | 81K | 102K |
+
+- 6,500 tok/s needs 104K row reads/s minus page-cache hits. Cold, the gather alone takes 1.04 s per chunk at 32
+  threads.
+- `pf_ple_rows` runs when the PLE layer (layer 1) is next. So the gather overlaps only layer 0 and is effectively on the
+  critical path.
+- Fix (lossless):
+  - gather the next chunk's rows while the current chunk computes (the whole prompt's tokens are known up front);
+  - de-duplicate the row ids within a chunk;
+  - raise `ple_threads` to 64.
+- With full overlap, 6,500 tok/s needs a ~26 % page-cache hit rate at 77K IOPS. The baseline measures the hit rate.
+
+**Shapes.** The prefill MoE runs Qwen4's thin per-card shapes: gate|up N = 512 and K = 2048; down K = 256. That is
+128 rows per expert on average in a 4,096-row chunk. QFN's flags (`--prefill-moe w4a8 --prefill-dense w8a8-row
+--prefill-gemm onednn`) carry over; their bodies have to be timed at these shapes.
+
+### Fast-path audit: do QFN's tuned kernels run at Qwen4's shapes?
+
+From the code (the measurements will confirm):
+
+| op | QFN path | Qwen4 at TP2 | to check on the GPU |
+|---|---|---|---|
+| HC mix / combine + norm | `hc_fused` register norm at 2560 | its own 2048 instance (`norm_reg<.., 256>`, 9f7e183); `hc_fast_supported` holds (2048 % 512, rank 256 % 16) | — |
+| HC owner-sum mixer (`hc_sum_combine_norm`) | 2560 only | not taken; it is a four-card path, and QFN TP2 does not take it either | none (TP4 only) |
+| QSA decode attention | G = 12; int8 K by `kLines` for G < 12 | G = 8, one 8-row DPAS instance, in the `kLines` K path | time per layer against G = 12 |
+| k4v4 scores | — | int4 codes widened to fp32 -> bf16, then bf16 DPAS, with a group scale per 16-dim partial: **not native int DPAS** | the candidate below |
+| indexer score / select | as QFN | the same constants (4 + 1 heads x 128, ratio 4, budget 2048) | time at 64K / 256K |
+| MoE decode | w4a16 rows, inter 320 per card | inter 256 per card (2 groups of 128); every shape check throws rather than falling back | union per step, µs per expert |
+| GDN cores | 24 v heads per card | 16 v heads per card | one wave on 20 Xe cores (16 < 20) |
+| prefill MoE / dense | w4a8 blocks, w8a8-row, oneDNN from 1,024 rows | the same flags | oneDNN verbose: `jit:gemm` s8 x s4 at these shapes |
+| step graphs | per QSA bound bucket, recorded ahead | the same | the warm-up log counts |
+| drafter | DFlash 2 trees 7, tree-seqs 2 | MTP self (depth 3) now; DFlash 2 for Qwen4 not downloaded | acceptance by category |
+
+**Native int DPAS for k4v4.** It is a candidate, lossy in q, and it needs the KV gate.
+
+- q is quantised to int8 per 32-dim group; the K codes stay s4 (or are sign-extended to s8).
+- One s8 DPAS call covers K depth 32, which is exactly one scale group. So each call's int32 result is one group's
+  exact partial, and the fp32 group scales apply after it.
+- The sums are exact integers before the scales; the only new rounding is q's int8.
+- Decode attention reads at most 2,051 tokens per query, so this pays only in multi-row verify steps (8-16 rows x 8
+  heads = 64-128 q rows per kv head) and in prefill.
+
+### How each op is measured (Qwen4 step against a QFN step)
+
+- **`XEN_DEC_PROFILE=1`:** in-graph stamps per part (embed / HC / PLE / QSA / GDN / MoE / head), the MoE split
+  (router / route / gate_up / down / combine) and the QSA stages. It prints ms per step per card every 512 replayed
+  steps and counts launches per part.
+- **Kernel identity per op:** one eager step (`--graphs 0`) under the UR tracing layer
+  (`UR_ENABLE_LAYERS=UR_LAYER_TRACING`). It maps `urKernelCreate` names to launches. The kernel names carry their
+  template arguments (`HcNormReg<true,256>`, `MoeGateUpK<...>`, the QSA `attn<KV,G,...>`), so a generic or fallback
+  instance shows by name. The same step is run on the QFN Coder checkpoint for the side-by-side.
+- **Prefill:** `XEN_PF_PROFILE=1` gives the phases per chunk. `XEN_PF_LOG` and the row reader's slow-gather log give
+  the PLE gather.
+
+## Measurement plan (once the `feat/qwen4-int4` server gate passes)
+
+All GPU work runs through `gpu-window.sh`, with windows of 30 min or less, and on `:8110`.
+
+1. **Baseline**, QFN's flags + `--mtp self`, at int8-v4h and k4v4:
+   - KV pool size and VRAM free after warm-up;
+   - prefill of a cold 8K / 32K / 128K prompt;
+   - decode per request at 1 and 4 concurrent, with and without the drafter, at 8K / 64K / 256K context;
+   - tokens per step, by bench category.
+2. **Fast-path audit:** the per-op kernel names and the profile, next to a QFN step.
+3. **Gates:** the k4v4 KV gate, then the pool at 2,097,152.
+4. **Optimisation, in order of expected gain**, each change A/B'd on its own with the gates green:
+   - the PLE gather ahead;
+   - `--draft-vocab` / MTP depth / DFlash 2 (if the download is approved);
+   - lossless step fixes from the profile;
+   - then the gated lossy levers.
+
+## Results
+
+(none yet: waiting on the int4 checkpoint and its server gate)
