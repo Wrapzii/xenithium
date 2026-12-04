@@ -125,3 +125,30 @@ and pass that folder as `--ple-dir`.
 | `xenithium-test-moe-fp8` | FP8 experts against the host reference on synthetic banks and, with `XEN_FP8_CKPT=DIR`, a real layer's and the MTP layer's experts: decode, rows and the TP2 halves |
 | `xenithium-test-qsa` | group 8 against the host references (decode, trees, prefill tilings), `int8-v4h` stored KV exact against the host, Flash-Next's 12 / 6 digests unchanged |
 | `xenithium-test-chat`, `xenithium-test-tokenizer` | the renderer, tokenizer and parser against the checkpoint's own encoder and detector (`tests/data/*_qwen4.json`) |
+
+## Making the int4 checkpoint
+
+`xenithium-bake` makes it from the BF16 checkpoint on the CPU, streaming one layer at a time (it ran in a 12 GiB
+memory cap): round-to-nearest sym int4 g128 routed experts in the GPTQ layout, the MTP layer's experts alike, the
+n-gram table as int8 rows, and the trunk BF16 as it is (the engine converts its plan matrices to int8 at load).
+
+```
+xenithium-bake rtn --src BF16_DIR --out OUT                                  # routed experts, dims from config.json
+xenithium-bake mtp --src BF16_DIR --out OUT --experts-only 1 --rotate 0      # the MTP layer's experts
+xenithium-bake ple --src BF16_DIR --out PLE_DIR                              # the n-gram table, int8 rows
+xenithium-bake assemble --src BF16_DIR --out OUT --ple PLE_DIR --scheme rtn --native 0 [--ple-symlink 1]
+```
+
+`assemble` writes the trunk, `config.json` with its `quantization_config` and the source's other files and folders
+(`tokenizer-compat/` included). With `--native 0` the engine packs the experts at load.
+
+## Reference gates
+
+| gate | what it checks |
+|---|---|
+| H1: `xenithium-test-qwen4-ref` with `XEN_QWEN4_GOLDEN=DIR` (`scripts/qwen4-golden.py DIR`) | the qwen38 host references composed into a forward pass of a tiny `qwen4_moe` (8 layers, 16 experts, the MTP layer) against transformers' fp32 forward, transformers' bf16 run as the yardstick: each module no further from fp32 than 1.25x the bf16 run's error (or within 2^-8 normwise); n-gram rows identical; routes and selected blocks identical except at a bf16 tie; greedy ids missing no more often than transformers-bf16 |
+| H2: the same with `XEN_QWEN4_REAL=FILE XEN_QWEN4_CKPT=DIR` (`scripts/qwen4-real-golden.py`) | the same on the real FP8 checkpoint, transformers streamed one decoder layer at a time (experts dequantised on the host) |
+| W1: `xenithium-probe w1 --model DIR [--dense-bytes 1\|2]` | every tensor of the dense plan and the MTP layer's on both cards against the checkpoint file: raw and host slices byte-equal, int8 / bf16 matrices through the card's GEMM against a double reference |
+
+`xenithium-probe model --pf-trace-out F [--pf-trace-points P,P]` writes the first prompt's prefill trace (every
+module's rows on card 0) for a per-layer diff against a reference.
