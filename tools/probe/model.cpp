@@ -491,10 +491,12 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
             tr.points.push_back(g_pf_trace_points.substr(a, e - a));
             a = e + 1;
           }
+          tr.async = std::getenv("XEN_PF_TRACE_ASYNC") != nullptr;  // device copies in queue order, no host waits
           m.trace_prefill(&tr);
         }
         m.prefill(tok.data(), len, score);
         if (trace) {
+          m.trace_finish();
           m.trace_prefill(nullptr);
           std::FILE *f = std::fopen(g_pf_trace_out.c_str(), "wb");
           bool ok = f && std::fwrite("XPT1", 1, 4, f) == 4;

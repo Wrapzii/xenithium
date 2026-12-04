@@ -186,15 +186,38 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
   if (!pf_trace_->points.empty()) {  // the point = the name after "L<l>."
     const size_t dot = name.size() > 1 && name[0] == 'L' ? name.find('.') : std::string::npos;
     const std::string point = dot == std::string::npos ? name : name.substr(dot + 1);
-    if (std::find(pf_trace_->points.begin(), pf_trace_->points.end(), point) == pf_trace_->points.end()) return;
+    if (std::find(pf_trace_->points.begin(), pf_trace_->points.end(), point) == pf_trace_->points.end() &&
+        std::find(pf_trace_->points.begin(), pf_trace_->points.end(), name) == pf_trace_->points.end())
+      return;
+  }
+  const int rows = std::min(pf_trace_->rows, pf_run_->m);
+  if (pf_trace_->async) {
+    const size_t bytes = static_cast<size_t>(rows) * width * 2;
+    void *buf = sycl::malloc_device(bytes, fab_.compute(0));
+    fab_.compute(0).memcpy(buf, dev, bytes);
+    pf_trace_->names.push_back(name);
+    pf_trace_->data.emplace_back(static_cast<size_t>(rows) * width);
+    pf_trace_->widths.push_back(width);
+    pf_trace_->dev.push_back(buf);
+    return;
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
-  const int rows = std::min(pf_trace_->rows, pf_run_->m);
   std::vector<uint16_t> h(static_cast<size_t>(rows) * width);
   fab_.compute(0).memcpy(h.data(), dev, h.size() * 2).wait();
   pf_trace_->names.push_back(name);
   pf_trace_->data.push_back(std::move(h));
   pf_trace_->widths.push_back(width);
+}
+
+void Model::trace_finish() {
+  if (!pf_trace_ || !pf_trace_->async) return;
+  auto &q = fab_.compute(0);
+  q.wait();
+  for (size_t i = 0; i < pf_trace_->dev.size(); ++i) {
+    q.memcpy(pf_trace_->data[i].data(), pf_trace_->dev[i], pf_trace_->data[i].size() * 2).wait();
+    sycl::free(pf_trace_->dev[i], q);
+  }
+  pf_trace_->dev.clear();
 }
 
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after) {
