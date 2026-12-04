@@ -447,6 +447,12 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
         static const int sleep_ms = std::getenv("XEN_PROBE_SCORE_SLEEP_MS") ? std::atoi(std::getenv("XEN_PROBE_SCORE_SLEEP_MS")) : 0;
         if (sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));  // the race study: host time per slice
         static const int alloc_kb = std::getenv("XEN_PROBE_SCORE_ALLOC_KB") ? std::atoi(std::getenv("XEN_PROBE_SCORE_ALLOC_KB")) : 0;
+        static const int spin_ms = std::getenv("XEN_PROBE_SCORE_SPIN_MS") ? std::atoi(std::getenv("XEN_PROBE_SCORE_SPIN_MS")) : 0;
+        if (spin_ms > 0) {  // the race study: the main thread busy (not asleep) per slice
+          const auto t0 = std::chrono::steady_clock::now();
+          volatile double acc = 0;
+          while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(spin_ms)) acc = acc + std::exp(static_cast<double>(acc) * 1e-9);
+        }
         if (alloc_kb > 0) {  // the race study: a large host allocation freed per slice (as the --lp-out dump's top-k)
           std::vector<int32_t> big(static_cast<size_t>(alloc_kb) * 256);
           std::iota(big.begin(), big.end(), 0);
@@ -483,6 +489,11 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
                                    static_cast<long long>(best), static_cast<long long>(target), mx, lse);
           ++n;
           if (want_dump) dump.chunks.back().push_back(ev::top_logprobs(l, V, kLpK, static_cast<int32_t>(target)));
+          static const bool topk_only = std::getenv("XEN_PROBE_SCORE_TOPK") != nullptr;  // the race study: the dump's work, kept nowhere
+          if (topk_only && !want_dump) {
+            volatile float sink = ev::top_logprobs(l, V, kLpK, static_cast<int32_t>(target)).target_lp;
+            (void)sink;
+          }
           if (want_kl) {
             const auto &ref = refs[si].chunks[ci][static_cast<size_t>(p0 + j)];
             auto test_lp = [&](int32_t id, bool &exact) {
