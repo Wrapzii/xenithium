@@ -403,8 +403,8 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
 
 // Qwen4: tokenizer-compat/tokenizer.json (found from the checkpoint folder) against Qwen4Tokenizer.tokenize_segment
 // (tiktoken over tiktoken.model): every corpus text as scaffolding (encode: special tokens matched) and as data
-// (encode_data: no special-token matching). Golden: tests/data/tokenizer_golden_qwen4.json
-// (tools/gen_chat_golden/qwen4_reference.py).
+// (encode_data: no special-token matching). Golden: tests/data/tokenizer_golden_qwen4.json (the checkpoint's own
+// reference tokenizer, trust_remote_code).
 int run_qwen4(const std::string &model, const std::string &golden_path) {
   if (!exists(model + "/tokenizer.json") && !exists(model + "/tokenizer-compat/tokenizer.json")) {
     std::printf("SKIP qwen4 golden: no tokenizer.json or tokenizer-compat/tokenizer.json in %s (set XENITHIUM_TOKENIZER_MODEL_QWEN4)\n",
