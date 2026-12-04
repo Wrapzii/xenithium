@@ -27,6 +27,11 @@
 
 namespace xenithium::arch::qwen38 {
 
+// A device-to-device copy as a kernel, not q.memcpy: on the B60 (Level Zero v2 adapter, copy offload) a d2d memcpy on
+// an in-order queue can be overtaken by the next kernel, which then reads the destination stale or overwrites the
+// source first (qwen35 77f4516). Words where size and pointers allow, else bytes.
+sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes);
+
 // A graph's finalize failed (device memory); the host state is the recording's start again.
 struct GraphRecordError : std::runtime_error {
   using std::runtime_error::runtime_error;
