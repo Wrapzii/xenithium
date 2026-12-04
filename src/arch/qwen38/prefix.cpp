@@ -61,8 +61,8 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
     if (!save) q.memcpy(stage, r.host[c], total);
     size_t off = 0;
     for (const auto &[dev, n] : pieces) {
-      if (save) q.memcpy(stage + off, dev, n);
-      else q.memcpy(dev, stage + off, n);
+      if (save) copy_kernel(q, stage + off, dev, n);  // kernels, not d2d memcpys the next step's kernels may overtake
+      else copy_kernel(q, dev, stage + off, n);
       off += n;
     }
     if (save) q.memcpy(r.host[c], stage, total);
