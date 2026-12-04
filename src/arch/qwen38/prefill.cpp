@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1166,6 +1167,8 @@ void Model::pf_layers(int count) {
     if (end && R.l == L && !pf_recording_)
       for (int c = 0; c < nc_; ++c) {
         if (end[0] == 'w') fab_.compute(c).wait();
+        else if (end[0] == 's') std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the GPU catches up, no wait
+        else if (end[0] == 'c') fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->pf.xa, cards_[static_cast<size_t>(c)]->pf.ym, 4);
         else fab_.compute(c).ext_oneapi_submit_barrier();
       }
   }
