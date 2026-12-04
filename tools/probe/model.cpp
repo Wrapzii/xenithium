@@ -53,6 +53,7 @@
 // The timed steps also report the MoE split: each launch's time on both cards and the cold
 // experts per step (unique routed experts not in VRAM: per card per layer, and the critical path
 // = sum over layers of the larger card's count, since the combine waits for the slower card).
+#include <thread>
 #include <filesystem>
 #include <algorithm>
 #include <chrono>
@@ -442,6 +443,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       int n = 0, hits = 0;
       // One run's rows [p0, p0 + rows) after the model ran them (a step, or a prefill slice).
       auto score = [&](int p0, int rows) {
+        static const int sleep_ms = std::getenv("XEN_PROBE_SCORE_SLEEP_MS") ? std::atoi(std::getenv("XEN_PROBE_SCORE_SLEEP_MS")) : 0;
+        if (sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));  // the race study: host time per slice
         m.logits(rows, lg);
         const auto picks = m.tokens(rows);
         if (want_hidden) {
@@ -467,6 +470,10 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
           for (int64_t i = 0; i < V; ++i) se += std::exp(static_cast<double>(l[i]) - mx);
           const double lse = mx + std::log(se);
           nll -= static_cast<double>(l[target]) - lse;
+          static const bool row_nll = std::getenv("XEN_PROBE_ROW_NLL") != nullptr;  // the race study: each row's nll
+          if (row_nll) std::printf("  row %d: nll %.4f best %lld target %lld max %.3f lse %.3f
+", p0 + j, lse - static_cast<double>(l[target]),
+                                   static_cast<long long>(best), static_cast<long long>(target), mx, lse);
           ++n;
           if (want_dump) dump.chunks.back().push_back(ev::top_logprobs(l, V, kLpK, static_cast<int32_t>(target)));
           if (want_kl) {
