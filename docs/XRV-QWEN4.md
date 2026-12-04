@@ -33,7 +33,31 @@ K int8 with an fp32 scale per token, V int4 rotated per 32-dim block (Hadamard-3
       XEN_QSA_PF_XMX=2 xenithium-xrv-qsa-attention-g8 --fixture tests/data/xrv/qsa-g8-i8v4h-prefill-synthetic --tiles 8 --output /tmp/o.u16le
       xenithium-xrv-qsa-pf-emu compare tests/data/xrv/qsa-g8-i8v4h-prefill-synthetic /tmp/o.u16le
 
-Not covered yet: k4v4 on the CPU, the KV split by tokens, MoE route / rows, GDN, the HC mixer and PLE.
+## The speculation path
+
+Each kernel has a host tool (make / cpu / compare; host only, `tools/xrv/xrv_host.hpp`), an XPU adapter and
+synthetic fixtures in `tests/data/xrv`:
+
+| Kernel id | Kernels | Fixtures | Golden | Bound |
+|---|---|---|---|---|
+| `qsa.attention.g8` (tree) | `attn_kv` / `merge_kv<true>` | `qsa-g8-i8v4h-tree-synthetic` | float64, path by ancestor words | 1/64 scaled, 0.5 % bits |
+| `gdn.tree_core` | gdn_core8.cpp 8-row tree core, SLM save and `XEN_GDN_TREE_NOSAVE=1` (`xrv::gdn_core`) | `gdn-tree8-save{1,2}-synthetic` | float64 restatement of gdn.hpp per row, each tree row a chain over its ancestors | y 1/64 scaled, 2 % bits; S 1e-4 of the head rms; windows and the unchanged S exact |
+| `dflash.attention.g8` | `df_attn`, causal | `dflash-attn-g8-causal-synthetic` | float64 | 1/64 scaled, 1 % bits |
+| `dflash.topk` | `df_topk` (one card) | `dflash-topk-synthetic` | an independent sort | exact |
+| `dflash.tree` | `df_tree` (budget 15, with / without a binding cut), `df_select` | `dflash-tree{,-cut}-synthetic` | the host walk (`df_tree_ref` / `df_select_ref` restated) | exact |
+| `qsa.kv_move` | `qsa_kv_move` (2 layers) | `qsa-move-{offchain,page-cross,chain}-synthetic` | restated move (SHA-256 in the manifest), and the step's accept words | exact |
+
+Details of each fixture:
+- **GDN.** Two steps on records: an 8-row tree (accept 0), then a committing row that replays the accepted path from
+  the tree step's log. Its fixture uses Qwen4's per-head shape (hidden 2048, 2 value heads per key head) with 2 / 4
+  heads.
+- **DFlash.** At the Qwen4 drafter's shape: 16 / 2 heads, block 8, window 2,048 wrapping a 2,080-token ring.
+- **qsa_kv_move.** The off-chain path, a page-crossing path whose block-closing keys come from step row r0 8, and the
+  leading chain (no move).
+- **Bounds.** The fp32 restatements measure 0.0-0.07 % against the float64 goldens (`cpu`).
+
+Not covered yet: k4v4 on the CPU, the KV split by tokens, MoE route / rows, the HC mixer and PLE, the GDN chain
+cores, and fixtures captured from real public text.
 
 ## The XMX prefill kernel's failure: root cause
 
