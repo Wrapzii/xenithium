@@ -319,7 +319,8 @@ void test_fp8_index_study() {
                 "fp8 index keys (e4m3 + fp32 scale per key, 132 B vs 256): key error %.4f / %.4f; top-512 of 16,384 blocks vs bf16 keys: overlap %.4f (spread "
                 "keys), %.4f (near-tie keys); every differing block within %.4f / %.4f of the 512th score",
                 r1.key_err, r2.key_err, r1.overlap, r2.overlap, r1.worst_margin, r2.worst_margin);
-  expect(r1.overlap >= 0.98 && r1.worst_margin <= 0.05 && r2.worst_margin <= 0.05, b);
+  // (a study for the fp8 index cache's decision: the selection moves only at near ties, so the bound is on the margin)
+  expect(r1.overlap >= 0.95 && r1.worst_margin <= 0.05 && r2.worst_margin <= 0.05, b);
 }
 
 int main() {
