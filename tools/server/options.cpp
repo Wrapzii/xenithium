@@ -41,6 +41,7 @@
 //   --moe-cpu-timeout-ms MS [500] (a card's wait per layer; on a timeout it computes them itself and the path goes off)
 // --reserve GIB [0.25] --graphs 0|1 [1] --prefill-chunk N [0 = the arch's: qwen38 4,096, qwen35 2,048] --threads N [16]
 // --mtp DIR|self [none] the MTP drafter checkpoint (runtime/mtp-int4-g32; self = the model's own mtp.* tensors, Qwen4): speculative steps, MTP-3 for one decoding
+// --ple-dir DIR [model dir] qwen38: read the PLE n-gram table from the safetensors files in DIR (a copy of the files holding it, e.g. on an SSD; read in place, never loaded)
 //   request and MTP-1 each for two, plain rows for three or four; --mtp-depth N [3] its depth for one sequence, 1..3
 // --prefill-stall-ms MS [100] while requests decode, size each prefill call to take about this long (0 = full
 //   --prefill-chunk calls) --sample-threads N [4]
@@ -299,6 +300,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--moe-cpu-timeout-ms", "MS", i32(o.moe_cpu_timeout_ms)},
       // drafters
       {"--mtp", "DIR", str(o.mtp)},
+      {"--ple-dir", "DIR", str(o.ple_dir)},
       {"--mtp-depth", "N", i32(o.mtp_depth)},
       {"--drafter", "0|1", i32(o.drafter)},
       {"--draft-vocab", "K", i32(o.draft_vocab)},

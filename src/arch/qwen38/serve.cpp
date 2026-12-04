@@ -90,6 +90,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.threads = o.threads;
   // --mtp self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, the target's expert format)
   mo.mtp_dir = o.mtp == "self" ? o.model_dir : o.mtp;
+  mo.ple_dir = o.ple_dir;
   // --drafter-model DIR = the DFlash 2 block drafter instead of the MTP layer (with --drafter-defer / --drafter-cut);
   // its depth is the block's 7 (adaptive below). With --mtp too and --drafter-mtp-from N > 0, both drafters: DFlash
   // drafts steps of fewer than N sequences, the MTP layer steps of N or more
