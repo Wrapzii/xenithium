@@ -104,6 +104,9 @@ int g_moe_cpu_pct = 70, g_moe_cpu_threads = 8, g_moe_cpu_min_cold = 2;  // --moe
 // --pf-route-trace F: probe model writes every prefill call's MoE inputs and
 // routing to F (XLA1, model.cpp) and exits; xenithium-lookahead scores routing predictors on it.
 std::string g_pf_route_trace;
+// --pf-trace-out F: probe model (rows pf) writes the first prompt's prefill trace (every module's rows, card 0, bf16) to F
+// (XPT1: per point a u32 name length, the name, u32 width, u32 rows, the bf16 rows), for a per-layer diff against a reference.
+std::string g_pf_trace_out;
 // --lp-time N: probe serve times only a P-token prefill plain vs with prompt
 // logprobs on the many-row head, N alternating runs each, prints the medians and a hash of the records
 // (bit-compare variants by the hash), then exits.

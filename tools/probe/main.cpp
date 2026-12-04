@@ -1953,6 +1953,7 @@ int main(int argc, char **argv) {
     else if (a == "--moe-cpu-threads") g_moe_cpu_threads = static_cast<int>(v);
     else if (a == "--moe-cpu-min-cold") g_moe_cpu_min_cold = static_cast<int>(v);
     else if (a == "--pf-route-trace") g_pf_route_trace = val;
+    else if (a == "--pf-trace-out") g_pf_trace_out = val;
     else if (a == "--lp-time") g_lp_time = static_cast<int>(v);
     else if (a == "--step-rows") g_step_rows = static_cast<int>(v);
     else if (a == "--two-deep") g_two_deep = static_cast<int>(v);
