@@ -12,6 +12,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xenithium/text/chat_formats.hpp"
@@ -371,6 +372,25 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
   const bool have_tok = !model.empty() && tok.load(model, terr);
   if (!have_tok) std::printf("chat: [SKIP] qwen4 token ids: no tokenizer (%s)\n", model.empty() ? "XENITHIUM_TOKENIZER_MODEL_QWEN4 unset" : terr.c_str());
   for (const auto &c : golden.get_array("render")->arr) {
+    // reasoning_effort values the reference rejects but the engine takes as aliases (OpenAI clients send them):
+    // medium / minimal / none render as high / low / off
+    static const std::pair<const char *, const char *> kAlias[] = {{"medium", "high"}, {"minimal", "low"}, {"none", "off"}};
+    const json::Value *eff = c.get("options") ? c.get("options")->get("reasoning_effort") : nullptr;
+    const char *alias_to = nullptr;
+    for (const auto &a : kAlias)
+      if (eff && eff->is_string() && eff->str == a.first) alias_to = a.second;
+    if (alias_to) {
+      json::Value o = *c.get("options"), kw_a, kw_b;
+      o.set("reasoning_effort", json::Value::string(alias_to));
+      const text::ChatOptions opt_a = options_of(*c.get("options"), kw_a), opt_b = options_of(o, kw_b);
+      const json::Value &req = *c.get("request");
+      std::string a, b, ea, eb;
+      check(fmt->render(*req.get("messages"), req.get("tools"), opt_a, a, ea) && fmt->render(*req.get("messages"), req.get("tools"), opt_b, b, eb) &&
+                a == b,
+            "qwen4/" + *c.get_string("name") + ": reasoning_effort " + eff->str + " renders as " + alias_to);
+      ++n.render;
+      continue;
+    }
     render_case(*fmt, c);
     ++n.render;
     const std::string name = "qwen4/" + *c.get_string("name");

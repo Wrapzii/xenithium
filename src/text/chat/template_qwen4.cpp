@@ -3,6 +3,9 @@
 // "<think>" a user types is its BPE pieces, never the control token). Each segment is tokenized on its own, so the
 // segment boundaries below are the reference's, one for one: merging two adjacent segments can change the ids.
 // Golden: tests/data/chat_golden_qwen4.json (the reference's text and token ids).
+#include <utility>
+#include <cstdio>
+#include <mutex>
 #include <algorithm>
 
 #include "chat_internal.hpp"
@@ -150,8 +153,21 @@ std::string qwen4_effort(const text::ChatOptions &opt, std::string &err) {
   if (e) {
     for (std::string_view x : kEfforts)
       if (e->is_string() && e->str == x) effort = x;
+    // OpenAI's values the reference encoder rejects, as Qwen4's levels: medium = the default (high), minimal = low,
+    // none = off (OpenAI-style clients send medium)
+    static constexpr std::pair<std::string_view, std::string_view> kAliases[] = {{"medium", "high"}, {"minimal", "low"}, {"none", "off"}};
+    if (effort.empty() && e->is_string())
+      for (const auto &[from, to] : kAliases)
+        if (e->str == from) {
+          effort = to;
+          static std::once_flag logged;
+          std::call_once(logged, [&] {
+            std::fprintf(stderr, "qwen4 chat: reasoning_effort '%s' taken as '%s' (and medium / minimal / none as high / low / off from now on)\n",
+                         std::string(from).c_str(), std::string(to).c_str());
+          });
+        }
     if (effort.empty()) {
-      err = "unsupported reasoning_effort value: " + repr(e) + ", expected one of ('xhigh', 'high', 'low', 'off')";
+      err = "unsupported reasoning_effort value: " + repr(e) + ", expected one of ('xhigh', 'high', 'low', 'off') or 'medium', 'minimal', 'none'";
       return {};
     }
   }
