@@ -1621,7 +1621,15 @@ inline void dbg_sync(sycl::queue &q, const char *name) {
     const char *e = std::getenv("XEN_DBG_SYNC");
     return e ? "," + std::string(e) + "," : std::string();
   }();
-  if (!pts.empty() && pts.find("," + std::string(name) + ",") != std::string::npos) q.wait();
+  if (pts.empty() || pts.find("," + std::string(name) + ",") == std::string::npos) return;
+  static const int skip = std::getenv("XEN_DBG_SYNC_SKIP") ? std::atoi(std::getenv("XEN_DBG_SYNC_SKIP")) : 0;  // first N hits pass
+  static const int limit = std::getenv("XEN_DBG_SYNC_N") ? std::atoi(std::getenv("XEN_DBG_SYNC_N")) : 1 << 30;  // then N hits sync
+  static const bool barrier = std::getenv("XEN_DBG_SYNC_BARRIER") != nullptr;  // a device barrier instead of a host wait
+  static int hits = 0;
+  const int h = hits++;
+  if (h < skip || h >= skip + limit) return;
+  if (barrier) q.ext_oneapi_submit_barrier();
+  else q.wait();
 }
 
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
