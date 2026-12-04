@@ -1423,8 +1423,7 @@ void Model::pf_finish() {
     if (headsum) {
       const k::HcState v = view(cs[0], s);
       const k::HcState &hst = head_->state(0);
-      std::printf("pfhead s %d rows %d v.cur %d v.lcur %d ld %d hst.cur %d lcur %d | v.res %016llx v.lora %016llx blk %016llx | hst.res %016llx hst.lora %016llx
-", s, rows, v.cur, v.lcur,
+      std::printf("pfhead s %d rows %d v.cur %d v.lcur %d ld %d hst.cur %d lcur %d | v.res %016llx v.lora %016llx blk %016llx | hst.res %016llx hst.lora %016llx\n", s, rows, v.cur, v.lcur,
                   v.lora_ld, hst.cur, hst.lcur, hsum(v.res[v.cur], 4ull * W * 2), hsum(v.lora[v.lcur], 4ull * v.lora_ld * 4), hsum(rows_at(cards_[0]->pf.ym, s), 4ull * H * 2),
                   hsum(hst.res[hst.cur], 4ull * W * 2), hsum(hst.lora[hst.lcur], 4ull * v.lora_ld * 4));
     }
@@ -1432,8 +1431,7 @@ void Model::pf_finish() {
     head_->lm_pick(rows);
     head_->wait();
     if (headsum)
-      std::printf("pfhead s %d out %016llx logits %016llx
-", s, hsum(head_->card(0).out, static_cast<size_t>(rows) * H * 2),
+      std::printf("pfhead s %d out %016llx logits %016llx\n", s, hsum(head_->card(0).out, static_cast<size_t>(rows) * H * 2),
                   hsum(head_->card(0).logits, static_cast<size_t>(rows) * head_->vocab_per_card() * 4));
     if (on_rows) on_rows(row_base + 4 * s, rows);
     if (s == slices - 1 && next_after < 0) last_picks = head_->tokens(0, rows);
