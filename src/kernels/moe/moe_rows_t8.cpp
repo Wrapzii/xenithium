@@ -76,7 +76,7 @@ inline void fused8_body(int j, int n, int p0, int H, int k0, const uint8_t *blob
     for (int i = 0; i < kMine; ++i) {
       const int r = j + i * kTI;
       if (rr[i] < 0) break;
-      const esimd::simd<int8_t, kGroup> a = esimd::block_load<int8_t, kGroup>(xq + static_cast<size_t>(rr[i]) * H + g * kGroup);
+      esimd::simd<int8_t, kGroup> a = esimd::block_load<int8_t, kGroup>(xq + static_cast<size_t>(rr[i]) * H + g * kGroup);
       const int rb = r / 8, rl = r % 8;
 #pragma unroll
       for (int jc = 0; jc < 4; ++jc)
@@ -92,15 +92,15 @@ inline void fused8_body(int j, int n, int p0, int H, int k0, const uint8_t *blob
     if (g % KG == 0 && g + KG < G)
 #pragma unroll
       for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
-    const esimd::simd<uint8_t, kW4BlockBytes> bg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * kTI + j) * kW4BlockBytes);
-    const esimd::simd<uint8_t, kW4BlockBytes> bu = w4::load_block(codes + (static_cast<size_t>(g) * 2 * kTI + kTI + j) * kW4BlockBytes);
+    esimd::simd<uint8_t, kW4BlockBytes> bg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * kTI + j) * kW4BlockBytes);
+    esimd::simd<uint8_t, kW4BlockBytes> bu = w4::load_block(codes + (static_cast<size_t>(g) * 2 * kTI + kTI + j) * kW4BlockBytes);
     const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + j * kW);
     const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + (kTI + j) * kW);
     const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * ST);
     const esimd::simd<float, R> sa = esimd::slm_block_load<float, R>(base + RT * kGroup);
 #pragma unroll
     for (int rb = 0; rb < NRB; ++rb) {
-      const esimd::simd<uint8_t, 4 * kTile> at = esimd::slm_block_load<uint8_t, 4 * kTile>(base + static_cast<uint32_t>(rb * 4 * kTile));
+      esimd::simd<uint8_t, 4 * kTile> at = esimd::slm_block_load<uint8_t, 4 * kTile>(base + static_cast<uint32_t>(rb * 4 * kTile));
       esimd::simd<int32_t, 8 * kW> pg(0), pu(0);
 #pragma unroll
       for (int jc = 0; jc < 4; ++jc) {
@@ -179,10 +179,10 @@ inline void fused8_body(int j, int n, int p0, int H, int k0, const uint8_t *blob
         }
       esimd::simd<float, NCT * kW> sc;
 #pragma unroll
-      for (int c = 0; c < NCT; ++c) sc.template select<kW, 1>(c * kW) = esimd::block_load<sycl::half, kW>(dsc + static_cast<size_t>(sg) * H + (t0 + c) * kW);
+      for (int c = 0; c < NCT; ++c) sc.template select<kW, 1>(c * kW) = esimd::simd<float, kW>(esimd::block_load<sycl::half, kW>(dsc + static_cast<size_t>(sg) * H + (t0 + c) * kW));
 #pragma unroll
       for (int rb = 0; rb < NRB; ++rb) {
-        const esimd::simd<uint8_t, 4 * kTile> at = esimd::slm_block_load<uint8_t, 4 * kTile>(HO + static_cast<uint32_t>((rb * kNP + g0) * kTile));
+        esimd::simd<uint8_t, 4 * kTile> at = esimd::slm_block_load<uint8_t, 4 * kTile>(HO + static_cast<uint32_t>((rb * kNP + g0) * kTile));
 #pragma unroll
         for (int c = 0; c < NCT; ++c) {
           esimd::simd<int32_t, 8 * kW> s = xmx::dpas<8, 8, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8>(
