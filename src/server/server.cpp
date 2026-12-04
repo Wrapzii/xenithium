@@ -1365,7 +1365,7 @@ struct Server::Impl final : core::EventSink {
       const Value* messages = r.get("messages");
       if (!messages) return send_error({400, "messages is required", "BadRequestError", "messages"});
       // request-level fields override chat_template_kwargs unless null / "auto"; a top-level
-      // reasoning_effort also sets enable_thinking = (effort != "none") when the user did not
+      // reasoning_effort also sets enable_thinking = (effort not "none" / "off") when the user did not
       // pass enable_thinking. The output parser sees the same merged kwargs.
       text::ChatOptions opt;
       const Value* kw = r.get_object("chat_template_kwargs");
@@ -1374,7 +1374,7 @@ struct Server::Impl final : core::EventSink {
       static const Value kTrue = Value::boolean(true), kFalse = Value::boolean(false);
       if (const Value* top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && top->str == "auto")) {
         opt.reasoning_effort = top;
-        if (!et) et = (top->is_string() && top->str == "none") ? &kFalse : &kTrue;
+        if (!et) et = (top->is_string() && (top->str == "none" || top->str == "off")) ? &kFalse : &kTrue;
       }
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
@@ -1431,9 +1431,14 @@ struct Server::Impl final : core::EventSink {
                                     " input is off on this server: start it with --vision on (XEN_VISION=1) on a model with a vision tower",
                            "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
-      std::string rendered, terr;
-      if (!chat_fmt->render(*messages, tools, opt, rendered, terr)) return send_error({400, terr});
-      prompt = tok.encode(rendered);
+      std::vector<text::PromptSegment> segments;
+      std::string terr;
+      if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
+      prompt.clear();
+      for (const auto& seg : segments) {  // scaffolding with special tokens, message data as plain text (Qwen4)
+        const auto ids = seg.special ? tok.encode(seg.text) : tok.encode_data(seg.text);
+        prompt.insert(prompt.end(), ids.begin(), ids.end());
+      }
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
@@ -1492,7 +1497,7 @@ struct Server::Impl final : core::EventSink {
         }
         prompt = std::move(expanded);
       }
-      thinking = chat_fmt->thinking(et);
+      thinking = chat_fmt->thinking_with_effort(et, opt.reasoning_effort);
       tools_on = tools && tools->is_array() && !tools->arr.empty();
       no_tool_parse = tools_on && choice_mode == "none";
       if (tools_on) tools_val = *tools;
