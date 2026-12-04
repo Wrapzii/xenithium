@@ -84,6 +84,7 @@
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
+#include "xenithium/arch/qwen38/mtp.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include <functional>
 #include <optional>
@@ -138,6 +139,7 @@ struct Options {
   int verify = 1;
   int fill_free = 0;
   std::string layers = "0,24,47";
+  int w1_dense_bytes = 1;  // w1: the dense plan matrices as int8 (1, served) or bf16 (2)
   int dense = 0;  // MiB left free: after the load, allocate + fill all other VRAM, then verify
   bool context_set = false, kv_bytes_set = false;  // qsa: its own defaults (all three contexts, 8-bit KV)
   std::string ppl, rows = "1,4";  // model
@@ -933,6 +935,78 @@ std::pair<double, double> check_dense(xenithium::Fabric &fab, const xenithium::l
       nb += b * b;
     }
   return {dq / mr, std::sqrt(db / nb)};
+}
+
+// Gate W1 (docs/qwen4-35b-a3b.md): every tensor of the arch's dense plan (+ the MTP layer's, when the
+// checkpoint ships one) on both cards against the checkpoint file: raw and host slices byte-equal, int8 / bf16
+// matrices through the card's GEMM vs the double reference built here from the file's slice (check_dense).
+// w1 --model DIR [--dense-bytes 1|2]
+int cmd_w1(const Options &o) {
+  namespace m = xenithium::model;
+  namespace q38 = xenithium::arch::qwen38;
+  if (o.model.empty()) {
+    std::fprintf(stderr, "w1: --model DIR is required\n");
+    return 2;
+  }
+  const auto mc = m::ModelConfig::load(o.model);
+  const auto arch = m::open_arch(mc);
+  const m::Checkpoint ck = m::Checkpoint::open(o.model);
+  m::DeployParams p;
+  p.dense_bytes = o.w1_dense_bytes;
+  auto plan = arch->dense_plan(ck, p);
+  if (ck.find("mtp.fc_hidden.weight")) {
+    auto mp = q38::mtp_dense_plan(ck);
+    plan.insert(plan.end(), mp.begin(), mp.end());
+  }
+  const auto loader = xenithium::l0::Loader::open();
+  xenithium::Fabric fab(loader, {0, 1});
+  xenithium::load::DenseStore dense(fab);
+  dense.load(ck, plan, o.threads);
+  std::printf("w1: %zu tensors loaded in %.2f s (dense bytes %d)\n", plan.size(), dense.stats().total_s, p.dense_bytes);
+  int bad = 0, n = 0;
+  double worst = 0;
+  std::string worst_name;
+  for (const auto &sp : plan) {
+    const auto &t = ck.at(sp.name);
+    for (int c = 0; c < 2; ++c) {
+      const auto &dt = dense.at(c, sp.name);
+      bool ok;
+      std::string what;
+      if (sp.store == m::DenseSpec::Store::raw || sp.split == m::DenseSpec::Split::host) {
+        const auto buf = m::bulk_read(ck, {&t});
+        std::vector<uint8_t> want;
+        const int64_t rowb = static_cast<int64_t>(t.bytes) / t.dim(0);
+        if (sp.split == m::DenseSpec::Split::rows) {
+          for (const auto &rg : xenithium::load::slice_rows(t.dim(0), sp.sections, c, 2))
+            want.insert(want.end(), buf.data(t) + rg.first * rowb, buf.data(t) + rg.second * rowb);
+        } else {
+          want.assign(buf.data(t), buf.data(t) + t.bytes);
+        }
+        std::vector<uint8_t> back(std::min(dt.bytes, want.size()));
+        if (sp.split == m::DenseSpec::Split::host) std::memcpy(back.data(), dt.ptr, back.size());
+        else fab.copy(c).copy(back.data(), dt.ptr, back.size(), true);
+        ok = back.size() == want.size() && back == want;
+        what = "byte-equal";
+        if (sp.split == m::DenseSpec::Split::host) {  // one copy on the host: check it once
+          ++n;
+          bad += !ok;
+          if (!ok) std::printf("[FAIL] host %s\n", sp.name.c_str());
+          break;
+        }
+      } else {
+        const auto [rel, quant] = check_dense(fab, dense, ck, sp, c);
+        ok = rel <= 1e-5;
+        if (rel > worst) worst = rel, worst_name = sp.name;
+        what = "gemm rel err " + std::to_string(rel);
+      }
+      ++n;
+      bad += !ok;
+      if (!ok) std::printf("[FAIL] card %d %s (%s)\n", c, sp.name.c_str(), what.c_str());
+    }
+  }
+  std::printf("[%s] W1: %d of %d (tensor, card) slices match the checkpoint; worst matrix rel err %.2e (%s)\n", bad ? "FAIL" : "PASS", n - bad, n, worst,
+              worst_name.c_str());
+  return bad ? 1 : 0;
 }
 
 int cmd_head(const Options &o) {
@@ -1809,6 +1883,7 @@ int main(int argc, char **argv) {
     else if (a == "--verify") o.verify = v, o.verify_set = true;
     else if (a == "--fill-free") o.fill_free = v;
     else if (a == "--dense") o.dense = v;
+    else if (a == "--dense-bytes") o.w1_dense_bytes = v;
     else if (a == "--device") o.device = v;
     else if (a == "--mib") o.mib = v;
     else if (a == "--iters") o.iters = v;
@@ -1878,6 +1953,8 @@ int main(int argc, char **argv) {
     else if (a == "--moe-cpu-threads") g_moe_cpu_threads = static_cast<int>(v);
     else if (a == "--moe-cpu-min-cold") g_moe_cpu_min_cold = static_cast<int>(v);
     else if (a == "--pf-route-trace") g_pf_route_trace = val;
+    else if (a == "--pf-trace-out") g_pf_trace_out = val;
+    else if (a == "--pf-trace-points") g_pf_trace_points = val;
     else if (a == "--lp-time") g_lp_time = static_cast<int>(v);
     else if (a == "--step-rows") g_step_rows = static_cast<int>(v);
     else if (a == "--two-deep") g_two_deep = static_cast<int>(v);
@@ -2004,6 +2081,7 @@ int main(int argc, char **argv) {
       return cmd_qsa_run(o.model, o.layers == "0,24,47" ? "3,23,47" : o.layers, o.iters, o.threads, o.kv_bytes_set ? o.kv_bytes : 1, o.context_set ? o.context : 0, o.verify != 0);
     if (cmd == "ple") return cmd_ple_run(o.model, o.iters, o.threads);
     if (cmd == "store") return cmd_store(o);
+    if (cmd == "w1") return cmd_w1(o);
     if (cmd == "model")
       return cmd_model_run(o.model, o.ppl, o.rows, o.generate, o.at, o.context, o.kv_bytes_set ? o.kv_bytes : 1, o.hot, o.threads, o.verify_set ? o.verify != 0 : false,
                            o.routes_out, o.hot_rank, o.reserve, o.lp_out, o.lp_ref, o.bf16, o.moe_down_bf16, o.moe_dn_ks, o.graphs, o.moe_tp, o.hidden_out, o.gen_out, o.pf_chunk, o.pf_time_only,
