@@ -127,6 +127,7 @@ XEN_MIN_P=${XEN_MIN_P:-}
 XEN_PRESENCE_PENALTY=${XEN_PRESENCE_PENALTY:-}
 XEN_REPETITION_PENALTY=${XEN_REPETITION_PENALTY:-}
 XEN_MTP=${XEN_MTP:-}
+XEN_PLE_DIR=${XEN_PLE_DIR:-}  # qwen38: the n-gram table's files from another directory (a copy on an SSD)
 XEN_DRAFTER=${XEN_DRAFTER:-1}
 XEN_DRAFTER_MODEL=${XEN_DRAFTER_MODEL:-}
 XEN_LORA_ADAPTER=${XEN_LORA_ADAPTER:-}
@@ -242,6 +243,7 @@ fi
 XEN_HOT_RANK=${XEN_HOT_RANK/#\~/$HOME}
 [[ -n "$XEN_HOT_RANK" ]] && cmd+=(--hot-rank "$XEN_HOT_RANK")
 [[ -n "$XEN_MTP" ]] && cmd+=(--mtp "$XEN_MTP")
+[[ -n "$XEN_PLE_DIR" ]] && cmd+=(--ple-dir "${XEN_PLE_DIR/#\~/$HOME}")
 # the decode MoE's CPU path for cold experts (qwen38; off by default)
 cmd+=(--moe-cpu "$XEN_MOE_CPU" --moe-cpu-threads "$XEN_MOE_CPU_THREADS" --moe-cpu-pct "$XEN_MOE_CPU_PCT" --moe-cpu-min-rows "$XEN_MOE_CPU_MIN_ROWS"
       --moe-cpu-min-cold "$XEN_MOE_CPU_MIN_COLD"
