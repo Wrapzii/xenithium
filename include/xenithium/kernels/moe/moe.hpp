@@ -94,6 +94,9 @@ struct MoeShape {
   // the 32-row shape's blocks); moe_decode refuses more rows.
   // Above kStepRows32: bf16 x only (no rot, no a8), no CPU path.
   int rows_cap = kStepRows32;
+  // The routed experts are FP8 E4M3 with 128 x 128 block scales (moe_fp8.hpp: fp8_experts.hpp's TP blobs, W8A16). Needs
+  // tp, no rot, no a8, no CPU path, steps of <= 32 rows; moe_rows then runs W8A16 whatever its a8 argument says.
+  bool fp8 = false;
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)

@@ -179,8 +179,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   m.scratch_gib = kRuntimeGiB + o.reserve_gib + vision_plan(o, cfg).max_gib();
   if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     m.scratch_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
-  size_t stride = ExpertLayout::of(c).stride;
-  kernels::moe_tp_layout(c.hidden, c.moe_inter, cards, &stride);  // TP2: each card holds its half of every expert; TP1 whole
+  size_t stride = 0;
+  expert_card_layout(c, cards, true, &stride);  // TP2: each card holds its half of every expert; TP1 whole (int4 or FP8)
   m.moe_layers = c.layers, m.experts_total = static_cast<int64_t>(c.layers) * c.experts;
   // the KV pool in 64-token pages (Model::kv_pool_pages_for)
   constexpr int64_t kPage = 64;
