@@ -471,8 +471,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
           const double lse = mx + std::log(se);
           nll -= static_cast<double>(l[target]) - lse;
           static const bool row_nll = std::getenv("XEN_PROBE_ROW_NLL") != nullptr;  // the race study: each row's nll
-          if (row_nll) std::printf("  row %d: nll %.4f best %lld target %lld max %.3f lse %.3f
-", p0 + j, lse - static_cast<double>(l[target]),
+          if (row_nll) std::printf("  row %d: nll %.4f best %lld target %lld max %.3f lse %.3f\n", p0 + j, lse - static_cast<double>(l[target]),
                                    static_cast<long long>(best), static_cast<long long>(target), mx, lse);
           ++n;
           if (want_dump) dump.chunks.back().push_back(ev::top_logprobs(l, V, kLpK, static_cast<int32_t>(target)));
