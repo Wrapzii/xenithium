@@ -168,6 +168,7 @@ const char *brief_of(std::string_view key) {
        "`bf16`  full precision\n"
        "`int8-v4`  keys int8, values int4: about a quarter less memory than int8 (qwen38 and the 27B)\n"
        "`int8-v4h`  int8-v4 with each 32-dim block of a value rotated (Hadamard) before its int4 codes: the same memory, closer to bf16 (qwen38 and the 27B)\n"
+       "`k4v4`  keys and values int4, rotated like int8-v4h (keys and queries alike): about 0.7x the memory of int8-v4 (qwen38, one or two cards)\n"
        "\n"
        "Gives (int8): + KV pool: twice the tokens of bf16.\n"
        "Takes (int8): - nothing noticeable: the quality change is within run-to-run noise.\n"
@@ -1390,8 +1391,9 @@ std::vector<Spec> schema() {
   }
   {
     auto &s = add("XEN_KV", "KV cache dtype", cap, Kind::Choice);
-    s.choices = {"int8", "bf16", "int8-v4", "int8-v4h"};  // int8-v4 / int8-v4h: qwen38 and the 27B
-    s.names = {{"int8", "int8"}, {"bf16", "bf16"}, {"int8-v4", "int8 K + int4 V (qwen38, 27B)"}, {"int8-v4h", "int8-v4, V rotated (qwen38, 27B)"}};
+    s.choices = {"int8", "bf16", "int8-v4", "int8-v4h", "k4v4"};  // int8-v4 / int8-v4h: qwen38 and the 27B; k4v4: qwen38
+    s.names = {{"int8", "int8"}, {"bf16", "bf16"}, {"int8-v4", "int8 K + int4 V (qwen38, 27B)"}, {"int8-v4h", "int8-v4, V rotated (qwen38, 27B)"},
+               {"k4v4", "int4 K + int4 V, rotated (qwen38)"}};
   }
   {
     auto &s = add("XEN_KV_SPLIT", "KV split on four cards", cap, Kind::Choice);
@@ -3005,6 +3007,8 @@ std::string check_value(const Spec &s, const std::string &v, std::string_view ar
         return "int8-v4 is built for qwen38 and the dense 27B (int8 or bf16 here)";
       if (s.key == "XEN_KV" && v == "int8-v4h" && !arch.empty() && arch != "qwen35" && arch != "qwen38")  // the dense 27B and qwen38
         return "int8-v4h is built for qwen38 and the dense 27B (int8 or bf16 here)";
+      if (s.key == "XEN_KV" && v == "k4v4" && !arch.empty() && arch != "qwen38")  // qwen38's QSA attention only
+        return arch == "qwen35" ? "k4v4 is built for qwen38 (int8, bf16, int8-v4 or int8-v4h here)" : "k4v4 is built for qwen38 (int8 or bf16 here)";
       if (s.key == "XEN_MTP_DEPTH" && arch == "qwen38" && v > "3") return "1-3 for qwen38 (4-6 are the Qwen3.8-27B's)";
       if (s.key == "XEN_WIRE" && v == "int8" && !arch.empty() && arch != "qwen35")
         return "the int8 wire is built for the dense 27B (bf16 or fp32 here)";

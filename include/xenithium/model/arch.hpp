@@ -57,6 +57,7 @@ struct DeployParams {
   int dense_bytes = 1;  // dense weights on the card: 1 = 8-bit (converted at load), 2 = bf16
   int kv_bytes = 2;  // 2 = bf16 KV, 1 = 8-bit KV (+ one fp32 scale per token and head)
   bool kv_v4 = false;  // with kv_bytes 1: V as 4-bit codes (qwen38's int8-v4 KV)
+  bool kv_k4 = false;  // with kv_v4: K as 4-bit codes too, a bf16 scale per 32 dims (qwen38's k4v4 KV)
   bool drafter = false;  // an MTP drafter layer is loaded (adds its KV and weights)
   int64_t kv_tokens = 0;  // KV tokens held in all (a shared pool); 0 = context x seqs
   double unique_experts = 0;  // routed experts touched per layer per step; 0 = independent-routing estimate
