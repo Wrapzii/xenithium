@@ -652,7 +652,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   if (s.fp8) a8 = false;  // FP8 experts run W8A16 (moe_fp8.hpp)
   if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
   if (s.hidden % kCombineCols || s.inter_local() % kQuarter || s.shared_inter % kW) throw std::invalid_argument("moe_rows: shape");
-  // W4A8 on the block list (160 or 320 columns per card): the block kernels with per-segment h scales; without it the
+  // W4A8 on the block list (160, 256 or 320 columns per card): the block kernels with per-segment h scales; without it the
   // per-segment kernels with 64-wide h groups, which would cut a 160-column card
   const bool blocks8 = a8 && sc.blk && sc.blk_n && moe_rows_blk8_shape(s);
   if (((a8 && !blocks8) || s.rot) && s.inter_local() % kHalf)  // the h quant groups / H_64 blocks are 64 wide
