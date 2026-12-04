@@ -731,9 +731,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   }
   const bool swiglu_early = shared_early && fuse && m > 0;
   if (!routed) ev.topk = swiglu_early ? topk_swiglu<32>(q, s, m, sc.logits, w.router.n, sc) : topk<32>(q, s, m, sc.logits, w.router.n, sc);
-  // XEN_MOE_PF_FUSED (moe_rows_t8.cpp): the W4A8 blocks as one fused launch over 32- or 64-row tiles, longest first
+  // XEN_MOE_PF_FUSED (moe_rows_t8.cpp): the W4A8 blocks as one fused launch over 32- or 64-row tiles, by expert (an
+  // expert's tiles run together and share its weights in L2), or longest first with XEN_MOE_PF_LPT=1
   const int fform = blocks8 && moe_rows_fused8_shape(s) ? moe_rows_fused_form() : 0;
-  ev.route = fform ? group(q, s, m, sc, moe_rows_fused_rows(fform), true) : group(q, s, m, sc);
+  ev.route = fform ? group(q, s, m, sc, moe_rows_fused_rows(fform), moe_rows_fused_lpt()) : group(q, s, m, sc);
   // The multi-segment cold experts read from a VRAM copy (the same bytes)
   MoeWeights ws = w;
   if (sc.stage_cap > 0 && w.cold && sc.stage && sc.tab2 && sc.stage_list && m >= sc.stage_min_rows && m > kSeg * (sc.stage_min_segs - 1)) {

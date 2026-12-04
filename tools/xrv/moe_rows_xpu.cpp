@@ -18,8 +18,8 @@
 // rel rms <= 4e-3, max |err| / row rms <= 1/32. W4A8 is lossy by design, so its error is reported against the same
 // reference with no bound.
 //
-// --fused LIST (with the a8 path; default 32,64,64w; none = off): after the block pair, the fused W4A8 kernel
-// (moe_rows_t8.cpp, XEN_MOE_PF_FUSED) in each form: timed the same way (one launch: gate_up + down on one line), and its
+// --fused LIST (with the a8 path; default 32,64,64w,64l; none = off): after the block pair, the fused W4A8 kernel
+// (moe_rows_t8.cpp, XEN_MOE_PF_FUSED) in each form (64l: 64 with XEN_MOE_PF_LPT=1, tiles longest first): timed the same way (one launch: gate_up + down on one line), and its
 // expert sum must equal the block pair's bit for bit on every row.
 //
 // xenithium-xrv-moe-rows [--rows 4096] [--path w4a16|a8|both] [--blocks 1|0] [--fused LIST] [--zipf S A | --uniform] [--seed N]
@@ -119,7 +119,7 @@ double ev_ms(const sycl::event &e) {
 
 struct Args {
   int rows = 4096, blocks = 1, warmup = 2, repeat = 10, check = 32, device = 0;
-  std::string path = "both", fused = "32,64,64w";
+  std::string path = "both", fused = "32,64,64w,64l";
   double zs = 1.0, za = 20;
   bool uniform = false, route = false;
   uint64_t seed = 7;
@@ -358,7 +358,8 @@ int main(int argc, char **argv) {
   for (const std::string &p : paths) {
     const bool a8 = p != "w4a16";
     const std::string form = p.size() > 3 ? p.substr(3) : "0";
-    if (setenv("XEN_MOE_PF_FUSED", form.c_str(), 1)) fail("setenv");
+    const bool lpt = form == "64l";
+    if (setenv("XEN_MOE_PF_FUSED", lpt ? "64" : form.c_str(), 1) || setenv("XEN_MOE_PF_LPT", lpt ? "1" : "0", 1)) fail("setenv");
     std::map<std::string, std::vector<double>> t;
     bool one = false;  // the fused launch: gate_up and down are one event
     for (int it = 0; it < a.warmup + a.repeat; ++it) {

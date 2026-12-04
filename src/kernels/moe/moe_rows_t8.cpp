@@ -3,7 +3,8 @@
 // at 256 GRF (xenithium_kernels_xl). Same bits as the block pair (moe_rows_gate_up8_blk + moe_rows_down8_blk): every
 // (row, column) keeps their chains and rounding points; only the tiling, the h round trip and the order of tiles change.
 //
-// - Tiles: group() lists the tiles (RT rows) longest first: every full tile, then the partial tiles by rows, descending.
+// - Tiles: group() lists the tiles (RT rows) by expert, so an expert's tiles run together on its weights in L2
+//   (XEN_MOE_PF_LPT=1: longest first, every full tile, then the partial tiles by rows, descending).
 // - gate_up: kTI = 16 threads, thread j owns the 16-column gate and up tiles j. Per KG 128-k groups the tile's int8 x rows
 //   are staged in SLM as s8 A tiles [8-row block][call][8][32] (+ the rows' group scales), double-buffered. Per group a
 //   thread loads its two s4 blocks once and, per 8-row block, runs the gate and up int32 chains of four s8 x s4 calls,
@@ -265,6 +266,10 @@ int moe_rows_fused_form() {
   throw std::invalid_argument(std::string("XEN_MOE_PF_FUSED: 0, 32, 64 or 64w, not ") + v);
 }
 int moe_rows_fused_rows(int form) { return form == 1 ? 32 : 64; }
+bool moe_rows_fused_lpt() {
+  const char *v = std::getenv("XEN_MOE_PF_LPT");
+  return v && *v && std::strcmp(v, "0");
+}
 bool moe_rows_fused8_shape(const MoeShape &s) {
   // 256 columns per card in 64-k blob pieces whose first 128-k segment is whole (TP2 of 512), hidden in pairs of groups
   return moe_rows_blk8_shape(s) && s.inter_local() == kTI * kW && moe_tp_piece(s.inter_local()) == kSUB * kK8 && (s.card * s.inter_local()) % kGroup == 0 &&

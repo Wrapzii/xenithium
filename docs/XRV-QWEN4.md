@@ -89,8 +89,10 @@ One launch runs gate_up, SwiGLU, the int8 h and down for each tile, at 256 colum
   chains, fp32 scale order and rounding points; only the tiling and the order of tiles change.
 - **Grouping:**
   - `group()` already sorts the rows by expert into one contiguous list.
-  - With the variable set, it lists tiles of 32 or 64 rows longest first: every full tile (by expert), then the partial
-    tiles by rows, descending.
+  - With the variable set, it lists tiles of 32 or 64 rows by expert, so an expert's tiles run together on its
+    weights in L2.
+  - `XEN_MOE_PF_LPT=1` lists them longest first instead: every full tile, then the partial tiles by rows, descending.
+    The L2 model below shows why that is not the default.
   - Padding is only to the next 8 rows (one DPAS M), at most 7 rows per expert. That is 2.8 % of the rows at a
     4,096-row chunk, measured on the CPU.
 - **Register tiles:** a work-group per tile, 16 threads, each owning one 16-column gate tile and one up tile.
@@ -170,10 +172,49 @@ What the new tiling changes, per DPAS (estimates):
 - **gate_up:** the L2 bytes per DPAS halve (64 B -> 32 B for W4A8). Each tile restreams its expert's 768 KB, so the
   64-row tiles halve those restreams too: 1,148 -> 631 tiles at a 4,096-row chunk (Zipf), 0.88 -> 0.48 GB from L2.
 - **The h round trip** (8 MB) and one launch go away.
-- **Scheduling:** longest first changes the modelled makespan by under 3 %.
+- **Scheduling:** longest first changes the modelled makespan by under 3 %, but costs DRAM.
   - Tile cost model: max(10.2, 5.1 x 8-row blocks) us on 40 work-groups.
   - The work is DPAS-bound (0.54-0.55 ms per layer per card in that model).
-  - So the scheduling and padding are not where today's time goes, if today's kernels are far from their floors.
+  - In the L2 model below, a partial tile moved away from its expert's full tiles streams the expert's weights from
+    DRAM again: 344 MB of weights per layer against 201 MB by expert.
+  - So the default is by expert, and `xw3` times both (`64` and `64l`).
+
+### The y round trip (CPU study, `xenithium-xrv-moe-combine-emu`)
+
+Can the combine take the expert outputs straight from the fused kernel instead of the 128 MB of bf16 y written and read
+back per layer?
+- **The fp32 partial in SLM:** no. A row's 8 experts are in 8 different tiles (work-groups), and SLM is per work-group.
+  No tile holds two of a row's terms.
+- **Accumulating straight into the card partial:**
+  - fp32 atomics follow the tile schedule, so the bits change from run to run. Measured: 285,271 of 524,288 sums
+    differ between two orders. That breaks every bit-exact gate (cards, rows pf == decode, reruns).
+  - int64 fixed-point atomics, value x 2^-40 rounded once per term, are associative, so every order gives the same
+    bits. Measured: three orders, 0 sums differ.
+    - Error against float64: 3.8e-8 rel rms, against today's combine's 5.7e-8.
+    - The bits differ from today's combine (a numerics change).
+    - The range is |sum| < 2^22 (largest in the test 4.8e3), so it needs an overflow flag.
+- **DRAM bytes per layer per card** (L2 model: 18 MB LRU write-back, 64-B lines, 40 tiles in flight interleaved row by
+  row, each tile streaming its expert's 768 KB first; 4,096-row Zipf chunk). These are estimates: atomic throughput
+  is not modelled, and they only add to these figures.
+
+| way | weights | partial (read + write) | y | total | at 456 GB/s |
+|---|---|---|---|---|---|
+| bf16 y, tiles by expert (block pair's and fused default order) | 201 MB | - | 302 MB | 503 MB | 1.10 ms |
+| bf16 y, 64-row tiles longest first | 344 MB | - | 302 MB | 646 MB | 1.42 ms |
+| fp32 atomics into the partial (+ its clear) | 344 MB | 404 MB | - | 781 MB | 1.71 ms |
+| int64 atomics (+ clear + the pass to fp32) | 346 MB | 842 MB | - | 1,356 MB | 2.97 ms |
+| fp32 atomics, 2,048-row passes | 525 MB | 342 MB | - | 902 MB | 1.98 ms |
+| int64 atomics, 1,024-row passes | 887 MB | 604 MB | - | 1,659 MB | 3.64 ms |
+| EP2, bf16 y | as today | - | 134 MB | | |
+
+- **Why atomics lose:** rows land in random places of a 32 MB (fp32) or 64 MB (int64) partial, beyond the 18 MB L2.
+  Every term then moves whole 64-B lines both ways, where the y path writes and reads each value once, in sequence.
+- **Why smaller passes lose:** they fit the partial in L2 but stream the weights again per pass.
+- **Verdict:** keep the y round trip. It is the cheapest deterministic path.
+- **What can still move:**
+  - the weight streams: by-expert order, now the fused default, at 201 MB against 192 MB;
+  - y's bytes: EP2 halves them (134 MB per card);
+  - combine fused into the next consumer: saves the fp32 partial's write and read, about 64 MB.
 
 ### EP2 for prefill (design note only)
 
