@@ -266,6 +266,42 @@ All GPU work runs through `gpu-window.sh`, with windows of 30 min or less, and o
    - lossless step fixes from the profile;
    - then the gated lossy levers.
 
+## The DFlash 2 drafter for Qwen4
+
+`RadixArk/Qwen4-35B-A3B-Dflash2` (revision `cb9d9b2`, 790 MB, on `/mnt/wdblue/models/qwen4-35b-a3b-dflash2`):
+
+- **Shape:** 5 GQA layers, hidden 2048, 16 / 2 heads, block 8, a 2,048-token window. Its features come from target
+  layers 19 / 23 / 27 / 31 / 35.
+- **Its card's acceptance lengths** (tokens per verify step, greedy): GSM8K 5.80, MATH-500 5.39, HumanEval 4.93, MBPP
+  4.82, MT-Bench 3.01; pooled 4.66 (T = 1: 4.35). SPEED-Bench coding at T = 1 gives 3.91.
+- **What that means for 450 tok/s.** Against the floor table above, 450 tok/s single needs the 8-row step at about
+  10.3 ms on the pooled mix (4.66 / 450). MT-Bench-like chat would need 6.7 ms, so it will not get there; code and math
+  sit on the edge.
+
+Two things in its config that the loader refused before 57d5ebd:
+
+- `is_causal: true`. SGLang runs these sliding layers as DECODER attention, so block rows attend causally. Its grouped
+  convolution is causal in both modes.
+- `num_target_layers: null`.
+
+The fix hands `is_causal` to `df_attn`, the causal block DSpine already runs, and takes a null layer count from the
+target.
+
+## Prep done before the GPU phase
+
+- **21bcbbf: the PLE gather ahead** (`StepModel::prefill_ahead`). Each call reads only distinct rows, with 64 readers.
+  - Host test, `xenithium-test-ple-host` on the Qwen4 FP8 table: a 9,600-id read of a text with a repeated phrase reads
+    5,704 distinct rows. The bytes equal the plain gather.
+  - Read-ahead prefix take, miss and stale-drop cases: all pass.
+  - The test's 3 Flash-Next golden-hash checks fail on a Qwen4 table, as expected. Its QFN int8-row run overflows the
+    test's head_dim-sized buffer; that bug is in the existing test, not in this change.
+- **57d5ebd: DFlash 2** with a causal block and a null `num_target_layers`.
+- **Tools** in `~/agent-work/qwen4-speed-tools`:
+  - `randread` (disk IOPS);
+  - `q4bench.py` (prefill TTFT, decode per request by category / context / concurrency);
+  - `urtrace_agg.py` (kernel names per launch from a `SYCL_UR_TRACE=2` log);
+  - `launch-q4.sh` (the plan's flags; `KV`, `DRAFTER=mtp|dflash|none` and the other overrides).
+
 ## Results
 
 (none yet: waiting on the int4 checkpoint and its server gate)
