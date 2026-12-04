@@ -229,27 +229,34 @@ def main():
                 "text_config": TEXT, "transformers_version": "5.26.0.dev0"}
     save_checkpoint(model, mtp, cfg_dict, os.path.join(out, "model"))
 
-    gold = {}
     ps = prompts()
-    for name, ids in ps.items():
-        x = torch.tensor([ids], dtype=torch.long)
-        rec, hooks = capture(model)
-        with torch.no_grad():
-            o = model(input_ids=x, use_cache=False)
-        for h in hooks:
-            h.remove()
-        rec["logits"] = o.logits
-        rec["ids"] = x
-        last = rec[f"L{cfg.num_hidden_layers - 1}.out"]
-        with torch.no_grad():
-            rec.update(run_mtp(mtp, model, x, last))
-        for k, v in rec.items():
-            gold[f"{name}.{k}"] = v[0].contiguous() if v.dim() > 1 and v.shape[0] == 1 else v.contiguous()
-        print(name, len(ids), "greedy", o.logits[0].argmax(-1)[-8:].tolist())
-    save_file(gold, os.path.join(out, "golden.safetensors"))
+
+    def run_all(model, mtp, fname):
+        gold = {}
+        for name, ids in ps.items():
+            x = torch.tensor([ids], dtype=torch.long)
+            rec, hooks = capture(model)
+            with torch.no_grad():
+                o = model(input_ids=x, use_cache=False)
+            for h in hooks:
+                h.remove()
+            rec["logits"] = o.logits
+            rec["ids"] = x
+            last = rec[f"L{cfg.num_hidden_layers - 1}.out"]
+            with torch.no_grad():
+                rec.update(run_mtp(mtp, model, x, last))
+            for k, v in rec.items():
+                gold[f"{name}.{k}"] = v[0].contiguous() if v.dim() > 1 and v.shape[0] == 1 else v.contiguous()
+            print(fname, name, len(ids), "greedy", o.logits[0].argmax(-1)[-8:].tolist())
+        save_file(gold, os.path.join(out, fname))
+        print("tensors", len(gold))
+
+    # bf16: the model as it runs; fp32: the same (bf16-valued) weights in fp32 throughout, the numerics both the
+    # engine and transformers' bf16 chain approximate (qwen4-ref measures each against it)
+    run_all(model, mtp, "golden.safetensors")
+    run_all(model.float(), mtp.float(), "golden_fp32.safetensors")
     with open(os.path.join(out, "prompts.json"), "w") as f:
         json.dump(ps, f)
-    print("tensors", len(gold))
 
 
 if __name__ == "__main__":

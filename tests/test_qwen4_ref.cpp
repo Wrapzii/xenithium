@@ -24,6 +24,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -176,7 +177,10 @@ double step_of(double x) {
 struct Cmp {
   size_t n = 0, within1 = 0;
   double max_steps = 0, worst_rel = 0;  // worst |d| / max(|ref|, rms(ref))
+  double e2 = 0, r2 = 0;  // sum of squared differences / of squared references (normwise error)
+  double rel() const { return r2 > 0 ? std::sqrt(e2 / r2) : 0; }
   void add(const float *got, const float *ref, size_t cnt) {
+    for (size_t i = 0; i < cnt; ++i) e2 += (static_cast<double>(got[i]) - ref[i]) * (static_cast<double>(got[i]) - ref[i]), r2 += static_cast<double>(ref[i]) * ref[i];
     double ss = 0;
     for (size_t i = 0; i < cnt; ++i) ss += static_cast<double>(ref[i]) * ref[i];
     const double rms = std::sqrt(ss / std::max<size_t>(cnt, 1));
@@ -191,7 +195,8 @@ struct Cmp {
   }
   double frac() const { return n ? static_cast<double>(within1) / n : 1.0; }
 };
-std::map<std::string, Cmp> g_cmp;  // per module kind, over prompts / layers
+std::map<std::string, Cmp> g_cmp;  // per module kind, over prompts / layers: ours vs the reference forward
+std::map<std::string, Cmp> g_tf;  // the same for transformers' bf16 chain vs the reference forward (the yardstick)
 std::map<std::string, std::pair<int, int>> g_exact;  // per kind: (equal, total)
 
 void exact(const std::string &kind, bool eq) {
@@ -335,7 +340,9 @@ Vec run_gdn(const Model &M, int l, const Vec &x, int T) {
 struct QsaOut {
   Vec out;
   std::vector<std::vector<int>> blocks;  // selected blocks per position (ascending)
+  std::vector<double> gap;  // relative gap between the k-th and (k+1)-th block score (inf: every block selected)
 };
+constexpr double kTieRel = 1.0 / 128;
 QsaOut run_qsa(const Model &M, const std::string &p, const Vec &x, int T, const std::vector<uint16_t> &rope) {
   const auto &c = M.c;
   const int H = c.hidden, D = c.head_dim, HQ = c.q_heads, HK = c.kv_heads, G = HQ / HK, ID = c.idx_head_dim, IH = c.idx_heads;
@@ -371,14 +378,17 @@ QsaOut run_qsa(const Model &M, const std::string &p, const Vec &x, int T, const 
     const int nblk = (t + 1) / c.idx_compress;
     std::vector<int> blocks(nblk);
     std::iota(blocks.begin(), blocks.end(), 0);
+    double gap = INFINITY;
     if (nblk > topb) {
       std::vector<double> sc(nblk);
       for (int b = 0; b < nblk; ++b) sc[b] = k::qsa_ref_score(IQ.data() + static_cast<size_t>(t) * IH * ID, KC.data() + static_cast<size_t>(b) * ID);
       std::stable_sort(blocks.begin(), blocks.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+      gap = (sc[blocks[topb - 1]] - sc[blocks[topb]]) / std::max(std::fabs(sc[blocks[topb - 1]]), 1e-30);
       blocks.resize(topb);
       std::sort(blocks.begin(), blocks.end());
     }
     r.blocks.push_back(blocks);
+    r.gap.push_back(gap);
     const auto toks = k::qsa_ref_tokens(blocks, t);
     for (int h = 0; h < HQ; ++h) {
       const int kvh = h / G;
@@ -462,12 +472,37 @@ MoeW moe_weights(const Model &M, const std::string &p, const Vec &x, int rows) {
 // ---- golden ----
 struct Golden {
   File f;
-  explicit Golden(const std::string &p) : f(p) {}
+  std::unique_ptr<File> tf;  // transformers' bf16 run when f is the fp32 one
+  explicit Golden(const std::string &p, const std::string &bf16 = "") : f(p) {
+    if (!bf16.empty()) tf = std::make_unique<File>(bf16);
+  }
   Vec v(const std::string &n) const { return floats(f.path, f.t.at(n)); }
   std::vector<int64_t> i(const std::string &n) const { return ints(f.path, f.t.at(n)); }
   bool has(const std::string &n) const { return f.has(n); }
 };
 
+const Golden *g_golden = nullptr;
+// ours vs the golden tensor `key`; with the bf16 yardstick, also transformers-bf16 vs the same tensor
+void cmpk(const std::string &kind, const Vec &got, const std::string &key, const std::vector<int> *skip_rows = nullptr) {
+  Vec ref = g_golden->v(key);
+  if (got.size() != ref.size()) throw std::runtime_error(kind + ": size " + std::to_string(got.size()) + " vs " + std::to_string(ref.size()));
+  Vec g2 = got;
+  Vec tf;
+  if (g_golden->tf) tf = floats(g_golden->tf->path, g_golden->tf->t.at(key));
+  if (skip_rows && !skip_rows->empty()) {  // rows decided by a tie (a route or a selection): left out of both
+    const size_t rows = skip_rows->size(), w = ref.size() / rows;
+    Vec a, b, c;
+    for (size_t r = 0; r < rows; ++r)
+      if (!(*skip_rows)[r]) {
+        a.insert(a.end(), g2.begin() + r * w, g2.begin() + (r + 1) * w);
+        b.insert(b.end(), ref.begin() + r * w, ref.begin() + (r + 1) * w);
+        if (!tf.empty()) c.insert(c.end(), tf.begin() + r * w, tf.begin() + (r + 1) * w);
+      }
+    g2 = a, ref = b, tf = c;
+  }
+  g_cmp[kind].add(g2.data(), ref.data(), g2.size());
+  if (!tf.empty()) g_tf[kind].add(tf.data(), ref.data(), tf.size());
+}
 void cmp(const std::string &kind, const Vec &got, const Vec &ref) {
   if (got.size() != ref.size()) throw std::runtime_error(kind + ": size " + std::to_string(got.size()) + " vs " + std::to_string(ref.size()));
   g_cmp[kind].add(got.data(), ref.data(), got.size());
@@ -494,7 +529,7 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
   for (int l = 0; l < c.layers; ++l) {
     const std::string gl = P + "L" + std::to_string(l) + ".", wl = LM + "layers." + std::to_string(l) + ".";
     if (teacher) x = G.v(gl + "in");
-    else cmp(tag + "layer input", x, G.v(gl + "in"));
+    else cmpk(tag + "layer input", x, gl + "in");
     if (l == c.ple_layer) {
       // n-gram ids
       std::vector<int64_t> rid(static_cast<size_t>(T) * L.heads);
@@ -551,42 +586,53 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
     const Mixer am = mixer(M, wl + "attn_hyper_connection.", true), mm = mixer(M, wl + "mlp_hyper_connection.", true);
     Vec res = x, lora;
     Vec u = run_mixer(M, am, T, res, nullptr, nullptr, &lora);
-    cmp(tag + "hc mix (block input)", u, G.v(gl + "attn_mix"));
+    cmpk(tag + "hc mix (block input)", u, gl + "attn_mix");
     const Vec al = inj_logits(M, lora, T);
-    cmp(tag + "hc injection weights", inj_weights(M, al), G.v(gl + "attn_inj"));
+    cmpk(tag + "hc injection weights", inj_weights(M, al), gl + "attn_inj");
     if (teacher) u = G.v(gl + "attn_mix");
     Vec y;
     if (!c.full_attention[l]) {
       y = run_gdn(M, l, u, T);
-      cmp(tag + "gdn block", y, G.v(gl + "attn_out"));
+      cmpk(tag + "gdn block", y, gl + "attn_out");
     } else {
       auto q = run_qsa(M, wl + "self_attn.", u, T, rope);
-      cmp(tag + "qsa block", q.out, G.v(gl + "attn_out"));
       const auto gb = golden_blocks(G.i(gl + "sel"), T, c.idx_budget, c.idx_compress);
-      int same = 0;
-      for (int t = 0; t < T; ++t) same += q.blocks[t] == gb[t];
-      exact(tag + "qsa selected blocks (positions)", same == T);
-      if (same != T) std::printf("       %s L%d: %d / %d positions select the golden blocks\n", pn.c_str(), l, same, T);
+      int same = 0, ties = 0;
+      std::vector<int> skip(T, 0);
+      for (int t = 0; t < T; ++t) {
+        if (q.blocks[t] == gb[t]) {
+          ++same;
+          continue;
+        }
+        skip[t] = 1;
+        ties += q.gap[t] < kTieRel;  // our k-th and (k+1)-th block scores within 2^-7 of each other
+      }
+      exact(tag + "qsa selected blocks (positions)", same + ties == T);
+      if (same != T)
+        std::printf("       %s%s L%d: %d / %d positions select the golden blocks, %d of the others at a score tie (< 2^-7 apart)%s\n", tag.c_str(),
+                    pn.c_str(), l, same, T, ties, same + ties == T ? "" : "  <-- NOT a tie");
+      cmpk(tag + "qsa block", q.out, gl + "attn_out", &skip);
       y = q.out;
     }
     if (teacher) y = G.v(gl + "attn_out");
     // MLP mixer with the attention combine pending
     Vec res2 = res, lora2;
     Vec u2 = run_mixer(M, mm, T, res2, &y, &al, &lora2);
-    cmp(tag + "hc combine (state after the block)", res2, G.v(gl + "mid"));
-    cmp(tag + "hc mix (block input)", u2, G.v(gl + "mlp_mix"));
+    cmpk(tag + "hc combine (state after the block)", res2, gl + "mid");
+    cmpk(tag + "hc mix (block input)", u2, gl + "mlp_mix");
     const Vec ml = inj_logits(M, lora2, T);
-    cmp(tag + "hc injection weights", inj_weights(M, ml), G.v(gl + "mlp_inj"));
+    cmpk(tag + "hc injection weights", inj_weights(M, ml), gl + "mlp_inj");
     if (teacher) u2 = G.v(gl + "mlp_mix"), res2 = G.v(gl + "mid");
     // MoE
     const MoeW mw = moe_weights(M, wl + "mlp.", u2, T);
     k::MoeShape ms{H, c.moe_inter, c.experts, c.topk, c.shared_inter, 1, 0};
     k::MoeRefOut mo;
     k::moe_ref(ms, T, u2.data(), mw.w, mo);
+    std::vector<int> mskip(T, 0);
     {
       const auto gid = G.i(gl + "route_ids");
-      const Vec gw = G.v(gl + "route_w");
-      int same = 0;
+      const Vec gw = G.v(gl + "route_w"), glog = G.v(gl + "router_logits");
+      int same = 0, ties = 0;
       Vec wgot, wref;
       for (int t = 0; t < T; ++t) {
         std::map<int, float> a, b;
@@ -597,43 +643,39 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
         bool eq = a.size() == b.size();
         for (auto &kv : a)
           if (!b.count(kv.first)) eq = false;
-        same += eq;
-        if (eq)
+        if (eq) {
+          ++same;
           for (auto &kv : a) wgot.push_back(bfr(kv.second)), wref.push_back(b[kv.first]);
-      }
-      exact(tag + "moe route ids (positions)", same == T);
-      if (same != T) {
-        // the margin between the golden's k-th and (k+1)-th router logit at the differing positions
-        const Vec glog = G.v(gl + "router_logits");
-        double min_gap = 1e30;
-        for (int t = 0; t < T; ++t) {
-          std::vector<float> lg(glog.begin() + static_cast<size_t>(t) * c.experts, glog.begin() + static_cast<size_t>(t + 1) * c.experts);
-          std::sort(lg.begin(), lg.end(), std::greater<float>());
-          std::set<int> a(mo.ids.begin() + static_cast<size_t>(t) * c.topk, mo.ids.begin() + static_cast<size_t>(t + 1) * c.topk), b;
-          for (int j = 0; j < c.topk; ++j) b.insert(static_cast<int>(gid[static_cast<size_t>(t) * c.topk + j]));
-          if (a != b) min_gap = std::min(min_gap, static_cast<double>(lg[c.topk - 1] - lg[c.topk]));
+          continue;
         }
-        std::printf("       %s%s L%d: %d / %d positions route like the golden (golden logit gap k / k+1 there: %.3g)\n", tag.c_str(), pn.c_str(), l,
-                    same, T, min_gap);
+        mskip[t] = 1;
+        // a tie at the engine's router resolution: the golden's k-th and (k+1)-th logits within two bf16 steps
+        std::vector<float> lg(glog.begin() + static_cast<size_t>(t) * c.experts, glog.begin() + static_cast<size_t>(t + 1) * c.experts);
+        std::sort(lg.begin(), lg.end(), std::greater<float>());
+        ties += lg[c.topk - 1] - lg[c.topk] <= 2 * step_of(lg[c.topk - 1]);
       }
+      exact(tag + "moe route ids (positions)", same + ties == T);
+      if (same != T)
+        std::printf("       %s%s L%d: %d / %d positions route like the golden, %d of the others at a bf16 router tie%s\n", tag.c_str(), pn.c_str(), l, same,
+                    T, ties, same + ties == T ? "" : "  <-- NOT a tie");
       if (!wgot.empty()) cmp(tag + "moe route weights", wgot, wref);
-      cmp(tag + "moe router logits", Vec(mo.logits.begin(), mo.logits.end()), G.v(gl + "router_logits"));
+      cmpk(tag + "moe router logits", Vec(mo.logits.begin(), mo.logits.end()), gl + "router_logits");
     }
     Vec mout(mo.out.begin(), mo.out.end());
-    cmp(tag + "moe block", mout, G.v(gl + "mlp_out"));
+    cmpk(tag + "moe block", mout, gl + "mlp_out", &mskip);
     if (teacher) mout = G.v(gl + "mlp_out");
     x = combine(M, T, res2, mout, ml);
-    cmp(tag + "hc combine (layer output)", x, G.v(gl + "out"));
+    cmpk(tag + "hc combine (layer output)", x, gl + "out");
   }
   // final mixer + lm_head
   if (teacher) x = G.v(P + "L" + std::to_string(c.layers - 1) + ".out");
   const Mixer fm = mixer(M, LM + "hyper_connection_mixer.", false);
   Vec res = x;
   Vec fin = run_mixer(M, fm, T, res, nullptr, nullptr, nullptr);
-  cmp(tag + "final mixer", fin, G.v(P + "final_mix"));
+  cmpk(tag + "final mixer", fin, P + "final_mix");
   if (teacher) fin = G.v(P + "final_mix");
   const Vec logits = gemm(fin, T, M.w.f("lm_head.weight"), V, H);
-  cmp(tag + "lm_head logits", logits, G.v(P + "logits"));
+  cmpk(tag + "lm_head logits", logits, P + "logits");
   return logits;
 }
 
@@ -660,12 +702,12 @@ void run_mtp(const Model &M, const Golden &G, const std::string &pn) {
     for (int s = 0; s < S; ++s)
       for (int i = 0; i < H; ++i)
         x0[(static_cast<size_t>(t) * S + s) * H + i] = bfr(static_cast<double>(fh[(static_cast<size_t>(t) * S + s) * H + i]) + fe[static_cast<size_t>(t) * H + i]);
-  cmp("mtp fusion (x0)", x0, G.v(P + "mtp.x0"));
+  cmpk("mtp fusion (x0)", x0, P + "mtp.x0");
   const std::string L = "mtp.layers.0.";
   const Mixer am = mixer(M, L + "attn_hyper_connection.", true), mm = mixer(M, L + "mlp_hyper_connection.", true);
   Vec res = G.v(P + "mtp.x0"), lora;
   Vec u = run_mixer(M, am, T, res, nullptr, nullptr, &lora);
-  cmp("mtp hc mix (block input)", u, G.v(P + "mtp.mix_in"));
+  cmpk("mtp hc mix (block input)", u, P + "mtp.mix_in");
   const Vec al = inj_logits(M, lora, T);
   u = G.v(P + "mtp.mix_in");
   auto q = run_qsa(M, L + "self_attn.", u, T, rope);
@@ -676,13 +718,13 @@ void run_mtp(const Model &M, const Golden &G, const std::string &pn) {
   k::MoeRefOut mo;
   k::moe_ref(ms, T, u2.data(), mw.w, mo);
   const Vec out = combine(M, T, res2, Vec(mo.out.begin(), mo.out.end()), inj_logits(M, lora2, T));
-  cmp("mtp layer output (chained from x0)", out, G.v(P + "mtp.out"));
+  cmpk("mtp layer output (chained from x0)", out, P + "mtp.out");
   const Mixer fm = mixer(M, "mtp.hyper_connection_mixer.", false);
   Vec r3 = G.v(P + "mtp.out");
   Vec fin = run_mixer(M, fm, T, r3, nullptr, nullptr, nullptr);
-  cmp("mtp final mixer", fin, G.v(P + "mtp.final"));
+  cmpk("mtp final mixer", fin, P + "mtp.final");
   const Vec logits = gemm(G.v(P + "mtp.final"), T, M.w.f("lm_head.weight"), V, H);
-  cmp("mtp logits", logits, G.v(P + "mtp.logits"));
+  cmpk("mtp logits", logits, P + "mtp.logits");
   int same = 0;
   const Vec gl = G.v(P + "mtp.logits");
   for (int t = 0; t < T; ++t) {
@@ -694,15 +736,17 @@ void run_mtp(const Model &M, const Golden &G, const std::string &pn) {
 }
 
 // One suite: every prompt of the golden file, teacher-forced then free-running (+ the MTP when the golden has it).
-void suite(const std::string &model_dir, const std::string &golden, const std::string &gate) {
+void suite(const std::string &model_dir, const std::string &golden, const std::string &golden_tf, const std::string &gate) {
   g_cmp.clear();
+  g_tf.clear();
   g_exact.clear();
   const Model M(model_dir);
   expect(M.c.family == xenithium::arch::qwen38::Config::Family::qwen4, gate + " config parses as the qwen4 family");
-  const Golden G(golden);
+  const Golden G(golden, golden_tf);
+  g_golden = &G;
   std::set<std::string> prompts;
   for (const auto &kv : G.f.t) prompts.insert(kv.first.substr(0, kv.first.find('.')));
-  int greedy_same = 0, greedy_n = 0;
+  int greedy_same = 0, greedy_n = 0, greedy_hard = 0;
   for (const auto &pn : prompts) {
     run_prompt(M, G, pn, true);
     const Vec lf = run_prompt(M, G, pn, false);
@@ -714,14 +758,22 @@ void suite(const std::string &model_dir, const std::string &golden, const std::s
       const auto b = std::max_element(gl.begin() + static_cast<size_t>(t) * V, gl.begin() + static_cast<size_t>(t + 1) * V) - gl.begin();
       greedy_same += a == b;
       ++greedy_n;
+      if (a != b) {  // a hard miss unless the reference's best two logits are within 2 bf16 steps (a tie at bf16)
+        std::vector<float> lg(gl.begin() + static_cast<size_t>(t) * V, gl.begin() + static_cast<size_t>(t + 1) * V);
+        std::partial_sort(lg.begin(), lg.begin() + 2, lg.end(), std::greater<float>());
+        greedy_hard += lg[0] - lg[1] > 2 * step_of(lg[0]);
+      }
       ours += " " + std::to_string(a), theirs += " " + std::to_string(b);
     }
     std::printf("       prompt %s greedy ours:%s\n       prompt %s greedy transformers:%s\n", pn.c_str(), ours.c_str(), pn.c_str(), theirs.c_str());
     if (G.has(pn + ".mtp.x0")) run_mtp(M, G, pn);
   }
-  std::printf("\n  %-44s %10s %12s %10s %12s\n", "module", "values", "<= 1 step", "max steps", "worst rel");
-  for (const auto &kv : g_cmp)
-    std::printf("  %-44s %10zu %11.4f%% %10.1f %12.2e\n", kv.first.c_str(), kv.second.n, 100.0 * kv.second.frac(), kv.second.max_steps, kv.second.worst_rel);
+  std::printf("\n  %-40s %9s %10s %9s %10s %11s %11s\n", "module (vs the reference forward)", "values", "<= 1 step", "max steps", "worst rel", "rel rms", "tf-bf16 rel");
+  for (const auto &kv : g_cmp) {
+    const auto it = g_tf.find(kv.first);
+    std::printf("  %-40s %9zu %9.3f%% %9.1f %10.2e %11.2e %11s\n", kv.first.c_str(), kv.second.n, 100.0 * kv.second.frac(), kv.second.max_steps,
+                kv.second.worst_rel, kv.second.rel(), it == g_tf.end() ? "-" : std::to_string(it->second.rel()).substr(0, 9).c_str());
+  }
   std::printf("\n");
   for (const auto &kv : g_exact) std::printf("  %-44s %d / %d identical\n", kv.first.c_str(), kv.second.first, kv.second.second);
   std::printf("  free-running greedy ids == transformers: %d / %d positions\n\n", greedy_same, greedy_n);
@@ -730,8 +782,14 @@ void suite(const std::string &model_dir, const std::string &golden, const std::s
   for (const auto &kv : g_exact)
     if (kv.first.rfind("free.", 0) != 0) expect(kv.second.first == kv.second.second, gate + " " + kv.first);
   for (const auto &kv : g_cmp)
-    if (kv.first.rfind("free.", 0) != 0) expect(kv.second.frac() >= 0.99, gate + " " + kv.first + ": >= 99 % within one bf16 step");
-  expect(greedy_same == greedy_n, gate + " free-running greedy ids identical");
+    if (kv.first.rfind("free.", 0) != 0) {
+      // Against the fp32 forward of the same weights: ours within transformers' own bf16 chain's error (x 1.25), or
+      // within 2^-8 normwise (one bf16 rounding) where there is no yardstick or it is smaller.
+      const auto it = g_tf.find(kv.first);
+      const double bar = std::max(1.0 / 256, it == g_tf.end() ? 0.0 : 1.25 * it->second.rel());
+      expect(kv.second.rel() <= bar, gate + " " + kv.first + ": normwise error " + std::to_string(kv.second.rel()) + " <= " + std::to_string(bar));
+    }
+  expect(greedy_hard == 0, gate + " free-running greedy ids identical but at bf16 ties (" + std::to_string(greedy_n - greedy_same) + " tie positions)");
 }
 
 }  // namespace
@@ -747,8 +805,9 @@ int main() {
     return 0;
   }
   try {
-    if (dir && *dir) suite(std::string(dir) + "/model", std::string(dir) + "/golden.safetensors", "H1");
-    if (real && *real && ckpt && *ckpt) suite(ckpt, real, "H2");
+    // H1: the fp32 forward is the reference, transformers' bf16 run the yardstick
+    if (dir && *dir) suite(std::string(dir) + "/model", std::string(dir) + "/golden_fp32.safetensors", std::string(dir) + "/golden.safetensors", "H1");
+    if (real && *real && ckpt && *ckpt) suite(ckpt, real, "", "H2");
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_fail;
