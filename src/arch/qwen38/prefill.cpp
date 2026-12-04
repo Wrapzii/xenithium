@@ -1161,6 +1161,14 @@ void Model::pf_layers(int count) {
     pf_mark(3);
     pf_tr("L" + std::to_string(l) + ".moe.ym", cards_[0]->pf.ym, H);
   }
+  {  // race study: XEN_QWEN4_PF_END=wait | barrier after the last layer
+    static const char *end = std::getenv("XEN_QWEN4_PF_END");
+    if (end && R.l == L && !pf_recording_)
+      for (int c = 0; c < nc_; ++c) {
+        if (end[0] == 'w') fab_.compute(c).wait();
+        else fab_.compute(c).ext_oneapi_submit_barrier();
+      }
+  }
   pf_split_wait();  // the head, the drafter and decode steps between the parts read every row
   if ((pf_dprof() || pf_sprof()) && R.l == L) R.sub_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - R.t_sub0).count();
 }
