@@ -93,3 +93,5 @@ xenithium_tool(xenithium-xrv-dflash SOURCES xrv/dflash_xpu.cpp LIBS xenithium_ke
 # the accept / commit path's cache move (qsa_kv_move): host reference / fixtures, XPU replay adapter
 xenithium_tool(xenithium-xrv-qsa-move-ref HOST SOURCES xrv/qsa_move_ref.cpp)
 xenithium_tool(xenithium-xrv-qsa-move SOURCES xrv/qsa_move_xpu.cpp LIBS xenithium_kernels)
+# Qwen4's routed MoE in prefill (moe_rows: W4A16 / W4A8, block or segment kernels) and the decode route: correctness and per-kernel TOPS
+xenithium_tool(xenithium-xrv-moe-rows SOURCES xrv/moe_rows_xpu.cpp LIBS xenithium_kernels)
