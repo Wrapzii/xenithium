@@ -89,6 +89,27 @@ std::vector<uint16_t> bits(const std::vector<float> &v) {
   return b;
 }
 
+// Digests (FNV-1a 64 over the bytes) of a case's device results, one "[DIGEST] key hash" line each: two builds' logs
+// compare line for line (a kernel change that must keep an instance's bits, e.g. a new head group beside 12 / 6).
+struct Fnv {
+  uint64_t h = 1469598103934665603ull;
+  template <typename T>
+  Fnv &add(const std::vector<T> &v) {
+    const auto *b = reinterpret_cast<const unsigned char *>(v.data());
+    for (size_t i = 0; i < v.size() * sizeof(T); ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return *this;
+  }
+  template <typename T>
+  Fnv &add_all(const std::vector<std::vector<T>> &vv) {
+    for (const auto &v : vv) add(v);
+    return *this;
+  }
+};
+void digest(const std::string &key, const Fnv &f) { std::printf("[DIGEST] %s %016llx\n", key.c_str(), static_cast<unsigned long long>(f.h)); }
+std::string dkey(const k::QsaShape &s, const char *kvn, const char *what) {
+  return "G" + std::to_string(s.lgrp()) + "/q" + std::to_string(s.q_heads) + "/" + kvn + "/" + what;
+}
+
 // ---------------------------------------------------------------- select
 void test_select(xenithium::Fabric &f) {
   auto &q = f.compute(0);
@@ -170,9 +191,9 @@ struct Model {
   std::vector<float> o;  // [H][24 x 256]
   std::vector<float> qn, kn, iqn, ikn;
 };
-Model make_model(int H, uint32_t seed) {
+Model make_model(int H, uint32_t seed, int q_heads = 24) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, q_heads, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
   auto fill = [&](std::vector<float> &v, size_t n, float sd) {
@@ -557,6 +578,9 @@ void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *
   bool sel_ok = true;
   double serr = 0;
   const Trace t = run_plan(d, m, plan, 1000, 0, check, cmp, &sel_ok, &serr, kvc);
+  digest(dkey(d.s, kv_name(kv), "decode out"), Fnv().add_all(t.out));
+  digest(dkey(d.s, kv_name(kv), "decode attn"), Fnv().add_all(t.attn));
+  digest(dkey(d.s, kv_name(kv), "decode sel"), Fnv().add_all(t.sel));
   char what[600];
   const bool i8 = k::qsa_kv_scaled(kv);
   std::printf("%s, %s KV: %zu steps to position %d, %zu checked\n", tag, kv_name(kv), plan.size(), plan.back().pos + plan.back().rows,
@@ -919,9 +943,9 @@ void test_cards_owner(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const c
 // (o_proj over arbitrary bf16 attn values, another k order) gets the step bound. Chunks: at 6
 // (inside the first blocks: the ring), and at 2,000 across the 512-block budget (batches with and
 // without score / select).
-Model make_int_model(int H, uint32_t seed) {
+Model make_int_model(int H, uint32_t seed, int q_heads = 24) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, q_heads, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> c127(-127, 127), c3(-3, 3);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -1039,6 +1063,13 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   unsetenv("XEN_QSA_PF_TILES");
   const Got b8 = path(true);
   if (pf_env) setenv("XEN_QSA_PF_TILES", pf_keep.c_str(), 1);
+  {
+    const std::string at = "rows " + std::to_string(M) + " at " + std::to_string(p0) + " ";
+    digest(dkey(s, kv_name(kv), (at + "decode-path attn").c_str()), Fnv().add(a.attn).add(a.out).add(a.next));
+    digest(dkey(s, kv_name(kv), (at + "decode-path kv").c_str()), Fnv().add(a.k).add(a.v).add(a.ks).add(a.vs).add(a.kc).add(a.ring));
+    digest(dkey(s, kv_name(kv), (at + "tiles1 attn").c_str()), Fnv().add(b.attn).add(b.out).add(b.next));
+    digest(dkey(s, kv_name(kv), (at + "tiles8 attn").c_str()), Fnv().add(b8.attn).add(b8.out).add(b8.next));
+  }
   BoundCmp oc, ac8, oc8;
   for (int r = 0; r < M; ++r) oc8.add_rowf(&b8.out[static_cast<size_t>(r) * H], &a.out[static_cast<size_t>(r) * H], H);
   {
@@ -1890,30 +1921,46 @@ void test_every(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *t
   free_card(f, e);
 }
 
+// XEN_TEST_QSA_ONLY=a,b,...: run only these sections (default: all of them)
+bool section(const char *name) {
+  const char *e = std::getenv("XEN_TEST_QSA_ONLY");
+  if (!e || !*e) return true;
+  const std::string list = std::string(",") + e + ",";
+  return list.find(std::string(",") + name + ",") != std::string::npos;
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
-    test_select(f);
+    if (section("select")) test_select(f);
     const Model model = make_model(2560, 21);
-    test_decode(f, model, k::QsaKv::i8, "model dims (h 2560, 24 q / 2 kv heads)");
-    test_decode(f, model, k::QsaKv::bf16, "model dims (h 2560, 24 q / 2 kv heads)");
-    test_decode(f, model, k::QsaKv::i8v4, "model dims (h 2560, 24 q / 2 kv heads)");  // K int8, V int4
-    test_segments(f, model, k::QsaKv::i8, "model dims, int8 KV:");
-    test_segments(f, model, k::QsaKv::i8v4, "model dims, int8-v4 KV:");
-    test_every(f, model, k::QsaKv::i8v4, "model dims");
-    test_every(f, model, k::QsaKv::bf16, "model dims");
+    if (section("decode")) {
+      test_decode(f, model, k::QsaKv::i8, "model dims (h 2560, 24 q / 2 kv heads)");
+      test_decode(f, model, k::QsaKv::bf16, "model dims (h 2560, 24 q / 2 kv heads)");
+      test_decode(f, model, k::QsaKv::i8v4, "model dims (h 2560, 24 q / 2 kv heads)");  // K int8, V int4
+    }
+    if (section("segments")) {
+      test_segments(f, model, k::QsaKv::i8, "model dims, int8 KV:");
+      test_segments(f, model, k::QsaKv::i8v4, "model dims, int8-v4 KV:");
+    }
+    if (section("every")) {
+      test_every(f, model, k::QsaKv::i8v4, "model dims");
+      test_every(f, model, k::QsaKv::bf16, "model dims");
+    }
     // draft trees on one card (every KV dtype, every context), two cards (int8, one context)
-    test_tree_refusals(f, model);
-    for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, model, kv, {1500, 3000, 9000, 16400}, "trees");
-    if (f.size() > 1) test_trees(f, 2, model, k::QsaKv::i8, {9000}, "trees");
-    if (f.size() > 1) {
+    if (section("trees")) {
+      test_tree_refusals(f, model);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, model, kv, {1500, 3000, 9000, 16400}, "trees");
+      if (f.size() > 1) test_trees(f, 2, model, k::QsaKv::i8, {9000}, "trees");
+    }
+    if (f.size() > 1 && section("cards")) {
       test_cards(f, model, k::QsaKv::i8, "int8 KV");
       test_cards(f, model, k::QsaKv::bf16, "bf16 KV");
       test_cards(f, model, k::QsaKv::i8v4, "int8-v4 KV");
     }
-    if (loader.size() >= 4) {  // TP4 (a kv head on two cards, 6 q heads per card)
+    if (loader.size() >= 4 && section("cards")) {  // TP4 (a kv head on two cards, 6 q heads per card)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       test_cards(f4, model, k::QsaKv::i8, "int8 KV");
       test_cards(f4, model, k::QsaKv::bf16, "bf16 KV");
@@ -1932,12 +1979,19 @@ int main() {
     } else {
       std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
     }
-    {
+    if (section("rows")) {
       const Model im = make_int_model(2560, 23);
       test_rows(f, im, k::QsaKv::i8, 6, 37, "integer data,");
       test_rows(f, im, k::QsaKv::i8, 2000, 300, "integer data,");
       test_rows(f, im, k::QsaKv::bf16, 2000, 300, "integer data,");
       test_rows(f, im, k::QsaKv::i8v4, 2000, 300, "integer data,");
+    }
+    // The six-q-head attention instance (four cards' 6 of a kv head's 12) on one card: a 12 q / 2 kv head model, every
+    // head of a kv head in one work-group as at TP4 (the same instance and bits per head), against the references.
+    if (section("g6")) {
+      const Model m6 = make_model(2560, 21, 12), im6 = make_int_model(2560, 23, 12);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m6, kv, "group 6 (h 2560, 12 q / 2 kv heads)");
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im6, kv, 2000, 300, "group 6, integer data,");
     }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());

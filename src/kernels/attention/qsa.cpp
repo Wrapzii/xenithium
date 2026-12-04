@@ -1310,11 +1310,13 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
   }
   stamp_stage(q, sc, QsaStage::attention);
 }
-// The heads' split and the attention kernel's groups (12 or 6 q heads per card and kv head).
+// The heads' split and the attention kernel's groups: 12 or 6 q heads per card and kv head (a model of 12 q heads per kv
+// head on one / two / four cards, or of 6 on one / two: every head of a group is computed alike, its bits do not depend on
+// the group's other heads); the split by tokens attends with all 12 q heads of the kv head.
 void check_heads(const QsaShape &s, const char *who) {
-  if (!s.split_ok() || s.grp() != 12 || (s.lgrp() != 12 && s.lgrp() != 6))
+  if (!s.split_ok() || (s.lgrp() != 12 && s.lgrp() != 6) || (s.kv_ways() > 1 && s.grp() != 12))
     throw std::invalid_argument(std::string(who) + ": heads must split over the cards (whole kv heads per card, or a kv head's q heads over its cards); "
-                                "the attention kernel is built for 12 q heads per kv head, 12 or 6 per card");
+                                "the attention kernel is built for 12 or 6 q heads per card and kv head (the KV split by tokens: 12 per kv head)");
 }
 // The split by tokens' scratch and mailbox (rows: the call's rows).
 void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int rows, const char *who) {
