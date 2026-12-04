@@ -246,7 +246,7 @@ notes this and uses an FP8 indexer cache. So 4-bit V (our k8v4) is inside what i
 - `kernels/attention/qsa.cpp` asserts `G == 12 || G == 6` (`qsa.cpp:700`, `check_heads` at `qsa.cpp:1315`).
 - Qwen4 is 16 / 2 = 8 q heads per kv head (8 per card at TP2). That is one 8-row DPAS call, the same shape the 6-in-8
   (TP4) case already uses.
-- KV formats: `qwen38` takes `int8`, `bf16` and `int8-v4`, but refuses `int8-v4h` (`arch/qwen38/serve.cpp:63`).
+- KV formats: `qwen38` takes `int8`, `bf16`, `int8-v4`, `int8-v4h` (V rotated per 32 dims, as `vrot.hpp`) and `k4v4` (rotated int4 K and V, a bf16 scale per 32 dims, 288 B per token and kv head). The last two are refused with the KV split by tokens.
 
 ### MoE (40 layers)
 

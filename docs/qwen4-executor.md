@@ -236,6 +236,23 @@ are unchanged, and their test cases run next to the Qwen4 ones in the same binar
   - Passed (TP2 window): `test-head` (HC 2048 / 256 rows and combine), `test-ple` (Qwen4 dims), `test-gdn` (16 / 32
     heads, TP2 card dims, the tree core) and `test-moe` (256 experts, top-8, inter 512: one card, TP, rows, a8, rotated).
   - The two-card GDN y check now uses the one-card k split, as the four-card check already did.
+  - QSA (merged from feat/qwen4-qsa):
+    - Group 8: decode, trees and prefill tilings, one or two cards. Worst error 1.2e-2 of the row scale against the
+      host; at most 2 bf16 steps, on 2-4 of 208,896 values (two roundings: attention, then the gate). Flash-Next's
+      group 12 shows the same.
+    - `int8-v4h`: stored V is exact against the host.
+    - `k4v4`: stored K and V are exact.
+    - Flash-Next group 12 / 6: 46 result digests are bit-identical before and after.
+  - KV per token per card (TP2, 11 QSA layers, bf16 indexer cache) and the tokens that fit in an 11 GiB pool:
+    | KV | bytes / token / card | tokens in 11 GiB |
+    |---|---:|---:|
+    | bf16 | 11,968 | 0.99 M |
+    | int8 | 6,424 | 1.84 M |
+    | int8-v4 / int8-v4h | 5,148 | 2.29 M |
+    | k4v4 | 3,872 | 3.05 M |
+
+    These exclude the GDN state, about 32 MB per slot per card. With int8-v4h, 4 x 512K, 16 x 128K and 2 x 1M fit.
+    The quality gate for lossy KV (greedy agreement, KL and a needle test against bf16 KV) is P4 work.
 - **Loader and serving**
   - FP8 config (128 x 128 block scales).
   - `--mtp self`: the MTP layer from the model's own checkpoint.
