@@ -323,6 +323,34 @@ from training. `tokenizer-compat` documents this mismatch.
 - Types follow the tool schema (string stays string).
 - EOS is 248046 / 248044.
 
+**In the engine (host-tested, no GPU).**
+
+- `Tokenizer::load(dir)` falls back to `dir/tokenizer-compat/tokenizer.json`, so the checkpoint folder loads as is.
+  `Tokenizer::encode_data` encodes text with no added-token matching.
+  Gate: `tokenizer_golden_qwen4.json`, 45 texts against `Qwen4Tokenizer.tokenize_segment`, in both modes, ids identical.
+  The texts include `<think>` and `<|im_start|>` typed as data, CJK, emoji, combining marks and `\r\n`.
+- `ChatFormat::render_segments` returns the prompt as `PromptSegment`s (text + `special`). The server tokenizes each
+  segment on its own: scaffolding with `encode`, data with `encode_data`. Other formats return one scaffolding segment,
+  so their ids do not change.
+- `template_qwen4.cpp` renders `Qwen4ChatEncoder.encode` segment for segment. It covers:
+  - the (`enable_thinking`, `reasoning_effort`) table and its error messages; `off` pre-fills `<think></think>`;
+  - `preserve_thinking`, tools in `<tools>`, tool calls, and tool results reordered by `tool_call_id`.
+- A checkpoint whose `config.json` `model_type` is `qwen4_moe` gets this format whichever arch serves it.
+  `--chat-template auto` keeps the built-in renderer. `jinja` renders `tokenizer-compat/chat_template.jinja`, the same
+  text but with flat-string ids.
+- `thinking_with_effort`: `reasoning_effort: "off"` alone in `chat_template_kwargs`, or a top-level `"off"`, starts the
+  parser after `</think>`.
+- The parser is qwen3_xml. Its arguments are read as `Qwen4Detector` reads them: CRLF accepted; the schema's first type
+  decides; with no schema, `json.loads`.
+- Gate: `chat_golden_qwen4.json` (`tools/gen_chat_golden/qwen4_reference.py`, the checkpoint's own encoder and
+  detector). It holds 43 conversations, with text byte-exact and ids identical, and 9 detector parses. The Jinja
+  template renders the same text for all 43.
+- Deviations, all lenient where the reference raises:
+  - tool-call `arguments` that are not JSON render no parameters;
+  - `refusal` / `thinking` content parts are text;
+  - content before a tool call loses its outer whitespace, as for qwen38;
+  - a call cut off by the end of generation is still returned.
+
 ## Memory on two B60 (24 GB each)
 
 ### The n-gram table decides the layout
