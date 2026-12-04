@@ -493,9 +493,13 @@ void Model::pf_ple_rows() {
   const size_t read = ahead ? 0 : ple_tab_->read(ids.data(), m, codes.data());
   if (log) {
     const auto st = ple_tab_->ahead_stats();
-    std::fprintf(stderr, "pf-ple %d rows: %s %.1f ms (%zu of %zu distinct rows read now; ahead taken %llu missed %llu dropped %llu, waited %.0f ms in all)\n", m,
+    const auto cs = ple_tab_->cache_stats();
+    std::fprintf(stderr, "pf-ple %d rows: %s %.1f ms (%zu of %zu rows read now; ahead taken %llu missed %llu dropped %llu, waited %.0f ms in all; "
+                 "caches in all: %llu distinct rows, %llu hot (%zu-row cache), %llu recent, %llu from the drive)\n", m,
                  ahead ? "read ahead" : "read", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), read, ids.size(),
-                 static_cast<unsigned long long>(st.taken), static_cast<unsigned long long>(st.missed), static_cast<unsigned long long>(st.dropped), st.wait_ms);
+                 static_cast<unsigned long long>(st.taken), static_cast<unsigned long long>(st.missed), static_cast<unsigned long long>(st.dropped), st.wait_ms,
+                 static_cast<unsigned long long>(cs.rows), static_cast<unsigned long long>(cs.hot), cs.hot_rows, static_cast<unsigned long long>(cs.recent),
+                 static_cast<unsigned long long>(cs.read));
   }
   ple_tab_->dequant(codes.data(), m, pf_ple_);
 }

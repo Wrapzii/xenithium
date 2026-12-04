@@ -35,6 +35,7 @@ int cmd_synth(const Args &a);
 int cmd_rtn(const Args &a);
 int cmd_check_layout(const Args &a);
 int cmd_ple(const Args &a);
+int cmd_ple_rank(const Args &a);  // ple.cpp: the PLE rows a corpus reads most, for the hot-row cache
 int cmd_selftest_calib(const Args &a);
 int cmd_tune(const Args &a);
 int cmd_assemble(const Args &a);

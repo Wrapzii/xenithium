@@ -8,6 +8,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -64,6 +65,29 @@ class PleTable {
     double wait_ms = 0;  // take_ahead's waits for a read still running
   };
   AheadStats ahead_stats() const;
+  // The row caches in host RAM, both serving the table's own bytes (lossless) to read and the read-ahead:
+  // - hot rows: the first XEN_PLE_HOT_ROWS (default 8,388,608: ~1.03 GiB of int8 rows) ids of the ranked list in
+  //   XEN_PLE_HOT (a file of `xenithium-bake ple-rank`: the rows most used on a corpus, most used first), loaded on a
+  //   background thread at load (reads miss it until then): from the list's sidecar (LIST.rows, written by ple-rank:
+  //   the rows themselves, a ~1 s read) when it matches the list and this table, else by one sequential scan of the
+  //   table (a 21 GB read: the fallback);
+  // - recent rows: the distinct rows of the last XEN_PLE_RECENT (default 0 = off) many-row reads (a prompt's earlier
+  //   chunks: ~7 MB each at 4,096 rows).
+  struct CacheStats {
+    uint64_t rows = 0, hot = 0, recent = 0, read = 0;  // distinct rows asked for; served by each cache; read from the drive
+    size_t hot_rows = 0;                               // rows in the hot cache (0 until it is loaded)
+    bool sidecar = false;                              // loaded from the sidecar (else the scan)
+    double fill_s = 0;                                 // the load's seconds
+  };
+  CacheStats cache_stats() const;
+  // Loads the hot cache from LIST (its first `rows` ids) now (wait) or on the background thread; false when the list
+  // does not fit this table (or, waiting, the load failed). Replaces nothing once a cache is loaded or loading.
+  bool load_hot(const std::string &list, size_t rows, bool wait);
+  // Waits for the hot cache's load (tests); false when there is none or it failed.
+  bool wait_hot() const;
+  // Writes the loaded hot cache as LIST's sidecar (sidecar_path(list)); false when there is no cache or the write fails.
+  bool save_hot(const std::string &path) const;
+  static std::string sidecar_path(const std::string &list) { return list + ".rows"; }
   // codes -> bf16 bits [n][dim].
   void dequant(const uint8_t *codes, int n, uint16_t *emb) const;
 
@@ -75,6 +99,32 @@ class PleTable {
   uint16_t scale_ = 0;
   std::array<uint16_t, 256> lut_{};
   std::unique_ptr<model::RowReader> reader_;
+
+  // Rows of ids [total] -> codes through the caches: each distinct row once (from kDedupMin ids), hot rows, then
+  // recent rows, then the drive. remember: a many-row read adds its distinct rows to the recent cache. Returns the
+  // rows read from the drive.
+  size_t gather(model::RowReader &rd, const int64_t *ids, size_t total, uint8_t *codes);
+  void hot_fill(std::vector<uint32_t> ids, std::string sidecar);
+  bool hot_from_sidecar(const std::string &path, const std::vector<uint32_t> &ids, std::vector<uint8_t> &rows) const;
+  uint64_t table_print() const;  // the table's segments (file sizes, offsets, rows) and row format: a sidecar's key
+  bool read_row(int64_t id, uint8_t *dst) const;  // one row by pread (not through a reader: safe beside them)
+  std::vector<uint32_t> hot_ids_;  // sorted ascending
+  std::vector<uint8_t> hot_rows_;  // [hot_ids_.size()][row_bytes_]
+  std::atomic<bool> hot_ready_{false}, hot_stop_{false};
+  mutable std::mutex hot_mu_;
+  mutable std::condition_variable hot_cv_;
+  bool hot_done_ = true;  // the scan finished (or none)
+  std::thread hot_thread_;
+  double hot_fill_s_ = 0;
+  bool hot_sidecar_ = false;
+  struct Recent {
+    std::vector<int64_t> ids;   // sorted ascending
+    std::vector<uint8_t> rows;  // [ids.size()][row_bytes_]
+  };
+  size_t recent_max_ = 0;
+  mutable std::mutex recent_mu_;
+  std::deque<std::shared_ptr<const Recent>> recent_;  // oldest first
+  std::atomic<uint64_t> st_rows_{0}, st_hot_{0}, st_recent_{0}, st_read_{0};
 
   // the read-ahead: a worker thread running the queued reads one by one on ahead_reader_
   struct AheadJob {
