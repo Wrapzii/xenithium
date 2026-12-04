@@ -383,6 +383,33 @@ by kernel name.
 - The only route difference: Qwen4 holds all its experts hot, so it has no CPU-expert wait. QFN keeps a cold tail on
   the host.
 - Nothing falls back.
+- At 4 rows (an MTP verify, traced), every op takes its 4-row form: `DenseM4<4, i8, ..., 4>`, `MoeGateUpK<4, 8, false,
+  4>`, `MoeDownK<..., 4, 64, ...>`, `GdnCoreK<4, false, 4, 4, ...>`, `PairReduceK<..., 128>`. The MTP passes run
+  `MtpFrontNorm`, `MtpFrontAdd`, `DraftGumbel` and `mtp_lm_pick`.
+- The dense trunk is int8 (`DenseKind::i8`) in decode. The only bf16 matrices are the MoE router (+ shared gate) and the
+  QSA indexer projection, which the loader requires (moe.cpp, qsa.cpp), as on QFN.
+
+**Per-op step times against QFN** (in-graph stamps, `probe seqs`, `XEN_PROBE_SEQS_CTX=4096`, TP2, graphs on, the same
+build; ms per step, max over the cards; Qwen4 / QFN Coder):
+
+| shape | wall | HC mix | PLE | QSA | GDN | MoE | experts | route | combine | lm_head |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1x4 | 10.33 / 17.37 | 1.54 / 2.68 | 0.71 / 0.69 | 1.28 / 2.13 | 2.55 / 4.25 | 3.29 / 6.62 | 2.02 / 4.79 | 0.55 / 0.76 | 0.51 / 0.60 | 0.64 / 0.78 |
+| 4x1 | 11.58 / 18.92 | 1.54 / 2.68 | 0.95 / 0.41 | 1.41 / 2.27 | 3.03 / 5.21 | 3.77 / 7.46 | 2.46 / 5.60 | 0.56 / 0.77 | 0.48 / 0.55 | 0.64 / 0.78 |
+| 2x4 | 12.91 / 22.89 | 1.73 / 3.21 | 1.05 / 0.78 | 1.55 / 2.45 | 2.98 / 5.52 | 4.64 / 9.94 | 3.06 / 7.75 | 0.56 / 0.78 | 0.82 / 1.04 | 0.69 / 0.83 |
+| 8x1 | 14.60 / 26.15 | 1.73 / 3.21 | 0.64 / 0.82 | 1.79 / 2.81 | 4.17 / 7.11 | 5.31 / 11.19 | 3.70 / 8.99 | 0.57 / 0.79 | 0.82 / 1.03 | 0.69 / 0.83 |
+| 1x8 | 12.06 / - | 1.74 | 0.13 | 1.51 | 3.12 | 4.58 | 2.99 | 0.56 | 0.81 | 0.69 |
+
+- QFN over Qwen4, against the geometry ratio:
+  - HC x1.75 (geometry x1.88);
+  - QSA x1.66, GDN x1.67;
+  - experts x2.37 (geometry x2.34: per-expert bytes x1.56, top-10 vs 8 x1.25, layers x1.2);
+  - route per layer 13.9 vs 15.9 µs.
+- Verdict: no op costs Qwen4 more per byte than QFN.
+- The ppl gate's 4-row medians (32.3 ms on one card, 53.5 at TP2) came from 3 steps of a 12-token file: first-use graph
+  recording. Its own replay table reads 6.93 / 8.67 ms at 1 / 4 rows.
+- The probe's first shape after the fork (1x1) reads high on both models (span > wall): left out.
+
 - For the prefill phase, the 33-token prompt prefill took `MrGateUp8` + `PfPipeA8R`, where QFN takes
   `MrGateUp8Blk<20, 2>` + `PfDirectA8R` / `PfDirectA8RKs`. Check this once the rows path is repaired: it may be a shape
   pick (inter 256 vs 320) or a missed fast path.
