@@ -53,6 +53,7 @@
 // The timed steps also report the MoE split: each launch's time on both cards and the cold
 // experts per step (unique routed experts not in VRAM: per card per layer, and the critical path
 // = sum over layers of the larger card's count, since the combine waits for the slower card).
+#include <filesystem>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -515,6 +516,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     if (want_hidden) {
       const std::string base = files[si].substr(files[si].find_last_of('/') + 1);
       const std::string path = hidden_out + "/" + base.substr(0, base.find_last_of('.')) + ".xmh";
+      std::error_code mk;
+      std::filesystem::create_directories(hidden_out, mk);
       std::FILE *f = std::fopen(path.c_str(), "wb");
       if (!f) throw std::runtime_error("model: cannot write " + path);
       const uint32_t magic = 0x31484D58u;  // 'XMH1'
@@ -528,6 +531,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
     if (want_dump) {
       const std::string stem = files[si].substr(0, files[si].find_last_of('.'));
       const std::string path = lp_out + "/" + stem + ".rows" + rlabel(R) + ".xlp";
+      std::error_code mk;
+      std::filesystem::create_directories(lp_out, mk);  // the directory as given (the gate scripts name a new one)
       std::string err;
       check(ev::write_lp(path, dump, &err), "log-probs (top " + std::to_string(kLpK) + ") -> " + path + (err.empty() ? "" : ": " + err));
     }
