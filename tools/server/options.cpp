@@ -187,7 +187,7 @@
 // a step's rows in all; one sequence's verify rows (16 = a DSpine b16 drafter, 16-row GDN logs; 8 = an 8-block DFlash 2
 // drafter, the 8-row GDN logs; llama / flint run 8); drafts per sequence at 1, 2.. sequences.
 // --drafter-wide N [7]: with --seg-rows 16 one stream drafts 15 after N+ accepted drafts (the same output).
-// --drafter-tree-noise auto|on|off [auto]: a sampled request's DSpine tree ranks its candidates with the request's own
+// --drafter-tree-noise auto|on|off [auto]: a sampled request's DSpine or DFlash 2 tree ranks its candidates with the request's own
 // draws (score / T + the sampler's Gumbel noise at that position) instead of the tree temperature; the same
 // distribution. auto = requests sampled at arch::kTreeNoiseFromTemperature or hotter, on = every sampled request.
 // --adaptive-depth 0|1 [1]: the draft depth of each speculative step from the requests' acceptance and the step times;

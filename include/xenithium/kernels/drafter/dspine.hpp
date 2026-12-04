@@ -78,10 +78,7 @@ void ds_select_ref(int seg_rows, const uint64_t *keys, const float *packed, cons
 // least 1 / inv_t_max). It scores each candidate of block row j as ds_select does, score x inv_t + gumbel(key, pos + j -
 // 1, token), in place of the inv_temp score (the log-softmax and the walk are unchanged). The other segments (greedy,
 // or sampled cooler than the bound) and a null rec are the inv_temp tree bit for bit.
-struct DsTreeNoise {
-  const DraftNoiseRec *rec = nullptr;  // per segment (ds_tree) / this segment's (ds_tree_ref); null: no noise
-  float inv_t_max = std::numeric_limits<float>::infinity();
-};
+using DsTreeNoise = DraftTreeNoise;  // (dflash.hpp: df_tree's too)
 sycl::event ds_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *packed, const ds_bf16 *tsv, const ds_bf16 *tg, const ds_bf16 *bias,
                     const DsTail &tail, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f, DsTreeNoise noise = {});
 void ds_tree_ref(int seg_rows, const uint64_t *keys, const float *packed, const uint16_t *tsv, const uint16_t *tg, const uint16_t *bias, const uint16_t *out, int hidden,

@@ -158,8 +158,6 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   const int C = static_cast<int>(fab.size());
   if (C != 1 && C != 2 && C != 4) throw std::runtime_error("dflash: runs on one card (TP1), two (TP2) or four (TP4)");
   if (opt.slots < 1 || opt.slots > k::kMaxSegs) throw std::invalid_argument("dflash: slots 1..64");
-  if (opt.tree_noise == DFlashOptions::TreeNoise::always && cfg_.kind != DFlashConfig::Kind::dspine)
-    throw std::invalid_argument("dflash: tree noise (--drafter-tree-noise on) scores DSpine trees; " + dir + " is a DFlash 2 drafter");
   if ((!tcfg.gather && static_cast<int>(tcfg.embed.size()) != C) || (opt.vocab == 0 && static_cast<int>(tcfg.lm.size()) != C))
     throw std::invalid_argument("dflash: the target's embedding table (or gather) and lm_head rows per card");
   if (cfg_.hidden != tcfg.hidden || cfg_.vocab != tcfg.vocab || (cfg_.target_layers_total > 0 && cfg_.target_layers_total != tcfg.layers))
@@ -670,7 +668,17 @@ void DFlash::capture(int c, sycl::queue &q, int j, const bf16 *res, int rows, bf
 void DFlash::capture_mean(int c, sycl::queue &q, int j, const bf16 *res, int streams, int rows, bf16 *dst) const {
   const int H = cfg_.hidden;
   const int lo = std::max(j * H, c * fcols_), hi = std::min((j + 1) * H, (c + 1) * fcols_);
-  if (hi > lo) k::df_mean_cols(q, rows, res, streams, H, lo - j * H, dst, fcols_, lo - c * fcols_, hi - lo);
+  if (hi <= lo) return;
+  // XEN_DF_TAP_STREAM=k (a study of the taps): stream k of the residual instead of the streams' mean
+  static const int tap = [] {
+    const char *e = std::getenv("XEN_DF_TAP_STREAM");
+    return e ? std::atoi(e) : -1;
+  }();
+  if (tap >= 0 && tap < streams) {
+    k::df_copy_cols(q, rows, res, streams * H, tap * H + lo - j * H, dst, fcols_, lo - c * fcols_, hi - lo);
+    return;
+  }
+  k::df_mean_cols(q, rows, res, streams, H, lo - j * H, dst, fcols_, lo - c * fcols_, hi - lo);
 }
 
 const char *const *DFlash::stage_names() {
@@ -866,7 +874,8 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
       q.memcpy(cd.anchors, anc, static_cast<size_t>(ns) * 4);
       if (tree > 0)  // the best-first tree (its words in the drafts' buffers)
         k::df_tree(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, tree, static_cast<float>(opt_.tree_cut), cd.drafts,
-                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)));  // DFlash 2's auto 1
+                   static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)),  // DFlash 2's auto 1
+                   ds_tree_noise(opt_.tree_noise, cd.noise));
       else
         k::df_select(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, cd.drafts, cd.noise);
     }

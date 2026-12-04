@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/head/head.hpp"  // DraftNoiseRec
@@ -134,14 +135,22 @@ void df_select_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank
 // with cut > 0 only candidates whose path probability at temperature 1 (the product of their own and their ancestors'
 // softmax probabilities over their rows' 16 scores: the chain's conf_cut measure) is >= cut take part.
 // tree int32 [segs][kDfTreeInts]: [0] = n nodes past the root, [1 + i] = node i + 1's token, [1 + kTreeRows + i] = its
-// parent (0 = the root), in the order they joined (a parent before its children). budget 1 .. kTreeRows - 1. Greedy
-// only (no noise). inv_temp scales the 16 scores before the log-softmax (the tree's weights only: each node's
-// best-first order is unchanged; 1 = no scaling; DFlashOptions::tree_temp).
+// parent (0 = the root), in the order they joined (a parent before its children). budget 1 .. kTreeRows - 1.
+// inv_temp scales the 16 scores before the log-softmax (the tree's weights only: each node's best-first order is
+// unchanged; 1 = no scaling; DFlashOptions::tree_temp).
+// noise (a sampled request's coupled drafts, as ds_tree's DICE): segment s is noised when rec is set and 0 < rec[s].inv_t
+// <= inv_t_max. A node's candidates of block row j then score score x inv_t + gumbel(key, pos + j - 1, token) (the
+// sampler's own draw at that output position: df_select's coupled score) in place of the inv_temp score; the cut's
+// temperature-1 weights, the log-softmax and the walk are unchanged. Other segments and a null rec: the tree bit for bit.
+struct DraftTreeNoise {
+  const DraftNoiseRec *rec = nullptr;  // per segment (df_tree, ds_tree) / this segment's (the host references); null: no noise
+  float inv_t_max = std::numeric_limits<float>::infinity();
+};
 inline constexpr int kDfTreeInts = 1 + 2 * kTreeRows;
 sycl::event df_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, int rank, const df_bf16 *pred_cb, const df_bf16 *succ_cb,
-                    const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f);
+                    const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f, DraftTreeNoise noise = {});
 void df_tree_ref(int seg_rows, const uint64_t *keys, const float *hp, int rank, const uint16_t *pred_cb, const uint16_t *succ_cb, int32_t anchor, int sub_k,
-                 int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f);
+                 int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f, DraftTreeNoise noise = {});
 
 // The deferred context. segs segments of seg_rows feature rows each (row i x seg_rows + r
 // of src, stride cols bf16) to dst rows dst_row[i] + r (stride cols): one launch for a step's context rows.

@@ -644,6 +644,47 @@ void test_tree(xenithium::Device &dev, int segs, int sr, int sub_k) {
                                                                   ", budgets 1..15, cut 0 / 0.3, temperature 1 / 2: " + std::to_string(trees) + " trees == the host reference (" + std::to_string(bad) +
                                                                   " differ; " + std::to_string(branched) + " branch, " + std::to_string(cut_short) +
                                                                   " cut short), the first node == the selector's first draft");
+  {  // coupled drafts (ds_tree's DICE on DFlash 2's tree): no record or inv_t 0 is the tree bit for bit; a sampled segment
+     // matches the host reference with its record, a greedy one beside it stays the tree; a segment cooler than the bound
+     // is the tree, one at it is noised
+    std::vector<k::DraftNoiseRec> none(static_cast<size_t>(segs)), mixed(static_cast<size_t>(segs));
+    for (int i = 0; i < segs; ++i)
+      mixed[static_cast<size_t>(i)] = i % 2 == 0 ? k::DraftNoiseRec{0x5a17u + static_cast<uint64_t>(i), 37u, 1.4f} : k::DraftNoiseRec{};
+    auto *d_none = up(dev, none), *d_mixed = up(dev, mixed);
+    auto tree_of = [&](k::DraftTreeNoise nz, float it, float cut, int budget) {
+      k::df_tree(dev.compute(), segs, sr, d_k, d_h, rank, reinterpret_cast<const bf16 *>(d_p), reinterpret_cast<const bf16 *>(d_s), d_a, sub_k, sub_s0, budget, cut, d_o, it, nz)
+          .wait_and_throw();
+      return down(dev, d_o, static_cast<size_t>(segs) * k::kDfTreeInts);
+    };
+    int off_bad = 0, greedy_bad = 0, ref_bad = 0, changed = 0, sampled = 0, total = 0, bound_bad = 0;
+    for (const float it : {1.0f, 0.5f})
+      for (const float cut : {0.f, 0.3f})
+        for (int budget = 1; budget < k::kTreeRows; ++budget) {
+          const auto base = tree_of({}, it, cut, budget), off = tree_of({d_none}, it, cut, budget), got = tree_of({d_mixed}, it, cut, budget);
+          off_bad += base != off;
+          bound_bad += tree_of({d_mixed, 1.0f / 1.5f}, it, cut, budget) != base;
+          bound_bad += tree_of({d_mixed, 1.4f}, it, cut, budget) != got;
+          for (int i = 0; i < segs; ++i) {
+            int32_t want[k::kDfTreeInts];
+            k::df_tree_ref(sr, &keys[static_cast<size_t>(i) * sr * k::kDfTopK], &hp[static_cast<size_t>(i) * sr * rank], rank, pred.data(), succ.data(),
+                           anchors[static_cast<size_t>(i)], sub_k, sub_s0, budget, cut, want, it, k::DraftTreeNoise{&mixed[static_cast<size_t>(i)]});
+            const auto at = static_cast<std::ptrdiff_t>(i) * k::kDfTreeInts;
+            const bool same_ref = std::equal(want, want + k::kDfTreeInts, got.begin() + at);
+            const bool same_base = std::equal(base.begin() + at, base.begin() + at + k::kDfTreeInts, got.begin() + at);
+            ref_bad += !same_ref;
+            ++total;
+            if (mixed[static_cast<size_t>(i)].inv_t > 0.0f) sampled += 1, changed += !same_base;
+            else greedy_bad += !same_base;
+          }
+        }
+    expect(off_bad == 0 && greedy_bad == 0 && ref_bad == 0 && changed > 0 && bound_bad == 0,
+           "df_tree " + std::to_string(segs) + " x " + std::to_string(sr) + " rows, coupled noise: " + std::to_string(off_bad) + " of the inv_t 0 trees differ, " +
+               std::to_string(ref_bad) + " of " + std::to_string(total) + " differ from the host reference (" + std::to_string(sampled) + " sampled, " +
+               std::to_string(changed) + " changed by the draws), " + std::to_string(greedy_bad) + " greedy beside a sampled segment changed, " +
+               std::to_string(bound_bad) + " off the bound's rule");
+    dev.release(d_none);
+    dev.release(d_mixed);
+  }
   // the preorder of every tree: parents before children, leaves before their parent's other children
   bool pre_ok = true;
   for (int b = 0; b < 64; ++b) {
