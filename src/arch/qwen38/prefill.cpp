@@ -1702,13 +1702,15 @@ void Model::calib_put_state(std::vector<k::HcState> &cs, const CalibState &in, i
     Card &K = *cards_[static_cast<size_t>(c)];
     k::HcState &st = cs[static_cast<size_t>(c)];
     st.lora_ld = hs_.mlp[c][prev_layer].down.n;  // what that layer's MLP mixer leaves
-    q.memcpy(st.residual(), in.res.data(), static_cast<size_t>(m) * W * 2);
-    q.memcpy(K.pf.ym, in.ym.data(), static_cast<size_t>(m) * H * 2);
-    q.memcpy(calib_tmp_[c], in.inj.data(), static_cast<size_t>(m) * S * 4);
+    // the copies and the kernels on each other's events (the in-order queue alone did not order a copy and the next
+    // kernel on the B60, L0 v2)
+    const std::vector<sycl::event> up = {q.memcpy(st.residual(), in.res.data(), static_cast<size_t>(m) * W * 2),
+                                         q.memcpy(K.pf.ym, in.ym.data(), static_cast<size_t>(m) * H * 2),
+                                         q.memcpy(calib_tmp_[c], in.inj.data(), static_cast<size_t>(m) * S * 4)};
     float *lora = st.lora[st.lcur];
     const float *tmp = calib_tmp_[c];
     const int ld = st.lora_ld, col = hs_.shape.lowrank;
-    q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), up, [=](sycl::id<1> i) {
       lora[(i / S) * static_cast<size_t>(ld) + col + i % S] = tmp[i];
     });
     q.wait();
@@ -1726,11 +1728,11 @@ void Model::calib_get_state(const k::HcState &st, int m, CalibState &out) {
   const float *lora = st.lora[st.lcur];
   float *tmp = calib_tmp_[0];
   const int ld = st.lora_ld, col = hs_.shape.lowrank;
-  q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
+  const sycl::event gather = q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
     tmp[i] = lora[(i / S) * static_cast<size_t>(ld) + col + i % S];
   });
   q.memcpy(out.res.data(), st.residual(), out.res.size() * 2);
-  q.memcpy(out.inj.data(), tmp, out.inj.size() * 4);
+  q.memcpy(out.inj.data(), tmp, out.inj.size() * 4, gather);  // behind the gather explicitly (see calib_set_state)
   q.memcpy(out.ym.data(), cards_[0]->pf.ym, out.ym.size() * 2);
   q.wait();
 }
@@ -1747,12 +1749,12 @@ void Model::calib_capture_mix(int m, const k::HcState &st, const bf16 *xm) {
   const float *lora = st.lora[st.lcur];
   const int ld = st.lora_ld, col = hs_.shape.lowrank;
   float *tmp = calib_tmp_[0];
-  q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
+  const sycl::event gather = q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
     tmp[i] = lora[(i / Si) * static_cast<size_t>(ld) + col + i % Si];
   });
   q.memcpy(cp.xm.data(), xm, cp.xm.size() * 2);
   q.memcpy(cp.res.data(), st.residual(), cp.res.size() * 2);
-  q.memcpy(cp.inj.data(), tmp, cp.inj.size() * 4);
+  q.memcpy(cp.inj.data(), tmp, cp.inj.size() * 4, gather);  // behind the gather explicitly (see calib_set_state)
   q.wait();
 }
 

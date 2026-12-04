@@ -151,7 +151,9 @@ void Model::snap_fork(int dst, int src, int id) {
   }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
-    q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4);
+    // waited: kv_copy_pages reads the pairs right behind, and the in-order queue alone did not order a copy and the
+    // next kernel on the B60 (L0 v2)
+    q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4).wait();
     std::vector<k::KvPageBuf> bufs;
     auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
       bufs.push_back({cc.k, k::qsa_page_kv_bytes(sh)});
