@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <set>
@@ -95,7 +96,17 @@ Vec floats(const std::string &path, const m::TensorInfo &ti) {
   return v;
 }
 std::vector<int64_t> ints(const std::string &path, const m::TensorInfo &ti) {
-  if (ti.dtype != m::DType::i64) throw std::runtime_error(ti.name + " is not I64");
+  if (ti.dtype == m::DType::i32) {
+    const auto b = raw(path, ti);
+    std::vector<int64_t> v(b.size() / 4);
+    for (size_t i = 0; i < v.size(); ++i) {
+      int32_t x;
+      std::memcpy(&x, b.data() + 4 * i, 4);
+      v[i] = x;
+    }
+    return v;
+  }
+  if (ti.dtype != m::DType::i64) throw std::runtime_error(ti.name + " is not I64 / I32");
   const auto b = raw(path, ti);
   std::vector<int64_t> v(b.size() / 8);
   std::memcpy(v.data(), b.data(), b.size());
@@ -591,7 +602,20 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
           for (auto &kv : a) wgot.push_back(bfr(kv.second)), wref.push_back(b[kv.first]);
       }
       exact(tag + "moe route ids (positions)", same == T);
-      if (same != T) std::printf("       %s L%d: %d / %d positions route like the golden\n", pn.c_str(), l, same, T);
+      if (same != T) {
+        // the margin between the golden's k-th and (k+1)-th router logit at the differing positions
+        const Vec glog = G.v(gl + "router_logits");
+        double min_gap = 1e30;
+        for (int t = 0; t < T; ++t) {
+          std::vector<float> lg(glog.begin() + static_cast<size_t>(t) * c.experts, glog.begin() + static_cast<size_t>(t + 1) * c.experts);
+          std::sort(lg.begin(), lg.end(), std::greater<float>());
+          std::set<int> a(mo.ids.begin() + static_cast<size_t>(t) * c.topk, mo.ids.begin() + static_cast<size_t>(t + 1) * c.topk), b;
+          for (int j = 0; j < c.topk; ++j) b.insert(static_cast<int>(gid[static_cast<size_t>(t) * c.topk + j]));
+          if (a != b) min_gap = std::min(min_gap, static_cast<double>(lg[c.topk - 1] - lg[c.topk]));
+        }
+        std::printf("       %s%s L%d: %d / %d positions route like the golden (golden logit gap k / k+1 there: %.3g)\n", tag.c_str(), pn.c_str(), l,
+                    same, T, min_gap);
+      }
       if (!wgot.empty()) cmp(tag + "moe route weights", wgot, wref);
       cmp(tag + "moe router logits", Vec(mo.logits.begin(), mo.logits.end()), G.v(gl + "router_logits"));
     }
