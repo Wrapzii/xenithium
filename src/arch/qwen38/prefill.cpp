@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -186,15 +187,38 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
   if (!pf_trace_->points.empty()) {  // the point = the name after "L<l>."
     const size_t dot = name.size() > 1 && name[0] == 'L' ? name.find('.') : std::string::npos;
     const std::string point = dot == std::string::npos ? name : name.substr(dot + 1);
-    if (std::find(pf_trace_->points.begin(), pf_trace_->points.end(), point) == pf_trace_->points.end()) return;
+    if (std::find(pf_trace_->points.begin(), pf_trace_->points.end(), point) == pf_trace_->points.end() &&
+        std::find(pf_trace_->points.begin(), pf_trace_->points.end(), name) == pf_trace_->points.end())
+      return;
+  }
+  const int rows = std::min(pf_trace_->rows, pf_run_->m);
+  if (pf_trace_->async) {
+    const size_t bytes = static_cast<size_t>(rows) * width * 2;
+    void *buf = sycl::malloc_device(bytes, fab_.compute(0));
+    fab_.compute(0).memcpy(buf, dev, bytes);
+    pf_trace_->names.push_back(name);
+    pf_trace_->data.emplace_back(static_cast<size_t>(rows) * width);
+    pf_trace_->widths.push_back(width);
+    pf_trace_->dev.push_back(buf);
+    return;
   }
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
-  const int rows = std::min(pf_trace_->rows, pf_run_->m);
   std::vector<uint16_t> h(static_cast<size_t>(rows) * width);
   fab_.compute(0).memcpy(h.data(), dev, h.size() * 2).wait();
   pf_trace_->names.push_back(name);
   pf_trace_->data.push_back(std::move(h));
   pf_trace_->widths.push_back(width);
+}
+
+void Model::trace_finish() {
+  if (!pf_trace_ || !pf_trace_->async) return;
+  auto &q = fab_.compute(0);
+  q.wait();
+  for (size_t i = 0; i < pf_trace_->dev.size(); ++i) {
+    q.memcpy(pf_trace_->data[i].data(), pf_trace_->dev[i], pf_trace_->data[i].size() * 2).wait();
+    sycl::free(pf_trace_->dev[i], q);
+  }
+  pf_trace_->dev.clear();
 }
 
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after) {
@@ -1082,13 +1106,6 @@ void Model::pf_layers(int count) {
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
       }
       if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
-      // Qwen4: drain after the QSA block. Without it, a prompt call's rows come out wrong and differ from run to run
-      // (pf ppl 18-14,000 vs 6.67 on the H2 prompt; decode is right). A host wait anywhere after qsa_rows' KV prep
-      // and before the next layer's attention mixer removes it; one before the prep does not. The missing dependency
-      // is not found yet: this wait is the narrow fix until it is (eager calls only; a recorded graph cannot wait).
-      static const bool no_drain = std::getenv("XEN_QWEN4_PF_NODRAIN") != nullptr;  // the race study turns it off
-      if (cfg_.family == Config::Family::qwen4 && !pf_recording_ && !no_drain)
-        for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
       pf_kv_parity_ ^= 1;
@@ -1161,6 +1178,16 @@ void Model::pf_layers(int count) {
     }
     pf_mark(3);
     pf_tr("L" + std::to_string(l) + ".moe.ym", cards_[0]->pf.ym, H);
+  }
+  {  // race study: XEN_QWEN4_PF_END=wait | barrier after the last layer
+    static const char *end = std::getenv("XEN_QWEN4_PF_END");
+    if (end && R.l == L && !pf_recording_)
+      for (int c = 0; c < nc_; ++c) {
+        if (end[0] == 'w') fab_.compute(c).wait();
+        else if (end[0] == 's') std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the GPU catches up, no wait
+        else if (end[0] == 'c') fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->pf.xa, cards_[static_cast<size_t>(c)]->pf.ym, 4);
+        else fab_.compute(c).ext_oneapi_submit_barrier();
+      }
   }
   pf_split_wait();  // the head, the drafter and decode steps between the parts read every row
   if ((pf_dprof() || pf_sprof()) && R.l == L) R.sub_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - R.t_sub0).count();
@@ -1335,6 +1362,12 @@ void Model::pf_replay_graph(const PfGraphKey &key) {
 
 void Model::pf_finish() {
   PfRun &R = *pf_run_;
+  // Qwen4: the call's layers done before its head. Without this wait the head's rows come out wrong and differ from
+  // run to run (pf ppl 18-14,000 vs 6.67 on the H2 prompt, worse after a decode on the slot); a device barrier here does
+  // not remove it. Outside the recorded layers, and the head waits per slice anyway (no measurable cost).
+  static const bool no_wait = std::getenv("XEN_QWEN4_PF_NOWAIT") != nullptr;  // the race study turns it off
+  if (cfg_.family == Config::Family::qwen4 && !no_wait)
+    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
   slot_ = R.slot;  // the drafter's pass 1 names it (decode steps between the parts do not move it)
   const int H = cfg_.hidden, W = hs_.shape.width();
   const int m = R.m, slices = R.slices, row_base = R.row_base;
