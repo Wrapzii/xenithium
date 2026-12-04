@@ -1086,7 +1086,8 @@ void Model::pf_layers(int count) {
       // (pf ppl 18-14,000 vs 6.67 on the H2 prompt; decode is right). A host wait anywhere after qsa_rows' KV prep
       // and before the next layer's attention mixer removes it; one before the prep does not. The missing dependency
       // is not found yet: this wait is the narrow fix until it is (eager calls only; a recorded graph cannot wait).
-      if (cfg_.family == Config::Family::qwen4 && !pf_recording_)
+      static const bool no_drain = std::getenv("XEN_QWEN4_PF_NODRAIN") != nullptr;  // the race study turns it off
+      if (cfg_.family == Config::Family::qwen4 && !pf_recording_ && !no_drain)
         for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
