@@ -18,6 +18,7 @@
 #include <string>
 
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/model/bulk_read.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -41,6 +42,19 @@ void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const mod
                  uint8_t *out);
 
 std::string expert_name(int layer, int expert, const char *proj, const char *part);
+
+// ---- FP8 experts (Config::w_fp8: the Qwen4 FP8 checkpoint), packed per card into kernels::fp8_expert_layout's TP blob.
+// A tensor-name prefix names the experts of one MoE: layer_experts_prefix(L) for the trunk, "mtp.layers.0.mlp.experts."
+// for the checkpoint's MTP layer.
+std::string layer_experts_prefix(int layer);  // kPrefix + "layers.L.mlp.experts."
+// The 6 checkpoint tensors of one expert, {gate, up, down}_proj.{weight, weight_scale_inv} in that order; for bulk reads.
+std::vector<const model::TensorInfo *> expert_tensors_fp8(const model::Checkpoint &ck, const std::string &prefix, int expert);
+// Card `card`'s blob of expert `expert` (lay = kernels::fp8_expert_layout(hidden, inter, cards)) from bytes already read into
+// buf (lay.stride bytes, the padding zeroed). Throws on a dtype or shape other than F8_E4M3 [out][in] + F32 [out/128][in/128].
+void pack_expert_fp8(const kernels::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert,
+                     int card, uint8_t *out);
+// The same check of one expert's tensors, for callers that read them their own way.
+void check_expert_fp8(const kernels::Fp8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t);
 
 // A bake's prepacked per-card TP2 blobs of one layer, "/experts-LNN.s4.tp2" (relative to <model>/native): pack_expert's
 // bytes split by moe_split_tp. The ".s4" names the gate|up order; files without it (experts-LNN.tp2) were written in
