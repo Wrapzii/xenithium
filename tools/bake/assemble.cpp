@@ -1,11 +1,15 @@
 // xenithium-bake assemble: the bake's pieces -> one model directory the engine loads as it is.
-// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4]
-// DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.s4.tp2; `tune`).
+// xenithium-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4] [--native 1]
+// [--scheme tuned|rtn] [--ple-symlink 0]
+// DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.s4.tp2; `tune`), or
+// the RTN ones (`rtn`; with --native 0 there are no native blobs and the engine packs at load), and,
+// when the source has an MTP layer, its experts (mtp-experts.safetensors; `mtp --experts-only 1`).
 // Adds: trunk-NN.safetensors (every source tensor but the routed experts and the PLE table, BF16 as
 // it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
-// PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
-// (int4 g128 sym, auto_gptq packing, act 8-bit), and the source's other files (tokenizer, template).
-// Checks first that every layer's expert export and native blobs are there.
+// PLE_DIR/ple-int8-*.safetensors, a copy across file systems, symlinks with --ple-symlink 1),
+// config.json with a quantization_config (int4 g128 sym, auto_gptq packing; act 8-bit when tuned, 16
+// for rtn), and the source's other files and folders (tokenizer, template, Qwen4's tokenizer-compat/).
+// Checks first that every layer's expert export (and its native blobs with --native 1) is there.
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -37,12 +41,17 @@ int cmd_assemble(const Args &a) {
   const auto ck = m::Checkpoint::open(src);
   int layers = 0;
   while (ck.find("model.language_model.layers." + std::to_string(layers) + ".mlp.experts.gate_up_proj")) ++layers;
+  const std::string scheme = a.str("scheme", "tuned");
+  if (scheme != "tuned" && scheme != "rtn") throw std::runtime_error("assemble: --scheme tuned or rtn");
+  const bool rtn = scheme == "rtn", native = a.num("native", 1) != 0;
   for (int l = 0; l < layers; ++l) {
     char e[64];
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
     const std::string n = "/native" + xenithium::arch::qwen38::native_expert_file(l);
-    if (!fs::exists(out + e) || !fs::exists(out + n)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
+    if (!fs::exists(out + e) || (native && !fs::exists(out + n))) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
   }
+  if (ck.find("mtp.layers.0.mlp.experts.gate_up_proj") && !fs::exists(out + "/mtp-experts.safetensors"))
+    throw std::runtime_error("assemble: the source has an MTP layer and " + out + "/mtp-experts.safetensors is missing (bake mtp --experts-only 1)");
   // the PLE files
   std::vector<std::string> ples;
   for (const auto &f : fs::directory_iterator(ple))
@@ -50,7 +59,11 @@ int cmd_assemble(const Args &a) {
   if (ples.empty()) throw std::runtime_error("assemble: no ple-int8-*.safetensors in " + ple);
   for (const auto &p : ples) {
     const fs::path dst = fs::path(out) / fs::path(p).filename();
-    if (fs::exists(dst)) fs::remove(dst);
+    if (fs::exists(dst) || fs::is_symlink(dst)) fs::remove(dst);
+    if (a.num("ple-symlink", 0) != 0) {
+      fs::create_symlink(fs::absolute(p), dst);
+      continue;
+    }
     std::error_code ec;
     fs::create_hard_link(p, dst, ec);
     if (ec) fs::copy_file(p, dst);
@@ -91,10 +104,11 @@ int cmd_assemble(const Args &a) {
   if (close == std::string::npos) throw std::runtime_error("assemble: config.json is not an object");
   const std::string qc = std::string() +
       ",\n  \"quantization_config\": {\"quant_method\": \"auto-round\", \"bits\": 4, \"group_size\": 128, \"sym\": true, \"data_type\": \"int\", "
-      "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": 8, \"act_group_size\": 128, \"act_dynamic\": true, "
-      "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"round-64\", " +
+      "\"packing_format\": \"auto_round:auto_gptq\", \"act_bits\": " + std::string(rtn ? "16" : "8") + ", \"act_group_size\": 128, \"act_dynamic\": true, "
+      "\"block_name_to_quantize\": \"model.language_model.layers\", \"xenithium_bake\": \"" + std::string(rtn ? "rtn" : "round-64") + "\", " +
       std::string(a.num("rotate", 0) != 0 ? "\"xenithium_rotation\": \"hadamard-x128-h64\", " : "") +
-      "\"xenithium_note\": \"routed experts only (W4 g128 sym, AutoRound tuned for A8 activations); trunk BF16 (int8 at load); PLE int8 rows\"}\n";
+      "\"xenithium_note\": \"routed experts only (W4 g128 sym, " + std::string(rtn ? "round to nearest" : "AutoRound tuned for A8 activations") +
+      "); trunk BF16 (int8 at load); PLE int8 rows\"}\n";
   // the PLE rows are int8 now: text_config.ple_embedding_dtype (absent in a BF16 source)
   {
     const size_t tc = cfg.find("\"text_config\"");
@@ -117,6 +131,11 @@ int cmd_assemble(const Args &a) {
   int copied = 0;
   for (const auto &f : fs::directory_iterator(src)) {
     const std::string nm = f.path().filename().string();
+    if (f.is_directory() && nm != "__pycache__" && nm[0] != '.') {  // Qwen4's tokenizer-compat/ (Tokenizer::load falls back to it)
+      fs::copy(f.path(), fs::path(out) / nm, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+      ++copied;
+      continue;
+    }
     if (!f.is_regular_file() || f.path().extension() == ".safetensors" || nm == "model.safetensors.index.json" || nm == "config.json") continue;
     fs::copy_file(f.path(), fs::path(out) / nm, fs::copy_options::overwrite_existing);
     ++copied;

@@ -16,6 +16,8 @@
 #include <thread>
 
 #include "bake.hpp"
+#include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/model/config.hpp"
 #include "xenithium/quant/export.hpp"
 
 namespace xenithium::bake {
@@ -95,13 +97,17 @@ void read_mtp_experts_any(const m::Checkpoint &ck, const std::string &P, const q
 }
 
 int cmd_rtn(const Args &a) {
-  const auto ck = m::Checkpoint::open(a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored"));
+  const std::string src = a.str("src", home() + "/models/Qwen3.8-Flash-Next-Uncensored");
+  const auto ck = m::Checkpoint::open(src);
   const std::string out = a.str("out");
   if (out.empty()) throw std::runtime_error("--out DIR is required");
   std::filesystem::create_directories(out);
   const int threads = static_cast<int>(a.num("threads", std::thread::hardware_concurrency()));
+  // dimensions from the source's config (Flash-Next 2560 / 640 x 256 top-10 x 48 layers, Qwen4 2048 / 512 x 256 top-8 x 40)
+  const auto mc = xenithium::arch::qwen38::Config::parse(m::ModelConfig::load(src));
   q::ArShape s;
-  const auto [l0, l1] = layer_range(a, 48);
+  s.hidden = mc.hidden, s.inter = mc.moe_inter, s.experts = mc.experts, s.topk = mc.topk;
+  const auto [l0, l1] = layer_range(a, mc.layers);
   std::vector<uint16_t> gu, dn;
   for (int l = l0; l < l1; ++l) {
     const auto t0 = std::chrono::steady_clock::now();
