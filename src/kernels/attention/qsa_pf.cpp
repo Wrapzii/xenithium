@@ -60,7 +60,7 @@ inline esimd::simd<float, 16> scale_of(esimd::simd<uint32_t, 16> dw, int g) SYCL
 int qsa_pf_xmx_mode() {
   const char *e = std::getenv("XEN_QSA_PF_XMX");  // read per call (host, once per layer): a test switches it
   const int m = e ? std::atoi(e) : 0;             // off by default until its KL gate on the served model passes
-  return m == 1 || m == 2 ? m : 0;
+  return m >= 1 && m <= 3 ? m : 0;
 }
 
 namespace {

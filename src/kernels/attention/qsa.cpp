@@ -1349,7 +1349,7 @@ sycl::event attn_tpw(sycl::queue &q, const QsaShape &s, int rows, const QsaCache
     if constexpr ((KV == QsaKv::k4v4 || KV == QsaKv::i8v4) && G == 8 && !SPLIT)  // the prefill on integer XMX (qsa_pf.cpp)
       if (tpw == kPf) {
         const int xm = qsa_pf_xmx_mode();
-        if (xm == 2 && KV == QsaKv::i8v4) return qsa_attn_pf2(q, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part);
+        if (xm >= 2 && KV == QsaKv::i8v4) return qsa_attn_pf2(q, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part, xm == 3);
         if (xm != 0) return qsa_attn_pf_xmx(q, KV, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part);
       }
     if (tpw == kPf) return attn<KV, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
