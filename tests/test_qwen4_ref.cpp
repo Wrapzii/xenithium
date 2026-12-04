@@ -716,24 +716,15 @@ void suite(const std::string &model_dir, const std::string &golden, const std::s
       ++greedy_n;
       ours += " " + std::to_string(a), theirs += " " + std::to_string(b);
     }
-    std::printf("       prompt %s greedy ours:%s
-       prompt %s greedy transformers:%s
-", pn.c_str(), ours.c_str(), pn.c_str(), theirs.c_str());
+    std::printf("       prompt %s greedy ours:%s\n       prompt %s greedy transformers:%s\n", pn.c_str(), ours.c_str(), pn.c_str(), theirs.c_str());
     if (G.has(pn + ".mtp.x0")) run_mtp(M, G, pn);
   }
-  std::printf("
-  %-44s %10s %12s %10s %12s
-", "module", "values", "<= 1 step", "max steps", "worst rel");
+  std::printf("\n  %-44s %10s %12s %10s %12s\n", "module", "values", "<= 1 step", "max steps", "worst rel");
   for (const auto &kv : g_cmp)
-    std::printf("  %-44s %10zu %11.4f%% %10.1f %12.2e
-", kv.first.c_str(), kv.second.n, 100.0 * kv.second.frac(), kv.second.max_steps, kv.second.worst_rel);
-  std::printf("
-");
-  for (const auto &kv : g_exact) std::printf("  %-44s %d / %d identical
-", kv.first.c_str(), kv.second.first, kv.second.second);
-  std::printf("  free-running greedy ids == transformers: %d / %d positions
-
-", greedy_same, greedy_n);
+    std::printf("  %-44s %10zu %11.4f%% %10.1f %12.2e\n", kv.first.c_str(), kv.second.n, 100.0 * kv.second.frac(), kv.second.max_steps, kv.second.worst_rel);
+  std::printf("\n");
+  for (const auto &kv : g_exact) std::printf("  %-44s %d / %d identical\n", kv.first.c_str(), kv.second.first, kv.second.second);
+  std::printf("  free-running greedy ids == transformers: %d / %d positions\n\n", greedy_same, greedy_n);
   // Ids / routes / selections identical; teacher-forced modules >= 99 % within one bf16 step (the GEMM sums' order and the
   // rounding points of transformers' bf16 module chain differ from the engine's); the free-running greedy ids identical.
   for (const auto &kv : g_exact)
@@ -752,20 +743,16 @@ int main() {
   const char *real = std::getenv("XEN_QWEN4_REAL");
   const char *ckpt = std::getenv("XEN_QWEN4_CKPT");
   if ((!dir || !*dir) && (!real || !*real)) {
-    std::printf("[SKIP] XEN_QWEN4_GOLDEN / XEN_QWEN4_REAL unset (scripts/qwen4-golden.py, scripts/qwen4-real-golden.py)
-");
+    std::printf("[SKIP] XEN_QWEN4_GOLDEN / XEN_QWEN4_REAL unset (scripts/qwen4-golden.py, scripts/qwen4-real-golden.py)\n");
     return 0;
   }
   try {
     if (dir && *dir) suite(std::string(dir) + "/model", std::string(dir) + "/golden.safetensors", "H1");
     if (real && *real && ckpt && *ckpt) suite(ckpt, real, "H2");
   } catch (const std::exception &e) {
-    std::printf("[FAIL] exception: %s
-", e.what());
+    std::printf("[FAIL] exception: %s\n", e.what());
     ++g_fail;
   }
-  std::printf(g_fail ? "FAILED: %d failure(s)
-" : "OK: %d failure(s)
-", g_fail);
+  std::printf(g_fail ? "FAILED: %d failure(s)\n" : "OK: %d failure(s)\n", g_fail);
   return g_fail ? 1 : 0;
 }
