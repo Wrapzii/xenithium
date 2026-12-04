@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -828,7 +829,13 @@ int main() {
   try {
     // H1: the fp32 forward is the reference, transformers' bf16 run the yardstick
     if (dir && *dir) suite(std::string(dir) + "/model", std::string(dir) + "/golden_fp32.safetensors", std::string(dir) + "/golden.safetensors", "H1");
-    if (real && *real && ckpt && *ckpt) suite(ckpt, real, "", "H2");
+    // H2: the real checkpoint. With golden_fp32.safetensors next to the bf16 file (QWEN4_FP32=1 qwen4-real-golden.py) the
+    // fp32 forward is the reference and the bf16 run the yardstick, as in H1; else the bf16 run alone (bar 2^-8)
+    if (real && *real && ckpt && *ckpt) {
+      const std::string r(real), f32 = r.substr(0, r.find_last_of('/') + 1) + "golden_fp32.safetensors";
+      if (std::filesystem::exists(f32)) suite(ckpt, f32, r, "H2");
+      else suite(ckpt, r, "", "H2");
+    }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_fail;

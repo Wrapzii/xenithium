@@ -12,12 +12,18 @@ Dumps (golden_real.safetensors, the same names as scripts/qwen4-golden.py, promp
 .mlp_out, .out; final_mix, logits; greedy (the argmax ids).
 
 Usage: qwen4-real-golden.py CKPT_DIR OUT.safetensors ID [ID ...]
+
+QWEN4_FP32=1: the same forward in fp32 throughout (FP8 experts as code x scale in fp32, bf16 weights widened), the
+reference qwen4-ref measures both the engine's host forward and the bf16 run against (gate H2; as golden_fp32 for H1).
 """
 import json
 import os
 import sys
 
 import torch
+
+FP32 = os.environ.get("QWEN4_FP32") == "1"
+DT = torch.float32 if FP32 else torch.bfloat16
 from safetensors import safe_open
 from safetensors.torch import save_file
 
@@ -51,10 +57,10 @@ class Ck:
 
 
 def dequant_fp8(w, s, B=128):
-    """value = code x scale[row / B][col / B] (fp32), as bf16."""
+    """value = code x scale[row / B][col / B] (fp32), as the run's dtype."""
     out = w.to(torch.float32)
     rs = s.repeat_interleave(B, 0)[: out.shape[0]].repeat_interleave(B, 1)[:, : out.shape[1]]
-    return (out * rs).to(torch.bfloat16)
+    return (out * rs).to(DT)
 
 
 class TableEmbedding(torch.nn.Module):
@@ -63,7 +69,7 @@ class TableEmbedding(torch.nn.Module):
     def __init__(self, ck, prefix, parts, rows_per_shard):
         super().__init__()
         self.ck, self.prefix, self.parts, self.rps = ck, prefix, parts, rows_per_shard
-        self.scale = ck.get(prefix + "weight_scale").to(torch.bfloat16)
+        self.scale = ck.get(prefix + "weight_scale").to(DT)
         self.weight = torch.empty(0)
 
     def forward(self, ids):
@@ -72,7 +78,7 @@ class TableEmbedding(torch.nn.Module):
         for r in flat:
             s, o = divmod(r, self.rps)
             code = self.ck.row(f"{self.prefix}shard_{s}.weight", o)
-            rows.append(code.to(torch.bfloat16) * self.scale)
+            rows.append(code.to(DT) * self.scale)
         return torch.cat(rows, 0).reshape(*ids.shape, -1)
 
 
@@ -85,21 +91,23 @@ def load_module(mod, ck, prefix, cfg, skip=()):
         if name.endswith("experts.gate_up_proj") or name.endswith("experts.down_proj"):
             base = full[: -len("gate_up_proj")] if name.endswith("gate_up_proj") else full[: -len("down_proj")]
             E = cfg.num_experts
-            ws = []
+            t = torch.empty(tuple(p.shape), dtype=DT)  # filled in place (fp32 experts are 3.2 GB a layer)
             for e in range(E):
                 if name.endswith("gate_up_proj"):
                     g = dequant_fp8(ck.get(f"{base}{e}.gate_proj.weight"), ck.get(f"{base}{e}.gate_proj.weight_scale_inv"))
-                    u = dequant_fp8(ck.get(f"{base}{e}.up_proj.weight"), ck.get(f"{base}{e}.up_proj.weight_scale_inv"))
-                    ws.append(torch.cat([g, u], 0))
+                    t[e, : g.shape[0]] = g
+                    t[e, g.shape[0]:] = dequant_fp8(ck.get(f"{base}{e}.up_proj.weight"), ck.get(f"{base}{e}.up_proj.weight_scale_inv"))
                 else:
-                    ws.append(dequant_fp8(ck.get(f"{base}{e}.down_proj.weight"), ck.get(f"{base}{e}.down_proj.weight_scale_inv")))
-            t = torch.stack(ws, 0)
+                    t[e] = dequant_fp8(ck.get(f"{base}{e}.down_proj.weight"), ck.get(f"{base}{e}.down_proj.weight_scale_inv"))
         else:
             key = full if ck.has(full) else full  # names match the checkpoint
             t = ck.get(key)
         assert tuple(t.shape) == tuple(p.shape), (full, t.shape, p.shape)
         with torch.no_grad():
-            p.data = t.to(torch.bfloat16) if t.dtype != torch.bfloat16 and p.dtype == torch.bfloat16 else t
+            if FP32:
+                p.data = t.to(torch.float32)
+            else:
+                p.data = t.to(torch.bfloat16) if t.dtype != torch.bfloat16 and p.dtype == torch.bfloat16 else t
     for name, b in list(mod.named_buffers()):
         full = prefix + name
         if ck.has(full):
@@ -121,7 +129,7 @@ def main():
     T = len(ids)
     x = torch.tensor([ids])
     emb = ck.get(P + "embed_tokens.weight")
-    h = emb[x].to(torch.bfloat16)
+    h = emb[x].to(DT)
     del emb
     rot = qm.Qwen4MoeTextRotaryEmbedding(cfg)
     pos = torch.arange(T).view(1, 1, -1).expand(3, 1, -1)
@@ -134,7 +142,7 @@ def main():
         rec[k] = v.detach().clone()
 
     for l in range(cfg.num_hidden_layers):
-        torch.set_default_dtype(torch.bfloat16)
+        torch.set_default_dtype(DT)
         with torch.device("meta"):
             layer = qm.Qwen4MoeTextDecoderLayer(cfg, l)
         torch.set_default_dtype(torch.float32)
@@ -190,12 +198,12 @@ def main():
         put(f"L{l}.out", hs)
         print(f"layer {l} rms {hs.float().pow(2).mean().sqrt().item():.4f}", flush=True)
         del layer
-    mix = qm.Qwen4MoeTextGatedResidual(cfg, use_combine=False).to(torch.bfloat16)
+    mix = qm.Qwen4MoeTextGatedResidual(cfg, use_combine=False).to(DT)
     load_module(mix, ck, P + "hyper_connection_mixer.", cfg)
     fin = mix(hs)
     put("final_mix", fin)
     lm = ck.get("lm_head.weight")
-    logits = fin @ lm.T
+    logits = torch.cat([fin @ lm[i : i + 16384].T.to(DT) for i in range(0, lm.shape[0], 16384)], -1)  # no 4 GB fp32 copy
     put("logits", logits)
     rec["greedy"] = logits[0].argmax(-1)
     print("greedy", rec["greedy"].tolist())
