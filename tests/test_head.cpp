@@ -879,6 +879,13 @@ int main() {
     test_hc(dev, k::HcShape{4, 512, 80, 1e-6f}, 2, true, 40u);  // fused path with a k tail only (no full group)
     // 16 / 17: the one-launch up + mix threshold; 5 / 16 / 17 / 30: a step's rows by owner (hc_mixer_at: 1-8 rows a card)
     for (int m : {1, 5, 16, 17, 30, 37, 300, 700}) test_hc_rows(dev, real, m, 50u + m);
+    // Qwen4-35B-A3B: hidden 2048, low rank 256 (inject rows 256 + 4), the 256-per-item register norm
+    const k::HcShape qwen4{4, 2048, 256, 1e-6f};
+    for (int rows : {1, 3, 4}) {
+      test_hc(dev, qwen4, rows, false, 110u + rows);
+      test_hc(dev, qwen4, rows, true, 120u + rows);
+    }
+    for (int m : {1, 16, 17, 37, 300}) test_hc_rows(dev, qwen4, m, 150u + m);
     test_embed(dev);
     for (int rows : {1, 4, 8}) test_rms_norm(dev, 5120, rows, 60u + rows);
     test_rms_norm(dev, 256, 3, 70u);
