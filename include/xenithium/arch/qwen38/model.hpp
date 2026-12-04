@@ -579,8 +579,12 @@ class Model {
     std::vector<std::string> names;
     std::vector<std::vector<uint16_t>> data;
     std::vector<int> widths;
+    // async: each point a device copy in queue order (no host wait, the call's timing kept); trace_finish reads them
+    bool async = false;
+    std::vector<void *> dev;
   };
   void trace_prefill(PfTrace *t) { pf_trace_ = t; }
+  void trace_finish();  // an async trace's device copies into data (waits)
   // How a prefill call runs the drafter's pass 1. rows (the default with expert
   // TP): one many-row pass over the call's rows after the target's layers (pf_dense, hc_mixer_rows,
   // qsa_rows, moe_rows on the drafter's weights); the final mixer + lm_head + pick on the last slice
