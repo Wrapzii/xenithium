@@ -9,14 +9,18 @@ K int8 with an fp32 scale per token, V int4 rotated per 32-dim block (Hadamard-3
   the dequantised cache, and CPU transcripts of four production kernels with their operand layouts and index arithmetic:
   - qsa.cpp `attn<i8v4, 8, TPW>` at the decode tiling (TPW 1) and the prefill's (TPW 8);
   - qsa_pf.cpp (XEN_QSA_PF_XMX=1);
-  - qsa_pf2.cpp (XEN_QSA_PF_XMX=2);
+  - qsa_pf2.cpp (XEN_QSA_PF_XMX=2, and =3: P V on u8 x s4 DPAS);
+  - the tree-verify instances (`attn<..., TREE>` at the decode tiling: virtual positions, path rows by ancestor words);
   - merge_kv.
   - With no arguments it runs a synthetic suite at test_qsa's bound (int8-v4 / int8-v4h; gaussian, peaky, and q with
     a 64x outlier dim). `make` writes a fixture, `cpu` checks a fixture's golden and the CPU candidates, and
     `compare` checks a device output against the golden.
 - Fixtures `tests/data/xrv/qsa-g8-i8v4h-{prefill,decode}-synthetic` (kernel id `qsa.attention.g8`):
   - prefill: 16 rows at positions 2040..2055, crossing the 512-block budget (every block, then the selection);
-  - decode: 4 rows at 700.
+  - decode: 4 rows at 700;
+  - tree (`qsa-g8-i8v4h-tree-synthetic`, `make-tree`): an 8-row draft tree (parents 0,1,1,0,4,5,4) at 2049, where
+    the selection is active and always holds the block straddling the step's first position, so the path's row slots
+    are read through the ancestor words. Its float64 reference walks the path itself (rows.hpp's tree words restated).
   - The golden is the float64 reference rounded the way production rounds it.
   - Tolerance: scaled error <= 1/64 (test_qsa's) and bf16 mismatches <= 0.5 % (XRV's K8V4 bound). The SIMD paths
     measure 0.04-0.22 % here.
@@ -29,8 +33,7 @@ K int8 with an fp32 scale per token, V int4 rotated per 32-dim block (Hadamard-3
       XEN_QSA_PF_XMX=2 xenithium-xrv-qsa-attention-g8 --fixture tests/data/xrv/qsa-g8-i8v4h-prefill-synthetic --tiles 8 --output /tmp/o.u16le
       xenithium-xrv-qsa-pf-emu compare tests/data/xrv/qsa-g8-i8v4h-prefill-synthetic /tmp/o.u16le
 
-Not covered yet: k4v4 on the CPU, tree-verify rows (TREE, ancestor words), the KV split by tokens, MoE route / rows,
-GDN, the HC mixer and PLE.
+Not covered yet: k4v4 on the CPU, the KV split by tokens, MoE route / rows, GDN, the HC mixer and PLE.
 
 ## The XMX prefill kernel's failure: root cause
 
@@ -113,8 +116,19 @@ Form 2 is implemented, in `qsa_pf2.cpp` at 128 GRF:
 Remaining in form 2, about 85 % of its instructions per the model: the V int4 -> bf16 unpack and the VNNI shuffle,
 the same as the SIMD kernel's. That is the next lever, as the two P V rows above.
 
+Form 3 (XEN_QSA_PF_XMX=3, built) takes the integer P V row and skips the packed-unpack row: no widening at all.
+- V's int4 codes go to the DPAS as stored. An 8 x 8 nibble transpose (three delta swaps on 32-lane dwords) gives 8
+  tokens of one dim per dword, the s4 operand.
+- P' = P x the token's V scale is a 24-bit unsigned code per (head, 32-dim group, 32 tokens) against a power-of-two
+  S (floored at 2^-100). Its three bytes run on u8 x s4 DPAS: hi and mid chain in int32 (< 2^25), lo apart.
+- A 16-bit P code measured 1.2-3.8 % of outputs off the decode path's bf16 (CPU). 24 bits measure 0.05-0.22 %, as
+  close to float64 as form 2 or closer, and 0.024-0.031 % against the fixtures' goldens.
+- Estimate (not measured): ~50 ms of attention per 4,096-row chunk.
+- Risk: the u8 x s4 operand layout. B dword (k / 8) 16 + n holds 8 consecutive k, as qsa_pf.cpp's k4v4 scores assume.
+  That layout has only indirect GPU evidence; test_qsa and the replays at =3 settle it.
+
 What the GPU has to show (the window scripts):
-- test_qsa at XEN_QSA_PF_XMX=0 / 1 / 2;
+- test_qsa at XEN_QSA_PF_XMX=0 / 1 / 2 / 3;
 - XRV replays of both fixtures and two 2,048-row timing fixtures, at full selection and at chunk 0, each per form;
 - KL on kl.tok against rows 1, per form;
 - card 0's attention ms by stage on 32K tokens of public text, per form.
