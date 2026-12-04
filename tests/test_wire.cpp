@@ -5,8 +5,10 @@
 // widths pair_cols picks, including a halved one), several calls back to back alternating the parity with new data each
 // call: out == the host's bf16(p0 + p1) (fp32 wire) or bf16(bf16(p0) + bf16(p1)) (bf16 wire) on both cards, no timeout.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -753,6 +755,33 @@ int main() {
                                                                     (differ ? " (" + std::to_string(differ) + " words differ between the cards)" : "") +
                                                                     (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
     }
+  // The hop's cost (XEN_WIRE_TIMING=1; information, no check): pair_reduce of 1 / 4 / 8 rows x 2048 back to back on
+  // both cards (eager launches, parity alternating), against an empty launch back to back (the launch floor).
+  if (const char *tv = std::getenv("XEN_WIRE_TIMING"); tv && std::atoi(tv) == 1) {
+    constexpr int kN = 2000;
+    auto per_call_us = [&](auto &&launch) {
+      for (int c = 0; c < 2; ++c) f.compute(c).wait();
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kN; ++i) launch(i);
+      for (int c = 0; c < 2; ++c) f.compute(c).wait();
+      return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kN;
+    };
+    const double empty = per_call_us([&](int) {
+      for (int c = 0; c < 2; ++c) f.compute(c).single_task([] {});
+    });
+    std::printf("wire timing: an empty launch on both cards back to back: %.2f us per call\n", empty);
+    for (const bool b16 : {false, true})
+      for (const int rows : {1, 4, 8}) {
+        const double us = per_call_us([&](int i) {
+          for (int c = 0; c < 2; ++c) {
+            k::PairWire w{inbox[c], inbox[1 - c], err[c], 2800000000ull, b16};
+            k::pair_reduce(f.compute(c), rows, 2048, part[c], &w, (parity + i) & 1, out[c]);
+          }
+        });
+        parity ^= kN & 1;
+        std::printf("wire timing: pair_reduce %d x 2048, %s wire: %.2f us per call (%.2f over the empty launch)\n", rows, b16 ? "bf16" : "fp32", us, us - empty);
+      }
+  }
   if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_owner(loader);
   else std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
