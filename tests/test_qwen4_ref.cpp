@@ -660,6 +660,23 @@ Vec run_prompt(const Model &M, const Golden &G, const std::string &pn, bool teac
         std::printf("       %s%s L%d: %d / %d positions route like the golden, %d of the others at a bf16 router tie%s\n", tag.c_str(), pn.c_str(), l, same,
                     T, ties, same + ties == T ? "" : "  <-- NOT a tie");
       if (!wgot.empty()) cmp(tag + "moe route weights", wgot, wref);
+      if (G.tf) {  // the yardstick: transformers-bf16's weights at the positions where it routes like the reference
+        const auto tid = ints(G.tf->path, G.tf->t.at(gl + "route_ids"));
+        const Vec tw = floats(G.tf->path, G.tf->t.at(gl + "route_w"));
+        Vec a, b;
+        for (int t = 0; t < T; ++t) {
+          std::map<int, float> x, y;
+          for (int j = 0; j < c.topk; ++j) {
+            x[static_cast<int>(tid[static_cast<size_t>(t) * c.topk + j])] = tw[static_cast<size_t>(t) * c.topk + j];
+            y[static_cast<int>(gid[static_cast<size_t>(t) * c.topk + j])] = gw[static_cast<size_t>(t) * c.topk + j];
+          }
+          bool eq = x.size() == y.size();
+          for (auto &kv : x) eq = eq && y.count(kv.first);
+          if (eq)
+            for (auto &kv : x) a.push_back(kv.second), b.push_back(y[kv.first]);
+        }
+        if (!a.empty()) g_tf[tag + "moe route weights"].add(a.data(), b.data(), a.size());
+      }
       cmpk(tag + "moe router logits", Vec(mo.logits.begin(), mo.logits.end()), gl + "router_logits");
     }
     Vec mout(mo.out.begin(), mo.out.end());

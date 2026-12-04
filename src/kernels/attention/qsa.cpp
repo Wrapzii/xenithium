@@ -1615,6 +1615,23 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
   return e;
 }
 
+// Debug (race bisect): XEN_DBG_SYNC=a,b drains the queue at those named points.
+inline void dbg_sync(sycl::queue &q, const char *name) {
+  static const std::string pts = [] {
+    const char *e = std::getenv("XEN_DBG_SYNC");
+    return e ? "," + std::string(e) + "," : std::string();
+  }();
+  if (pts.empty() || pts.find("," + std::string(name) + ",") == std::string::npos) return;
+  static const int skip = std::getenv("XEN_DBG_SYNC_SKIP") ? std::atoi(std::getenv("XEN_DBG_SYNC_SKIP")) : 0;  // first N hits pass
+  static const int limit = std::getenv("XEN_DBG_SYNC_N") ? std::atoi(std::getenv("XEN_DBG_SYNC_N")) : 1 << 30;  // then N hits sync
+  static const bool barrier = std::getenv("XEN_DBG_SYNC_BARRIER") != nullptr;  // a device barrier instead of a host wait
+  static int hits = 0;
+  const int h = hits++;
+  if (h < skip || h >= skip + limit) return;
+  if (barrier) q.ext_oneapi_submit_barrier();
+  else q.wait();
+}
+
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
                    int wire_parity, bf16 *out, std::optional<int64_t> bound) {
@@ -1643,6 +1660,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     return ev;
   };
   traced(QsaStage::projections, e.idx);
+  dbg_sync(q, "qsa.proj");
   // prep over the chunk: every row's K / V / compressed keys are in the cache before any row reads
   QsaScratch v = sc;
   v.y = rs.y;
@@ -1654,7 +1672,9 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const int rec_stride = word_stride >= kSegRec ? word_stride : 0;
   const SegW all{words, rec_stride, 0};
   e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m));
+  dbg_sync(q, "qsa.prep");
   traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
+  dbg_sync(q, "qsa.ring");
   // the batch's scratch: its rows of the per-row buffers, the shared per-batch ones
   auto batch_of = [&](int b) {
     QsaScratch u = v;
@@ -1703,10 +1723,12 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     if (whole) continue;
     const QsaScratch u = batch_of(b);
     e.attn = traced(QsaStage::attention, attn_kv(q, s, rows, c, pos, u, tpw));
+    dbg_sync(q, "qsa.attn");
     if (split)  // the batch's states to the partner / pend
       e.merge = traced(QsaStage::attention, merge_send(q, s, rows, pos, u.part, u.sel_n, rs.pend, rs.pair, rs.pair_parity, b));
     else
       e.merge = traced(QsaStage::attention, merge_kv(q, s, rows, w.qkv.n, pos, u, tpw));
+    dbg_sync(q, "qsa.merge");
   }
   if (whole) {
     QsaScratch u = batch_of(0);  // the call's rows of q / sel / sel_n
@@ -1731,7 +1753,9 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   } else {
     e.o = traced(QsaStage::out, pf_dense(q, m, w.o, rs.attn, s.o_k(), PfOut{rs.partial, nullptr, s.hidden}, rs.a8.on()));
   }
+  dbg_sync(q, "qsa.o");
   if (!wire || !wire->split) e.reduce = traced(QsaStage::out, pair_reduce_rows(q, m, s.hidden, rs.partial, wire, wire_parity, out));
+  dbg_sync(q, "qsa.reduce");
   return e;
 }
 

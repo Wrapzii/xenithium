@@ -226,6 +226,12 @@ are unchanged, and their test cases run next to the Qwen4 ones in the same binar
 - **H2** (`XEN_QWEN4_REAL=golden.safetensors XEN_QWEN4_CKPT=DIR`)
   - The reference comes from `scripts/qwen4-real-golden.py`, which streams transformers over the real FP8 checkpoint
     one layer at a time. Experts are dequantised on the host, and table rows are gathered from the shards.
+  - `QWEN4_FP32=1` writes the fp32 forward (`golden_fp32.safetensors`), the reference; the bf16 run is the yardstick,
+    as in H1. Prompt: "The capital of France is Paris. The capital of Germany is" (12 tokens).
+  - Result: every module of the engine's host forward is 25-60x closer to the fp32 forward than transformers' bf16 run.
+    Normwise: gdn 4.2e-3 vs 0.11, qsa 6.1e-3 vs 0.081, moe 4.8e-3 vs 0.14, logits 1.7e-3 vs 0.094.
+  - Routes (40 / 40) and selected blocks (10 / 10) are identical. Greedy ids match the fp32 forward on all 12 positions;
+    the last one is " Berlin". Transformers-bf16 misses one: " France" for " Germany" at position 9.
 - **W1** (`xenithium-probe w1 --model DIR [--dense-bytes 1|2]`)
   - Every tensor of the dense plan, plus the MTP layer's, is checked on both cards against the file. Raw and host
     slices must be byte-equal. int8 / bf16 matrices are run through the card's GEMM against a double reference of the

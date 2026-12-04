@@ -482,7 +482,31 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       };
       if (R == 0) {  // prefill: the whole chunk, the head on every 4-row slice
         const auto ts = std::chrono::steady_clock::now();
+        q38::Model::PfTrace tr;
+        const bool trace = !g_pf_trace_out.empty() && si == 0 && ci == 0;
+        if (trace) {
+          tr.rows = len;
+          for (size_t a = 0; a < g_pf_trace_points.size();) {
+            const size_t e = std::min(g_pf_trace_points.find(',', a), g_pf_trace_points.size());
+            tr.points.push_back(g_pf_trace_points.substr(a, e - a));
+            a = e + 1;
+          }
+          m.trace_prefill(&tr);
+        }
         m.prefill(tok.data(), len, score);
+        if (trace) {
+          m.trace_prefill(nullptr);
+          std::FILE *f = std::fopen(g_pf_trace_out.c_str(), "wb");
+          bool ok = f && std::fwrite("XPT1", 1, 4, f) == 4;
+          for (size_t i = 0; i < tr.names.size() && ok; ++i) {
+            const uint32_t hd[3] = {static_cast<uint32_t>(tr.names[i].size()), 0, 0};
+            const uint32_t wr[2] = {static_cast<uint32_t>(tr.widths[i]), static_cast<uint32_t>(tr.data[i].size() / std::max(1, tr.widths[i]))};
+            ok = std::fwrite(hd, 4, 1, f) == 1 && std::fwrite(tr.names[i].data(), 1, tr.names[i].size(), f) == tr.names[i].size() &&
+                 std::fwrite(wr, 4, 2, f) == 2 && std::fwrite(tr.data[i].data(), 2, tr.data[i].size(), f) == tr.data[i].size();
+          }
+          ok = f && std::fclose(f) == 0 && ok;
+          check(ok, "prefill trace: " + std::to_string(tr.names.size()) + " points -> " + g_pf_trace_out);
+        }
         step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
       } else {
         for (int p0 = 0; p0 < len; p0 += R) {
