@@ -4,14 +4,16 @@
 //
 // One work-item owns a (row, kv head, tile group) and a quarter of the dims of its o: it walks the group's tokens 16 at
 // a time with an online softmax, so nothing goes through SLM and there is no barrier.
-//  - scores: q quantised to int8 per (head, 32-dim group) once per item; per group one DPAS, s8 x s8 (int8 K) or s4 x s8
+//  - scores: q as a 16-bit code per (head, 32-dim group) once per item, two int8 halves (below); per group two chained
+//    DPAS (hi, then lo on the shifted sums), s8 x s8 (int8 K) or s4 x s8
 //    (k4v4), B = the 16 tokens' K codes as they lie in the cache (a dword = 4 or 8 dims of a token, no widening), int32
-//    sums scaled by the token's K scale (of the group) and q's scale; the four items of a work-group compute the same scores (cheap: 8 DPAS
-//    per 16 tokens), each keeps the softmax state of every head;
+//    sums scaled by the token's K scale (of the group) and q's scale; the four items of a work-group compute the same scores (16
+//    DPAS per 16 tokens), each keeps the softmax state of every head;
 //  - P V: P (fp32, the token's V scale of the 32-dim group folded in) as bf16 hi + lo parts, V's int4 codes widened
 //    exactly to bf16 for the item's 64 dims (four 16-dim DPAS tiles).
 // The partials match attn<KV, 8, kQsaPfTiles>'s layout and meaning (o unnormalised, max, sum per q head): merge_kv
-// folds them as before. Bits differ from the SIMD kernel (q in int8): gated by the KL of the prompt rows.
+// folds them as before. Bits differ from the SIMD kernel (q's 16-bit code vs bf16 q, scores within ~6e-5 of float64):
+// test_qsa's 8-tile bound, then the KL of the prompt rows.
 #include "attention/qsa_pf.hpp"
 
 #include <cmath>
@@ -87,9 +89,14 @@ sycl::event attn_pf(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c
         if (t_lo >= ntok) return;  // (merge_kv reads the partials of the row's tiles only)
         const int t_hi = ntok < t_lo + kTPW * kQsaTile ? ntok : t_lo + kTPW * kQsaTile;
 
-        // ---- q in int8 per (head, 32-dim group): A operands [group][head][32] and the scales ----
-        esimd::simd<uint8_t, kNGrp * kG * kGrp> qa;
-        esimd::simd<float, kG * kNGrp> qs;  // [head][group]: q's scale x 1 / sqrt(256)
+        // ---- q as a 16-bit code per (head, 32-dim group), split into two int8 A operands [group][head][32] ----
+        // One int8 code per element (am / 127 steps) moved the scores by up to ~3e-2 and the o_proj input by 4-5 % of
+        // its rms (test_qsa's group-8 failures; tools/xrv/qsa_pf_emu.cpp reproduces them on the CPU). Instead q (256 / s)
+        // rounds to q16 = 256 hi + lo (hi in [-127, 127], lo in [-128, 127]), s = the smallest power of two >= am / 127
+        // (so 256 / s and the scale products are exact and q's elements down to ~am / 128 are represented exactly), and
+        // the two DPAS chain in int32: (hi . k) << 8 + lo . k, exact (|sum| < 2^28).
+        esimd::simd<uint8_t, kNGrp * kG * kGrp> qa, ql;
+        esimd::simd<float, kG * kNGrp> qs;  // [head][group]: s / 256 x 1 / sqrt(256)
 #pragma unroll
         for (int h = 0; h < kG; ++h) {
           esimd::simd<float, kD> qf = esimd::block_load<bf16, kD>(qrows + (static_cast<size_t>(r) * aq + kvh * kG + h) * kD);
@@ -97,11 +104,15 @@ sycl::event attn_pf(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c
           for (int g = 0; g < kNGrp; ++g) {
             const esimd::simd<float, kGrp> v = qf.template select<kGrp, 1>(g * kGrp).read();
             const float am = esimd::hmax<float>(esimd::abs<float>(v));
-            const float s = am > 0.f ? am / 127.f : 1.f;
-            const esimd::simd<int32_t, kGrp> qi = esimd::rnde<float>(v * (1.f / s));
-            esimd::simd<int8_t, kGrp> q8 = qi;
-            qa.template select<kGrp, 1>((g * kG + h) * kGrp) = q8.template bit_cast_view<uint8_t>();
-            qs[h * kNGrp + g] = s * (1.f / 16.f);
+            const float s0 = am > 1e-30f ? am / 127.f : 1.f;  // (tinier groups: every code 0)
+            const float s = sycl::bit_cast<float>((sycl::bit_cast<uint32_t>(s0) + 0x007FFFFFu) & 0x7F800000u);
+            const esimd::simd<int32_t, kGrp> q16 = esimd::rnde<float>(v * (256.f / s));
+            const esimd::simd<int32_t, kGrp> hi = (q16 + 128) >> 8;
+            const esimd::simd<int32_t, kGrp> lo = q16 - (hi << 8);
+            esimd::simd<int8_t, kGrp> h8 = hi, l8 = lo;
+            qa.template select<kGrp, 1>((g * kG + h) * kGrp) = h8.template bit_cast_view<uint8_t>();
+            ql.template select<kGrp, 1>((g * kG + h) * kGrp) = l8.template bit_cast_view<uint8_t>();
+            qs[h * kNGrp + g] = s * (1.f / 4096.f);
           }
         }
 
@@ -154,15 +165,19 @@ sycl::event attn_pf(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c
             esimd::simd<uint32_t, kGDw * 16> bd;
 #pragma unroll
             for (int q4 = 0; q4 < kGDw; ++q4) bd.template select<16, 1>(q4 * 16) = kt.template select<16, kKDw>(g * kGDw + q4);
-            esimd::simd<uint8_t, 256> a = qa.template select<256, 1>(g * 256);
+            esimd::simd<uint8_t, 256> a = qa.template select<256, 1>(g * 256), al8 = ql.template select<256, 1>(g * 256);
             esimd::simd<int32_t, 128> acc(0);
             if constexpr (K4) {
               esimd::simd<uint8_t, 256> b = bd.template bit_cast_view<uint8_t>();
               acc = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 128, 256, 256>(acc, b, a);
+              acc = acc << 8;
+              acc = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 128, 256, 256>(acc, b, al8);
             } else {
               esimd::simd<int8_t, 512> b = bd.template bit_cast_view<int8_t>();
-              esimd::simd<int8_t, 256> as = a.template bit_cast_view<int8_t>();
+              esimd::simd<int8_t, 256> as = a.template bit_cast_view<int8_t>(), ls = al8.template bit_cast_view<int8_t>();
               acc = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(acc, b, as);
+              acc = acc << 8;
+              acc = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(acc, b, ls);
             }
             esimd::simd<float, 16> kg;
             if constexpr (K4) kg = scale_of(ksd.template select<16, 1>((g / 2) * 16), g);
