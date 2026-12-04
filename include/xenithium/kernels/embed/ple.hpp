@@ -99,12 +99,16 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
 // ring entries the chunk's first rows still read), the conv reading the chunk buffer or (before pos0)
 // the ring, then the chunk's last 16 positions go into the ring for the next steps.
 struct PleRowsScratch {
-  ple_bf16 *emb = nullptr;    // [rows_max][E] (device)
-  float *kv = nullptr;        // [rows_max][kv.n]
+  ple_bf16 *emb = nullptr;    // [sub rows][E] (device)
+  float *kv = nullptr;        // [sub rows][kv.n]
   ple_bf16 *gated = nullptr;  // [rows_max][S*H]
   ple_bf16 *x = nullptr;      // [rows_max][S*H] conv inputs
   PfA8 a8;                    // set = the kv GEMM runs W8A8 (pf_dense.hpp)
+  // emb and kv hold this many rows (0 = rows_max): the gate runs the rows in slices of it (the kv GEMM's rows do not
+  // depend on the call, the gate's are its own: the same bits). kPleRowsSub at a 4,096-row chunk: 0.13 GiB less a card.
+  int sub_rows = 0;
 };
+inline constexpr int kPleRowsSub = 1024;
 // rec: null (st.ring is the sequence's ring), or the call's first slice record on the device (rows.hpp): the kernels
 // then read the position (kSegPos, instead of pos0) and the slot (kSegSlot: its ring, st.slot_elems apart from st.ring)
 // from it, so one recorded launch serves every position and slot. The same bits.

@@ -554,8 +554,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       {
         const auto &psh = ps_.shape;
         auto &pr = K.pf.ple;
-        pr.emb = static_cast<bf16 *>(dev(rows * psh.emb * 2));
-        pr.kv = static_cast<float *>(dev(rows * static_cast<size_t>(ps_.w[c].kv.n) * 4));
+        const size_t sub = std::min<size_t>(rows, k::kPleRowsSub);  // the gate's slices (0.13 GiB less at 4,096 rows)
+        pr.sub_rows = static_cast<int>(sub);
+        pr.emb = static_cast<bf16 *>(dev(sub * psh.emb * 2));
+        pr.kv = static_cast<float *>(dev(sub * static_cast<size_t>(ps_.w[c].kv.n) * 4));
         pr.gated = static_cast<bf16 *>(dev(rows * psh.width() * 2));
         pr.x = static_cast<bf16 *>(dev(rows * psh.width() * 2));
       }

@@ -1,5 +1,6 @@
 #include "xenithium/kernels/embed/ple.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -200,18 +201,38 @@ PleEvents ple_decode(sycl::queue &q, const PleShape &s, int rows, const ple_bf16
   return ev;
 }
 
+namespace {
+void ple_rows_gate_slice(sycl::queue &q, const PleShape &s, int lo, int m, int base, const ple_bf16 *emb_host, const PleWeights &w, const PleRowsScratch &sc,
+                         const ple_bf16 *res, PleEvents &ev);
+}  // namespace
+
 PleEvents ple_rows_gate(sycl::queue &q, const PleShape &s, int lo, int hi, const ple_bf16 *emb_host, const PleWeights &w, const PleRowsScratch &sc,
                         const ple_bf16 *res) {
-  const int S = s.streams, H = s.hidden, C = s.width(), KV = s.kv_n();
-  const int gate_n = gate_items(H), m = hi - lo;
+  const int KV = s.kv_n();
+  const int gate_n = gate_items(s.hidden), m = hi - lo;
   if (lo < 0 || m < 1 || !gate_n) throw std::invalid_argument("ple_rows_gate: rows / hidden");
   if (!w.kv.valid() || w.kv.n < KV || w.kv.k != s.emb) throw std::invalid_argument("ple_rows_gate: kv weights do not match the shape");
   PleEvents ev;
-  const size_t emb_at = static_cast<size_t>(lo) * s.emb;
-  ev.up = q.memcpy(sc.emb + emb_at, emb_host + emb_at, static_cast<size_t>(m) * s.emb * sizeof(ple_bf16));
+  // without sub_rows emb and kv sit at the chunk's rows; with it, at the slice's (sc.sub_rows rows from s0)
+  const int sub = sc.sub_rows > 0 ? sc.sub_rows : hi;
+  for (int s0 = lo; s0 < hi; s0 += sub) {
+    const int s1 = std::min(hi, s0 + sub), sm = s1 - s0, base = sc.sub_rows > 0 ? s0 : 0;
+    ple_rows_gate_slice(q, s, s0, sm, base, emb_host, w, sc, res, ev);
+  }
+  return ev;
+}
+
+namespace {
+// The rows [lo, lo + m) of ple_rows_gate, emb and kv at row - base.
+void ple_rows_gate_slice(sycl::queue &q, const PleShape &s, int lo, int m, int base, const ple_bf16 *emb_host, const PleWeights &w, const PleRowsScratch &sc,
+                         const ple_bf16 *res, PleEvents &ev) {
+  const int S = s.streams, H = s.hidden, C = s.width();
+  const int gate_n = gate_items(H);
+  ple_bf16 *emb_dev = sc.emb + static_cast<size_t>(lo - base) * s.emb;
+  ev.up = q.memcpy(emb_dev, emb_host + static_cast<size_t>(lo) * s.emb, static_cast<size_t>(m) * s.emb * sizeof(ple_bf16));
   const int kv_ld = w.kv.n;
   // a W8A8 row's result does not depend on the call around it (pf_dense.hpp), nor a W8A16 one's: the rows' bits as one call
-  ev.kv = pf_dense(q, m, w.kv, sc.emb + emb_at, s.emb, PfOut{sc.kv + static_cast<size_t>(lo) * kv_ld, nullptr, w.kv.n}, sc.a8.on());
+  ev.kv = pf_dense(q, m, w.kv, emb_dev, s.emb, PfOut{sc.kv + static_cast<size_t>(lo - base) * kv_ld, nullptr, w.kv.n}, sc.a8.on());
   const float eps = s.eps, inv_sqrt_h = 1.f / sycl::sqrt(static_cast<float>(H));
   const ple_bf16 *nk = w.nk, *nq = w.nq, *ncw = w.ncw;
   const float *kv = sc.kv;
@@ -221,8 +242,8 @@ PleEvents ple_rows_gate(sycl::queue &q, const PleShape &s, int lo, int hi, const
       sycl::nd_range<1>(static_cast<size_t>(m) * S * gate_n, gate_n), [=](sycl::nd_item<1> it) {
         const int g = static_cast<int>(it.get_group(0)), row = lo + g / S, st_ = g % S, lid = static_cast<int>(it.get_local_id(0));
         const int per = H / gate_n;
-        const float *krow = kv + static_cast<size_t>(row) * kv_ld + static_cast<size_t>(st_) * H;
-        const float *vrow = kv + static_cast<size_t>(row) * kv_ld + C;
+        const float *krow = kv + static_cast<size_t>(row - base) * kv_ld + static_cast<size_t>(st_) * H;
+        const float *vrow = kv + static_cast<size_t>(row - base) * kv_ld + C;
         const ple_bf16 *qrow = res + static_cast<size_t>(row) * C + static_cast<size_t>(st_) * H;
         float kk[kGateMaxPer], qq[kGateMaxPer];
         float sk = 0.f, sq = 0.f;
@@ -271,8 +292,8 @@ PleEvents ple_rows_gate(sycl::queue &q, const PleShape &s, int lo, int hi, const
             xrow[i] = ple_bf16(gv[j] * rg * (1.f + static_cast<float>(ncw[st_ * H + i])));
           }
       });
-  return ev;
 }
+}  // namespace
 
 PleEvents ple_rows_conv(sycl::queue &q, const PleShape &s, int lo, int hi, int m, int64_t pos0, const PleWeights &w, const PleState &st,
                         const PleRowsScratch &sc, ple_bf16 *res, bool ring_tail, const int32_t *rec) {
