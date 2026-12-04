@@ -40,7 +40,7 @@
 //   tokens do not depend on its batch-mates), --moe-cpu-min-rows N [1] (> 1 makes them depend on the batch again),
 //   --moe-cpu-timeout-ms MS [500] (a card's wait per layer; on a timeout it computes them itself and the path goes off)
 // --reserve GIB [0.25] --graphs 0|1 [1] --prefill-chunk N [0 = the arch's: qwen38 4,096, qwen35 2,048] --threads N [16]
-// --mtp DIR [none] the MTP drafter checkpoint (runtime/mtp-int4-g32): speculative steps, MTP-3 for one decoding
+// --mtp DIR|self [none] the MTP drafter checkpoint (runtime/mtp-int4-g32; self = the model's own mtp.* tensors, Qwen4): speculative steps, MTP-3 for one decoding
 //   request and MTP-1 each for two, plain rows for three or four; --mtp-depth N [3] its depth for one sequence, 1..3
 // --prefill-stall-ms MS [100] while requests decode, size each prefill call to take about this long (0 = full
 //   --prefill-chunk calls) --sample-threads N [4]
