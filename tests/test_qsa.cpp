@@ -26,6 +26,7 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/attention/vrot.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace {
@@ -38,7 +39,14 @@ void expect(bool ok, const std::string &what) {
   if (!ok) ++g_failures;
 }
 float bfr(float v) { return k::bf16_value(k::bf16_bits(v)); }
-const char *kv_name(k::QsaKv kv) { return kv == k::QsaKv::i8 ? "int8" : kv == k::QsaKv::i8v4 ? "int8-v4" : "bf16"; }
+const char *kv_name(k::QsaKv kv) {
+  switch (kv) {
+    case k::QsaKv::i8: return "int8";
+    case k::QsaKv::i8v4: return "int8-v4";
+    case k::QsaKv::i8v4h: return "int8-v4h";
+    default: return "bf16";
+  }
+}
 
 // bf16 steps between a device value and bf16(ref): |dev - r| over r's bf16 spacing (2^(e - 8) for |r| in [2^(e-1), 2^e))
 double bf16_steps(float dev, double ref) {
@@ -435,6 +443,7 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
   const auto &s = d.s;
   const int H = s.hidden, hq = s.hq(), hkv = s.hkv(), D = 256, ldy = d.w.qkv.n, ldi = d.w.idx.n;
   const bool i8 = k::qsa_kv_scaled(s.kv), v4 = k::qsa_kv_v4(s.kv);  // int8 K (and V, or int4 V)
+  const bool vrot = k::qsa_kv_vrot(s.kv);  // int8-v4h: V stored rotated (vrot_ref), the references rotate the same way
   std::vector<std::vector<float>> raw(kCap, std::vector<float>(128));  // latest raw index key per position
   const auto rope = k::qsa_rope_table(kCap, 64, 1e7, k::QsaYarn{});
   std::vector<float> qnw(m.qn), knw(m.kn), iqw(m.iqn), ikw(m.ikn);
@@ -508,7 +517,9 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
           for (int j = 0; j < D; ++j) kref[j] = static_cast<float>(cd[j]) * sc;
           if (v4) {
             uint16_t gs[k::kQsaV4Scales];
-            k::qsa_ref_v4(vv.data(), cd.data(), gs);
+            std::vector<float> vr(vv);
+            if (vrot) k::vrot_ref(vr.data(), D);  // int8-v4h: the codes of the rotated row (stored as such)
+            k::qsa_ref_v4(vr.data(), cd.data(), gs);
             for (int j = 0; j < D; ++j) vref[j] = static_cast<float>(cd[j]) * k::bf16_value(gs[j / k::kQsaV4Group]);
           } else {
             k::qsa_ref_i8(vv.data(), D, cd.data(), &sc);
@@ -556,6 +567,8 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
             K[t2 * D + j] = kv_val(kpool, kspool, slot_of(toks[t2], kh), j);
             V[t2 * D + j] = v_val(slot_of(toks[t2], kh), j);
           }
+        if (vrot)  // int8-v4h: the stored rows back in the original basis (H32 / sqrt 32 is its own inverse)
+          for (size_t t2 = 0; t2 < toks.size(); ++t2) k::vrot_ref(V.data() + t2 * D, D);
         for (int hh = 0; hh < s.grp(); ++hh) {
           const int h = kh * s.grp() + hh;
           std::vector<double> oo(D);
@@ -2004,6 +2017,20 @@ int main() {
       const Model m6 = make_model(2560, 21, 12), im6 = make_int_model(2560, 23, 12);
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m6, kv, "group 6 (h 2560, 12 q / 2 kv heads)");
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im6, kv, 2000, 300, "group 6, integer data,");
+    }
+    // int8-v4h: V rotated per 32-dim block (Flash-Next's group 12 and Qwen4's 8): stored codes == the host's codes of the
+    // rotated row, attention vs the reference over the stored rows rotated back; rows == decode, trees == chains
+    if (section("v4h")) {
+      const k::QsaKv kv = k::QsaKv::i8v4h;
+      const Model m8 = make_model(2048, 31, 16), im8 = make_int_model(2048, 33, 16), im12 = make_int_model(2560, 23);
+      test_decode(f, model, kv, "model dims (h 2560, 24 q / 2 kv heads)");
+      test_decode(f, m8, kv, "group 8 (h 2048, 16 q / 2 kv heads)");
+      test_segments(f, m8, kv, "group 8, int8-v4h KV:");
+      test_every(f, m8, kv, "group 8");
+      test_trees(f, 1, m8, kv, {1500, 9000}, "group 8 trees");
+      test_rows(f, im12, kv, 2000, 300, "integer data,");
+      test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
+      if (f.size() > 1) test_cards(f, m8, kv, "group 8, int8-v4h KV");
     }
     // Qwen4-35B-A3B's group: 16 q / 2 kv heads = 8 q heads per kv head, one 8-row DPAS call (one card: 2 kv heads x 8; two
     // cards: one kv head and its 8 q heads each)
