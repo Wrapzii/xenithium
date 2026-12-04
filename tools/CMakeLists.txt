@@ -80,3 +80,7 @@ xenithium_tool(xenithium-probe
           probe/prefix.cpp probe/qwen35.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp
           probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)
+
+# XRV (docs/XRV-QWEN4.md): the group-8 QSA attention's CPU emulation / fixtures (host only) and its XPU replay adapter.
+xenithium_tool(xenithium-xrv-qsa-pf-emu HOST SOURCES xrv/qsa_pf_emu.cpp)
+xenithium_tool(xenithium-xrv-qsa-attention-g8 SOURCES xrv/qsa_attention_g8_xpu.cpp LIBS xenithium_kernels)

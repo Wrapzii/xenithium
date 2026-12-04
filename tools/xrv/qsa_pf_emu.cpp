@@ -15,6 +15,7 @@
 //
 // Build: any C++17 compiler (g++ -O2 -std=c++17, cl /O2 /std:c++17 /EHsc). No device, no model.
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -906,9 +907,278 @@ void localise(const Data &d, const Out &dev, const Ref &R, const char *tag) {
 
 const char *kv_name(Kv kv) { return kv == Kv::i8v4 ? "int8-v4" : "int8-v4h"; }
 
+// ================= XRV fixtures (qsa.attention.g8): make / cpu / compare =================
+// A fixture is a directory of little-endian tensors and manifest.json (XRV schema v2's fields; kernel
+// qsa.attention.g8): one card's kv head at TP2 (8 q heads), rows at consecutive positions of one slot, the selection, the
+// cache in its int8-v4 / int8-v4h layout, and expected_output: the float64 reference's o / l rounded as production does
+// (bf16 o / l, the bf16 sigmoid of the bf16 gate, their bf16 product), the o_proj input.
+
+struct Sha256 {
+  uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  uint64_t len = 0;
+  uint8_t buf[64];
+  size_t nb = 0;
+  static uint32_t ror(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+  void block(const uint8_t *p) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu,
+        0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau,
+        0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u,
+        0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu,
+        0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) w[i] = (uint32_t(p[4 * i]) << 24) | (uint32_t(p[4 * i + 1]) << 16) | (uint32_t(p[4 * i + 2]) << 8) | p[4 * i + 3];
+    for (int i = 16; i < 64; ++i) {
+      const uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3), s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t t1 = hh + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
+      const uint32_t t2 = (ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+      hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  void add(const void *data, size_t n) {
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    len += n;
+    while (n--) {
+      buf[nb++] = *p++;
+      if (nb == 64) { block(buf); nb = 0; }
+    }
+  }
+  std::string hex() {
+    const uint64_t bits = len * 8;
+    const uint8_t one = 0x80, zero = 0;
+    add(&one, 1);
+    while (nb != 56) add(&zero, 1);
+    uint8_t lb[8];
+    for (int i = 0; i < 8; ++i) lb[i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
+    add(lb, 8);
+    char s[65];
+    for (int i = 0; i < 8; ++i) std::snprintf(s + 8 * i, 9, "%08x", h[i]);
+    return s;
+  }
+};
+
+std::vector<uint8_t> read_file(const std::string &p) {
+  std::vector<uint8_t> v;
+  FILE *f = std::fopen(p.c_str(), "rb");
+  if (!f) return v;
+  std::fseek(f, 0, SEEK_END);
+  const long n = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  v.resize(n > 0 ? static_cast<size_t>(n) : 0);
+  if (n > 0 && std::fread(v.data(), 1, v.size(), f) != v.size()) v.clear();
+  std::fclose(f);
+  return v;
+}
+bool write_file(const std::string &p, const void *data, size_t n) {
+  FILE *f = std::fopen(p.c_str(), "wb");
+  if (!f) return false;
+  const bool ok = std::fwrite(data, 1, n, f) == n;
+  return std::fclose(f) == 0 && ok;
+}
+template <typename T>
+std::vector<T> as_vec(const std::vector<uint8_t> &b) {
+  std::vector<T> v(b.size() / sizeof(T));
+  if (!v.empty()) std::memcpy(v.data(), b.data(), v.size() * sizeof(T));
+  return v;
+}
+
+// the golden: production's rounding of the float64 o / l (merge_kv: bf16(o / l) x bf16(sigmoid(bf16 gate)), bf16)
+std::vector<uint16_t> golden(const Data &d, const Ref &R) {
+  std::vector<uint16_t> g(R.o.size());
+  for (size_t i = 0; i < g.size(); ++i) {
+    const double gt = bf16_val(d.gate[i]);
+    const float sg = bfr(static_cast<float>(1.0 / (1.0 + std::exp(-gt))));
+    g[i] = bf16_bits(bfr(static_cast<float>(R.o[i])) * sg);
+  }
+  return g;
+}
+// output bits against the golden's: scaled error per (row, head) rms, bitwise mismatches
+struct GoldCmp {
+  double scaled = 0;
+  size_t mism = 0, n = 0;
+  int wr = -1, wh = -1, wd = -1;
+  void run(const std::vector<uint16_t> &dev, const std::vector<uint16_t> &gold) {
+    const size_t rows_heads = gold.size() / kD;
+    for (size_t rh = 0; rh < rows_heads; ++rh) {
+      double ss = 0;
+      for (int j = 0; j < kD; ++j) ss += double(bf16_val(gold[rh * kD + j])) * bf16_val(gold[rh * kD + j]);
+      const double rms = std::sqrt(ss / kD);
+      for (int j = 0; j < kD; ++j) {
+        const size_t i = rh * kD + j;
+        ++n;
+        mism += dev[i] != gold[i];
+        const double e = bf16_val(gold[i]), a = bf16_val(dev[i]);
+        const double se = std::isfinite(a) ? std::fabs(a - e) / std::max({std::fabs(e), rms, 1e-30}) : INFINITY;
+        if (!(se <= scaled)) { scaled = se; wr = static_cast<int>(rh / kG); wh = static_cast<int>(rh % kG); wd = j; }
+      }
+    }
+  }
+};
+// the fixtures' tolerance: test_qsa's scaled bound and XRV's K8V4 mismatch bound (0.5 %; the SIMD paths measure <= 0.22 % on
+// the committed fixtures, printed by `cpu`)
+constexpr double kTolScaled = 1.0 / 64, kTolMismatch = 0.005;
+
+struct TensorDesc { const char *name, *file, *dtype; std::vector<int> shape; const void *data; size_t bytes; };
+
+int make_fixture(const std::string &dir, const std::string &id, const Case &c, const char *dist_name) {
+  const Data d = make_data(c);
+  const Ref R = reference(d);
+  const std::vector<uint16_t> gold = golden(d, R);
+  const int M = d.M, P = d.P;
+  std::vector<TensorDesc> ts = {
+      {"query", "query.u16le", "uint16", {M, kG, kD}, d.q.data(), d.q.size() * 2},
+      {"gate", "gate.u16le", "uint16", {M, kG, kD}, d.gate.data(), d.gate.size() * 2},
+      {"positions", "positions.i32le", "int32", {M}, d.pos.data(), d.pos.size() * 4},
+      {"page_table", "page_table.i32le", "int32", {P}, d.pages.data(), d.pages.size() * 4},
+      {"keys", "keys.i8", "int8", {P, 1, kPage, kD}, d.k.data(), d.k.size()},
+      {"key_scales", "key_scales.f32le", "float32", {P, 1, kPage}, d.ks.data(), d.ks.size() * 4},
+      {"values", "values.u8", "uint8", {P, 1, kPage, kD / 2}, d.v.data(), d.v.size()},
+      {"value_scales", "value_scales.u16le", "uint16", {P, 1, kPage, kNGrp}, d.vs.data(), d.vs.size() * 2},
+      {"selected_ids", "selected_ids.i32le", "int32", {M, kTopBlocks}, d.sel.data(), d.sel.size() * 4},
+      {"selected_counts", "selected_counts.i32le", "int32", {M}, d.sel_n.data(), d.sel_n.size() * 4},
+      {"expected_output", "expected_output.u16le", "uint16", {M, kG, kD}, gold.data(), gold.size() * 2}};
+  std::string tj;
+  for (size_t i = 0; i < ts.size(); ++i) {
+    const TensorDesc &t = ts[i];
+    if (!write_file(dir + "/" + t.file, t.data, t.bytes)) { std::fprintf(stderr, "cannot write %s/%s\n", dir.c_str(), t.file); return 1; }
+    Sha256 h;
+    h.add(t.data, t.bytes);
+    std::string shape;
+    for (size_t k = 0; k < t.shape.size(); ++k) shape += (k ? ", " : "") + std::to_string(t.shape[k]);
+    char b[512];
+    std::snprintf(b, sizeof b, "    \"%s\": {\"file\": \"%s\", \"dtype\": \"%s\", \"shape\": [%s], \"byte_order\": \"little\", \"size_bytes\": %zu, \"sha256\": \"%s\"}%s\n",
+                  t.name, t.file, t.dtype, shape.c_str(), t.bytes, h.hex().c_str(), i + 1 < ts.size() ? "," : "");
+    tj += b;
+  }
+  const bool rot = c.kv == Kv::i8v4h;
+  char m[4096];
+  std::snprintf(m, sizeof m,
+                "{\n  \"schema\": \"org.xenithium.xrv.fixture\",\n  \"schema_version\": 2,\n  \"fixture_id\": \"%s\",\n"
+                "  \"kernel\": {\"id\": \"qsa.attention.g8\", \"version\": 1, \"implementation\": \"xenithium::kernels::xrv::qsa_attention\"},\n"
+                "  \"operation\": {\"rows\": %d, \"first_position\": %d, \"q_heads\": 16, \"kv_heads\": 2, \"cards\": 2, \"local_q_heads\": 8, \"local_kv_heads\": 1, \"pool_pages\": %d, \"slots\": 1},\n"
+                "  \"tp\": {\"rank\": 0, \"size\": 2},\n"
+                "  \"quantization\": {\"kv\": \"%s\", \"key_scale\": \"float32-per-token\", \"value_scale\": \"bf16-per-32-dims\", \"value_rotation\": \"%s\"},\n"
+                "  \"position\": {\"causal\": true, \"tokens_per_block\": 4, \"page_size\": 64, \"top_blocks\": 512, \"rows\": \"consecutive positions from first_position, slot 0, the page table maps its logical pages\"},\n"
+                "  \"masks\": [],\n  \"mutable_state\": [],\n"
+                "  \"model_fingerprint\": {\"model\": \"none (synthetic)\", \"shape\": \"Qwen4-35B-A3B QSA: 16 q / 2 kv heads, head dim 256\"},\n"
+                "  \"runtime_fingerprint\": {\"generator\": \"tools/xrv/qsa_pf_emu.cpp make\"},\n"
+                "  \"reference\": {\"independent\": true, \"source\": \"float64 softmax attention over the dequantised cache (qsa_pf_emu reference()), rotated back per 32-dim block for int8-v4h, then production rounding: bf16(o / l) x bf16(sigmoid(bf16 gate)), bf16\", "
+                "\"tolerance\": {\"scaled_error_max\": %.10g, \"bf16_mismatch_fraction_max\": %.10g}},\n"
+                "  \"provenance\": {\"origin\": \"synthetic\", \"distribution\": \"%s\", \"seed\": %llu},\n"
+                "  \"tensors\": {\n",
+                id.c_str(), M, c.p0, P, kv_name(c.kv), rot ? "hadamard-32 per 32-dim block (vrot.hpp)" : "none", kTolScaled, kTolMismatch, dist_name,
+                static_cast<unsigned long long>(c.seed));
+  const std::string man = std::string(m) + tj + "  }\n}\n";
+  if (!write_file(dir + "/manifest.json", man.data(), man.size())) return 1;
+  std::printf("fixture %s: %d rows at %d, %d pages, %s\n", dir.c_str(), M, c.p0, P, kv_name(c.kv));
+  return 0;
+}
+
+// a manifest's integer / string field (the first occurrence after `after`)
+long long json_int(const std::string &s, const std::string &key, size_t after = 0) {
+  const size_t k = s.find("\"" + key + "\":", after);
+  return k == std::string::npos ? -1 : std::atoll(s.c_str() + k + key.size() + 3);
+}
+std::string json_str(const std::string &s, const std::string &key, size_t after = 0) {
+  size_t k = s.find("\"" + key + "\": \"", after);
+  if (k == std::string::npos) return "";
+  k += key.size() + 5;
+  return s.substr(k, s.find('"', k) - k);
+}
+
+struct Fixture {
+  Data d;
+  std::vector<uint16_t> gold;
+  std::string kv;
+};
+bool load_fixture(const std::string &dir, Fixture &F) {
+  const std::vector<uint8_t> mb = read_file(dir + "/manifest.json");
+  const std::string man(mb.begin(), mb.end());
+  if (man.find("\"qsa.attention.g8\"") == std::string::npos) { std::fprintf(stderr, "%s: not a qsa.attention.g8 fixture\n", dir.c_str()); return false; }
+  const std::vector<std::string> names = {"query", "gate", "positions", "page_table", "keys", "key_scales", "values", "value_scales", "selected_ids", "selected_counts", "expected_output"};
+  std::vector<std::vector<uint8_t>> b;
+  const size_t tpos = man.find("\"tensors\"");
+  for (const std::string &n : names) {
+    const size_t at = man.find("\"" + n + "\": {", tpos);
+    const std::string file = json_str(man, "file", at), sha = json_str(man, "sha256", at);
+    if (at == std::string::npos || file.empty() || file.find('/') != std::string::npos || file.find('\\') != std::string::npos) { std::fprintf(stderr, "tensor %s: bad entry\n", n.c_str()); return false; }
+    b.push_back(read_file(dir + "/" + file));
+    Sha256 h;
+    h.add(b.back().data(), b.back().size());
+    if (h.hex() != sha || static_cast<long long>(b.back().size()) != json_int(man, "size_bytes", at)) { std::fprintf(stderr, "tensor %s: size / SHA-256 mismatch\n", n.c_str()); return false; }
+  }
+  Data &d = F.d;
+  d.M = static_cast<int>(json_int(man, "rows"));
+  d.P = static_cast<int>(json_int(man, "pool_pages"));
+  F.kv = json_str(man, "kv", man.find("\"quantization\""));
+  d.vrot = F.kv == "int8-v4h";
+  d.q = as_vec<uint16_t>(b[0]); d.gate = as_vec<uint16_t>(b[1]); d.pos = as_vec<int>(b[2]); d.pages = as_vec<int>(b[3]);
+  d.k = as_vec<int8_t>(b[4]); d.ks = as_vec<float>(b[5]); d.v = as_vec<uint8_t>(b[6]); d.vs = as_vec<uint16_t>(b[7]);
+  d.sel = as_vec<int32_t>(b[8]); d.sel_n = as_vec<int32_t>(b[9]); F.gold = as_vec<uint16_t>(b[10]);
+  const size_t M = d.M, T = static_cast<size_t>(d.P) * kPage;
+  if (d.M < 1 || d.P < 1 || (F.kv != "int8-v4" && F.kv != "int8-v4h") || d.q.size() != M * kG * kD || d.gate.size() != d.q.size() || d.pos.size() != M ||
+      d.pages.size() != static_cast<size_t>(d.P) || d.k.size() != T * kD || d.ks.size() != T || d.v.size() != T * kD / 2 || d.vs.size() != T * kNGrp ||
+      d.sel.size() != M * kTopBlocks || d.sel_n.size() != M || F.gold.size() != d.q.size()) { std::fprintf(stderr, "%s: tensor shapes disagree with the manifest\n", dir.c_str()); return false; }
+  for (int r = 0; r < d.M; ++r) {
+    const int p = d.pos[r], nblk = (p + 1) / kCompress;
+    if (p != d.pos[0] + r || p < 0 || p / kPage >= d.P || d.sel_n[r] != std::min(nblk, kTopBlocks)) { std::fprintf(stderr, "row %d: position / count invalid\n", r); return false; }
+    for (int i = 0; i < d.sel_n[r] && nblk > kTopBlocks; ++i) {
+      const int s = d.sel[static_cast<size_t>(r) * kTopBlocks + i];
+      if (s < 0 || s >= nblk || (i && s <= d.sel[static_cast<size_t>(r) * kTopBlocks + i - 1])) { std::fprintf(stderr, "row %d: selection not ascending / in range\n", r); return false; }
+    }
+  }
+  for (int pg : d.pages) if (pg < 0 || pg >= d.P) { std::fprintf(stderr, "page table out of range\n"); return false; }
+  return true;
+}
+
+int cmd_cpu(const std::string &dir) {
+  Fixture F;
+  if (!load_fixture(dir, F)) return 1;
+  const Data &d = F.d;
+  const Ref R = reference(d);
+  if (golden(d, R) != F.gold) { std::printf("FAIL %s: the independent golden does not reproduce (a refresh needs review)\n", dir.c_str()); return 1; }
+  std::printf("%s: %s, %d rows at %d; golden reproduced\n", dir.c_str(), F.kv.c_str(), d.M, d.pos[0]);
+  int fails = 0;
+  auto check = [&](const char *name, Parts &&p) {
+    const Out o = merge(d, p);
+    GoldCmp g;
+    g.run(o.attn, F.gold);
+    const bool ok = g.scaled <= kTolScaled && g.mism <= kTolMismatch * g.n;
+    std::printf("  %-28s vs golden: scaled %.3e (row %d head %d dim %d), %zu / %zu bits differ (%.3f %%) %s\n", name, g.scaled, g.wr, g.wh, g.wd, g.mism, g.n,
+                100.0 * g.mism / g.n, ok ? "ok" : "FAIL");
+    fails += !ok;
+  };
+  check("simd decode tiling (tpw 1)", emu_simd(d, 1));
+  check("simd prefill (tpw 8)", emu_simd(d, kPfTiles));
+  check("xmx form 1 (q24 per group)", emu_xmx(d, QMode::q24, nullptr));
+  check("xmx form 2 (pf2)", emu_pf2(d, nullptr));
+  std::printf("%s\n", fails ? "FAIL" : "ok");
+  return fails ? 1 : 0;
+}
+
+int cmd_compare(const std::string &dir, const std::string &out) {
+  Fixture F;
+  if (!load_fixture(dir, F)) return 1;
+  const std::vector<uint16_t> dev = as_vec<uint16_t>(read_file(out));
+  if (dev.size() != F.gold.size()) { std::printf("FAIL: %s holds %zu outputs, the fixture %zu\n", out.c_str(), dev.size(), F.gold.size()); return 1; }
+  GoldCmp g;
+  g.run(dev, F.gold);
+  const bool ok = g.scaled <= kTolScaled && g.mism <= kTolMismatch * g.n;
+  std::printf("{\"fixture\": \"%s\", \"status\": \"%s\", \"max_scaled_error\": %.6g, \"bf16_mismatches\": %zu, \"outputs\": %zu, \"mismatch_fraction\": %.6g, "
+              "\"worst\": [%d, %d, %d], \"tolerance\": {\"scaled_error_max\": %.6g, \"bf16_mismatch_fraction_max\": %.6g}}\n",
+              dir.c_str(), ok ? "pass" : "fail", g.scaled, g.mism, g.n, double(g.mism) / g.n, g.wr, g.wh, g.wd, kTolScaled, kTolMismatch);
+  return ok ? 0 : 1;
+}
+
 }  // namespace
 
-int main(int argc, char **argv) {
+int run_suite(int argc, char **argv) {
   std::vector<Case> cases;
   std::vector<QMode> modes = {QMode::int8, QMode::hilo2, QMode::q24, QMode::exact};
   bool quick = false;
@@ -919,7 +1189,10 @@ int main(int argc, char **argv) {
       const std::string m = argv[++i];
       modes = {m == "int8" ? QMode::int8 : m == "hilo" ? QMode::hilo : m == "hilo2" ? QMode::hilo2 : m == "hilo2h" ? QMode::hilo2h : m == "q24" ? QMode::q24 : QMode::exact};
     } else {
-      std::fprintf(stderr, "usage: qsa_pf_emu [--quick] [--q int8|hilo|hilo2|hilo2h|q24|exact]\n");
+      std::fprintf(stderr, "usage: qsa_pf_emu [--quick] [--q int8|hilo|hilo2|hilo2h|q24|exact]\n"
+                           "       qsa_pf_emu make DIR ID int8-v4|int8-v4h gauss|peaky|massive FIRST_POS ROWS SEED\n"
+                           "       qsa_pf_emu cpu DIR          (verify the golden, run the CPU candidates against it)\n"
+                           "       qsa_pf_emu compare DIR OUT  (a device replay's output.u16le against the golden)\n");
       return 2;
     }
   }
@@ -968,4 +1241,23 @@ int main(int argc, char **argv) {
   }
   std::printf("%s\n", fails ? "FAIL" : "ok: qsa_pf.cpp (q24) and qsa_pf2.cpp pass test_qsa's bound on every case");
   return fails ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+  const std::string c = argc > 1 ? argv[1] : "";
+  if (c == "make" && argc == 9) {
+    Case k;
+    const std::string kv = argv[4], dist = argv[5];
+    if ((kv != "int8-v4" && kv != "int8-v4h") || (dist != "gauss" && dist != "peaky" && dist != "massive")) return run_suite(2, argv);
+    k.kv = kv == "int8-v4" ? Kv::i8v4 : Kv::i8v4h;
+    k.dist = dist == "gauss" ? Dist::gauss : dist == "peaky" ? Dist::peaky : Dist::massive;
+    k.p0 = std::atoi(argv[6]);
+    k.M = std::atoi(argv[7]);
+    k.seed = std::strtoull(argv[8], nullptr, 10);
+    if (k.p0 < 0 || k.M < 1 || k.M > 4096) return run_suite(2, argv);
+    return make_fixture(argv[2], argv[3], k, argv[5]);
+  }
+  if (c == "cpu" && argc == 3) return cmd_cpu(argv[2]);
+  if (c == "compare" && argc == 4) return cmd_compare(argv[2], argv[3]);
+  return run_suite(argc, argv);
 }
