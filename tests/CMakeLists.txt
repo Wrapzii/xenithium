@@ -41,6 +41,9 @@ xenithium_test(head GPU LIBS xenithium_kernels)
 xenithium_test(moe GPU LIBS xenithium_kernels)
 xenithium_test(gdn GPU LIBS xenithium_kernels)
 xenithium_test(qsa GPU LIBS xenithium_kernels)
+# Gate H1 of the Qwen4 port: the host references composed into a forward pass vs transformers on a tiny qwen4_moe
+# (scripts/qwen4-golden.py; XEN_QWEN4_GOLDEN=DIR, skipped when unset). No device; SYCL-built for the references' units.
+xenithium_test(qwen4-ref GPU LIBS xenithium_kernels xenithium_model)
 # Real trained weights and both reserved B60s are required; not a default ctest.
 add_executable(xenithium-check-trained-qsa-storage check_trained_qsa_storage.cpp)
 xenithium_sycl(xenithium-check-trained-qsa-storage)
