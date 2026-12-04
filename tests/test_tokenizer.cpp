@@ -1,5 +1,6 @@
 // Gate for the byte-level BPE tokenizer: ids equal to the reference tokenizer's
-// AutoTokenizer) on the golden corpus tests/data/tokenizer_golden.json, decodes
+// AutoTokenizer) on the golden corpus tests/data/tokenizer_golden.json (Qwen4: tokenizer_golden_qwen4.json, its
+// tiktoken tokenizer, scaffolding and data encodes), decodes
 // in both skip_special modes, utf8_at, the streaming Detokenizer and StopMatcher, plus load time
 // and encode throughput. Needs the checkpoint's tokenizer.json (skips the golden part without it).
 #include <sys/stat.h>
@@ -400,6 +401,54 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
   return 0;
 }
 
+// Qwen4: tokenizer-compat/tokenizer.json (found from the checkpoint folder) against Qwen4Tokenizer.tokenize_segment
+// (tiktoken over tiktoken.model): every corpus text as scaffolding (encode: special tokens matched) and as data
+// (encode_data: no special-token matching). Golden: tests/data/tokenizer_golden_qwen4.json
+// (tools/gen_chat_golden/qwen4_reference.py).
+int run_qwen4(const std::string &model, const std::string &golden_path) {
+  if (!exists(model + "/tokenizer.json") && !exists(model + "/tokenizer-compat/tokenizer.json")) {
+    std::printf("SKIP qwen4 golden: no tokenizer.json or tokenizer-compat/tokenizer.json in %s (set XENITHIUM_TOKENIZER_MODEL_QWEN4)\n",
+                model.c_str());
+    return 0;
+  }
+  tx::Tokenizer tok;
+  std::string err;
+  const bool ok = tok.load(model, err);
+  CHECK(ok, "qwen4 load: %s", err.c_str());
+  if (!ok) return 1;
+  json::Value g;
+  CHECK(json::parse(read_all(golden_path), g, &err), "qwen4 golden parse (%s): %s", golden_path.c_str(), err.c_str());
+  const json::Value *cases = g.get_array("cases"), *meta = g.get_object("meta");
+  if (!cases || !meta) {
+    std::printf("golden missing: %s\n", golden_path.c_str());
+    return 1;
+  }
+  // the conventional tokenizer names the 33 special tokens Qwen4's tokenizer_config.json names (the other reserved
+  // slots up to 248319 are never rendered); ids as the reference's
+  CHECK(tok.vocab_size() == 248077, "qwen4 vocab_size %d", tok.vocab_size());
+  for (const json::Member &m : meta->get_object("special")->obj) {
+    const int32_t id = static_cast<int32_t>(std::stol(m.second.str));
+    CHECK(tok.token_id(m.first) == id && tok.is_special(id), "qwen4 special %s = %d", m.first.c_str(), id);
+    CHECK(tok.encode(m.first) == std::vector<int32_t>{id}, "qwen4 encode %s", m.first.c_str());
+    CHECK(tok.encode_data(m.first).size() > 1, "qwen4 encode_data %s is plain text", m.first.c_str());
+  }
+  size_t n = 0, n_tokens = 0, bad = 0, bad_data = 0;
+  for (const json::Value &c : cases->arr) {
+    const std::string &name = *c.get_string("name"), &text = *c.get_string("text");
+    const std::vector<int32_t> want = to_ids(*c.get("ids")), want_data = to_ids(*c.get("data_ids"));
+    const std::vector<int32_t> got = tok.encode(text), got_data = tok.encode_data(text);
+    ++n;
+    n_tokens += want.size() + want_data.size();
+    bad += got != want;
+    bad_data += got_data != want_data;
+    CHECK(got == want, "qwen4 encode %s: got %s want %s", name.c_str(), ids_str(got).c_str(), ids_str(want).c_str());
+    CHECK(got_data == want_data, "qwen4 encode_data %s: got %s want %s", name.c_str(), ids_str(got_data).c_str(), ids_str(want_data).c_str());
+    CHECK(tok.decode(want_data, false) == text, "qwen4 decode %s", name.c_str());
+  }
+  std::printf("qwen4 golden: %zu texts, %zu tokens; %zu scaffolding mismatches, %zu data mismatches\n", n, n_tokens, bad, bad_data);
+  return 0;
+}
+
 // The golden sits next to this source (CMake compiles it by absolute path), so ctest finds it from the build dir.
 std::string golden(const char *env, const char *file) {
   if (std::getenv(env)) return std::getenv(env);
@@ -423,6 +472,9 @@ int main() {
   // byte-level with the Flint pre-tokenizer (digit groups, CJK runs, cased words); XENITHIUM_TOKENIZER_MODEL_FLINT overrides
   const char *env_fl = std::getenv("XENITHIUM_TOKENIZER_MODEL_FLINT");
   rc |= run_model(env_fl ? env_fl : models + "flint-int4", golden("XENITHIUM_TOKENIZER_GOLDEN_FLINT", "tokenizer_golden_flint.json"), false, true);
+  // Qwen4 (its checkpoint folder: tokenizer-compat/tokenizer.json); XENITHIUM_TOKENIZER_MODEL_QWEN4 overrides
+  const char *env_q4 = std::getenv("XENITHIUM_TOKENIZER_MODEL_QWEN4");
+  rc |= run_qwen4(env_q4 ? env_q4 : models + "qwen4-35b-a3b-fp8", golden("XENITHIUM_TOKENIZER_GOLDEN_QWEN4", "tokenizer_golden_qwen4.json"));
   std::printf("tokenizer: %d checks, %d failed\n", g_checks, g_failures);
   return (g_failures || rc) ? 1 : 0;
 }

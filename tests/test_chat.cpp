@@ -1,9 +1,11 @@
 // Host-only gate for qwen38's chat format against the golden
-// (tests/data/chat_golden.json):
+// (tests/data/chat_golden.json; Qwen4: chat_golden_qwen4.json, its reference encoder's text and token ids):
 // render: every case byte-equal to the golden's prompt, or rejected (with the golden's exact
 // message where the case asks for it).
 // parser: every model output parsed to the golden's non-streaming reasoning / content /
 // tool calls, fed whole, one byte at a time and in random chunks (all identical).
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -14,6 +16,7 @@
 
 #include "xenithium/text/chat_formats.hpp"
 #include "xenithium/text/chat.hpp"
+#include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/json.hpp"
 
 namespace {
@@ -70,6 +73,7 @@ void render_case(const text::ChatFormat &fmt, const json::Value &c) {
   opt.enable_thinking = text::flag_of(opts->get("enable_thinking"));
   opt.preserve_thinking = text::flag_of(opts->get("preserve_thinking"));
   opt.reasoning_effort = opts->get("reasoning_effort");
+  if (const json::Value *v = opts->get("images")) opt.images = v->is_bool() && v->b;  // the server has image input
   // every option but add_generation_prompt is a chat_template_kwargs member (the Jinja renderer passes them all)
   json::Value kw = json::Value::object();
   for (const auto &m : opts->obj)
@@ -334,6 +338,158 @@ bool load_golden(const std::string &path, json::Value &golden) {
   return true;
 }
 
+// ---- qwen4 ------------------------------------------------------------------------------------------
+
+text::ChatOptions options_of(const json::Value &opts, json::Value &kw) {
+  text::ChatOptions opt;
+  if (const json::Value *v = opts.get("add_generation_prompt")) opt.add_generation_prompt = v->is_bool() && v->b;
+  opt.enable_thinking = text::flag_of(opts.get("enable_thinking"));
+  opt.preserve_thinking = text::flag_of(opts.get("preserve_thinking"));
+  opt.reasoning_effort = opts.get("reasoning_effort");
+  if (const json::Value *v = opts.get("images")) opt.images = v->is_bool() && v->b;
+  kw = json::Value::object();
+  for (const auto &m : opts.obj)
+    if (m.first != "add_generation_prompt") kw.set(m.first, m.second);
+  opt.kwargs = &kw;
+  return opt;
+}
+
+// Qwen4's encoder: every golden render byte-equal (text and, with the tokenizer, the ids of the segment-wise
+// encoding), the reference's exact messages for the thinking-control errors; the qwen3 parser with Qwen4Detector's
+// argument reading on the detector's cases; the thinking switch the server derives; the format chosen by model_type;
+// the compatibility Jinja template over the same renders (with the checkpoint).
+struct Qwen4Counts {
+  size_t render = 0, ids = 0, parser = 0, jinja = 0, jinja_same = 0;
+};
+
+Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
+  Qwen4Counts n;
+  auto fmt = text::open_chat_format("qwen4");
+  if (!check(fmt != nullptr, "open_chat_format(qwen4)")) return n;
+  text::Tokenizer tok;
+  std::string terr;
+  const bool have_tok = !model.empty() && tok.load(model, terr);
+  if (!have_tok) std::printf("chat: [SKIP] qwen4 token ids: no tokenizer (%s)\n", model.empty() ? "XENITHIUM_TOKENIZER_MODEL_QWEN4 unset" : terr.c_str());
+  for (const auto &c : golden.get_array("render")->arr) {
+    render_case(*fmt, c);
+    ++n.render;
+    const std::string name = "qwen4/" + *c.get_string("name");
+    json::Value kw;
+    const text::ChatOptions opt = options_of(*c.get("options"), kw);
+    std::vector<text::PromptSegment> segs;
+    std::string err, joined;
+    const json::Value &req = *c.get("request");
+    const bool ok = fmt->render_segments(*req.get("messages"), req.get("tools"), opt, segs, err);
+    const json::Value *want_ids = c.get_array("ids");
+    if (!want_ids) {
+      check(!ok, name + " segments rejected");
+      continue;
+    }
+    for (const auto &sg : segs) joined += sg.text;
+    check(ok && joined == *c.get_string("prompt"), name + " segments = text");
+    if (!have_tok) continue;
+    std::vector<int32_t> ids, want;
+    for (const auto &sg : segs) {
+      const auto t = sg.special ? tok.encode(sg.text) : tok.encode_data(sg.text);
+      ids.insert(ids.end(), t.begin(), t.end());
+    }
+    for (const auto &x : want_ids->arr) want.push_back(static_cast<int32_t>(std::stol(x.str)));
+    if (!check(ids == want, name + " ids")) {
+      size_t k = 0;
+      while (k < ids.size() && k < want.size() && ids[k] == want[k]) ++k;
+      std::printf("    first difference at token %zu of %zu / %zu\n", k, ids.size(), want.size());
+    }
+    ++n.ids;
+  }
+  for (const auto &c : golden.get_array("parser")->arr) {
+    parser_case(*fmt, c);
+    ++n.parser;
+  }
+  // Qwen4Detector's typing beyond the golden: a schema type that the value is not keeps the text; no schema = json.loads
+  {
+    const json::Value tools = [] {
+      json::Value t;
+      json::parse(R"([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+        "i": {"type": "integer"}, "n": {"type": ["null", "number"]}, "b": {"type": "boolean"}, "e": {"enum": [1, 2]},
+        "a": {"anyOf": [{"type": "null"}, {"type": "array"}]}, "s": {"type": "string"}}}}}])", t);
+      return t;
+    }();
+    auto p = fmt->parser(true, &tools);
+    std::vector<text::Delta> d;
+    p->feed("r</think><tool_call>\n<function=f>\n<parameter=i>\n7.0\n</parameter>\n<parameter=n>\nabc\n</parameter>\n"
+            "<parameter=b>\n1\n</parameter>\n<parameter=e>\n2\n</parameter>\n<parameter=a>\n[1]\n</parameter>\n"
+            "<parameter=s>\n{\"k\": 1}\n</parameter>\n<parameter=x>\n{\"k\": [true]}\n</parameter>\n<parameter=i>\n8\n</parameter>\n"
+            "</function>\n</tool_call>", d);
+    p->finish(d);
+    const std::string want = R"({"i": 8, "n": "abc", "b": "1", "e": 2, "a": [1], "s": "{\"k\": 1}", "x": {"k": [true]}})";
+    if (!check(d.size() == 3 && d[2].kind == text::Delta::tool_args && d[2].text == want, "qwen4 parser: detector typing") && d.size() == 3)
+      std::printf("    got: %s\n", d[2].text.c_str());
+  }
+  // The parser's thinking switch: an effort of "off" (alone in chat_template_kwargs, or enable_thinking false) starts
+  // the output after the pre-filled </think>.
+  {
+    const json::Value off = json::Value::string("off"), low = json::Value::string("low"), f = json::Value::boolean(false),
+                      t = json::Value::boolean(true), nul;
+    check(fmt->thinking_with_effort(nullptr, nullptr) && fmt->thinking_with_effort(&nul, &low) && fmt->thinking_with_effort(&t, nullptr),
+          "qwen4 thinking on by default");
+    check(!fmt->thinking_with_effort(nullptr, &off) && !fmt->thinking_with_effort(&f, nullptr) && !fmt->thinking_with_effort(&f, &off),
+          "qwen4 thinking off: reasoning_effort off alone, enable_thinking false");
+    check(!fmt->thinking(&f) && fmt->thinking(nullptr), "qwen4 thinking(enable_thinking)");
+    check(fmt->effort_off_disables_thinking() && !text::open_chat_format("qwen38")->effort_off_disables_thinking(),
+          "reasoning_effort off turns thinking off on qwen4 only (the server's enable_thinking default)");
+    // the effort alone in chat_template_kwargs renders the pre-filled empty think block
+    json::Value msgs, kw = json::Value::object();
+    json::parse(R"([{"role": "user", "content": "hi"}])", msgs);
+    kw.set("reasoning_effort", off);
+    text::ChatOptions opt;
+    opt.kwargs = &kw;
+    opt.reasoning_effort = kw.get("reasoning_effort");
+    std::string out, err;
+    check(fmt->render(msgs, nullptr, opt, out, err) && out.size() > 15 && out.compare(out.size() - 15, 15, "<think></think>") == 0 &&
+              out.find("Reasoning effort is set to off.") != std::string::npos,
+          "qwen4 reasoning_effort off alone");
+  }
+  // The format follows the checkpoint's model_type whatever the arch id; "auto" keeps the built-in renderer.
+  {
+    const char *tmp = std::getenv("TMPDIR");
+    std::string tmpl = std::string(tmp ? tmp : "/tmp") + "/xenithium-chat-XXXXXX";
+    if (::mkdtemp(tmpl.data())) {
+      const std::string dir = tmpl;
+      std::ofstream(dir + "/config.json") << R"({"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}})";
+      std::string note;
+      auto f = text::open_chat_format("qwen38", dir, "auto", &note);
+      json::Value msgs;
+      json::parse(R"([{"role": "user", "content": "<think>"}])", msgs);
+      text::ChatOptions opt;
+      std::vector<text::PromptSegment> segs;
+      std::string err;
+      check(f && f->render_segments(msgs, nullptr, opt, segs, err) && segs.size() > 4 && !segs[4].special && segs[4].text == "<think>",
+            "qwen4 chosen by model_type (" + note + ")");
+      std::remove((dir + "/config.json").c_str());
+      ::rmdir(dir.c_str());
+    }
+  }
+  // The checkpoint's compatibility template through the Jinja interpreter: the same text as the encoder (its errors are
+  // its own raise_exception messages).
+  if (!model.empty()) {
+    std::string note;
+    auto jf = text::open_chat_format("qwen38", model, "jinja", &note);
+    if (check(jf != nullptr, "qwen4 jinja: " + note)) {
+      std::printf("chat: qwen4 jinja: %s\n", note.c_str());
+      for (const auto &c : golden.get_array("render")->arr) {
+        json::Value cc = c;
+        cc.set("name", json::Value::string("jinja-qwen4/" + *c.get_string("name")));
+        cc.set("error_exact", json::Value::boolean(false));
+        const int before = g_failures;
+        render_case(*jf, cc);
+        ++n.jinja;
+        n.jinja_same += g_failures == before;
+      }
+    }
+  }
+  return n;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -430,10 +586,28 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Qwen4 (the arch-independent format of a qwen4_moe checkpoint); the tokenizer and the compatibility template come
+  // from its folder: XENITHIUM_TOKENIZER_MODEL_QWEN4, else XENITHIUM_MODELS (~/models)/qwen4-35b-a3b-fp8 when present.
+  Qwen4Counts q4;
+  {
+    json::Value g;
+    const char *home = std::getenv("HOME");
+    std::string model = std::getenv("XENITHIUM_TOKENIZER_MODEL_QWEN4") ? std::getenv("XENITHIUM_TOKENIZER_MODEL_QWEN4") : "";
+    if (model.empty()) {
+      const std::string d = (std::getenv("XENITHIUM_MODELS") ? std::string(std::getenv("XENITHIUM_MODELS")) : std::string(home ? home : "") + "/models") +
+                            "/qwen4-35b-a3b-fp8";
+      if (std::ifstream(d + "/config.json")) model = d;
+    }
+    if (load_golden(default_golden("chat_golden_qwen4.json"), g)) q4 = test_qwen4(g, model);
+    else check(false, "chat_golden_qwen4.json");
+  }
+
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
               "jinja %zu render cases\n",
               render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, jinja_cases);
   std::printf("chat: %d tool-call recovery cases\n", g_recovery);
+  std::printf("chat: qwen4 %zu render cases (%zu with ids), %zu parser cases; its Jinja template %zu of %zu renders identical\n", q4.render, q4.ids,
+              q4.parser, q4.jinja_same, q4.jinja);
   std::printf("chat: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
