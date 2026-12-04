@@ -46,6 +46,7 @@ struct Attn {
   int seq = 0, heads = 0, hd = 0;
   g::compiled_partition cp;
   lt q, k, v, scale, out;
+  float *dscale = nullptr;  // the scale on the device when this oneDNN takes no host scalar (else null)
 };
 
 struct Dev {
@@ -93,7 +94,17 @@ Attn build_attn(Dev &d, int seq, int heads, int hd) {
   mm1.set_attr<bool>(g::op::attr::transpose_b, true);
   mm1.add_inputs({a.q, a.k});
   mm1.add_outputs({sc});
-  a.scale = lt(id++, ldt::f32, 0, lay::strided, prop::host_scalar);
+  // the softmax scale as a host scalar; a oneDNN without host scalars (3.9, oneAPI 2025.3) takes it as a 1-element
+  // device tensor (the same f32 multiply)
+  const size_t scale_id = id++;
+  try {
+    a.scale = lt(scale_id, ldt::f32, 0, lay::strided, prop::host_scalar);
+  } catch (const dnnl::error &) {
+    a.scale = lt(scale_id, ldt::f32, lt::dims{1}, lay::strided);
+    const float sv = 1.f / std::sqrt(static_cast<float>(hd));
+    a.dscale = sycl::malloc_device<float>(1, d.q);
+    d.q.memcpy(a.dscale, &sv, sizeof sv).wait();
+  }
   lt scaled(id++, ldt::f32, ssz, lay::strided);
   g::op mul(id++, g::op::kind::Multiply, "scale");
   mul.add_inputs({sc, a.scale});
@@ -156,13 +167,20 @@ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_
     }
   if (!a) {
     d.attn.push_front(build_attn(d, seq, heads, hd));
-    if (d.attn.size() > 16) d.attn.pop_back();
+    if (d.attn.size() > 16) {
+      if (d.attn.back().dscale) {
+        d.q.wait();
+        sycl::free(d.attn.back().dscale, d.q);
+      }
+      d.attn.pop_back();
+    }
     a = &d.attn.front();
   }
   float scale = 1.f / std::sqrt(static_cast<float>(hd));
   vit_bf16 *base = const_cast<vit_bf16 *>(qkv);
   std::vector<g::tensor> in = {g::tensor(a->q, d.geng, base), g::tensor(a->k, d.geng, base + static_cast<size_t>(heads) * hd),
-                               g::tensor::make_scalar_tensor(a->scale, &scale), g::tensor(a->v, d.geng, base + static_cast<size_t>(2) * heads * hd)};
+                               a->dscale ? g::tensor(a->scale, d.geng, a->dscale) : g::tensor::make_scalar_tensor(a->scale, &scale),
+                               g::tensor(a->v, d.geng, base + static_cast<size_t>(2) * heads * hd)};
   std::vector<g::tensor> out = {g::tensor(a->out, d.geng, o)};
   return g::sycl_interop::execute(a->cp, d.gst, in, out);
 }
