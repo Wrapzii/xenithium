@@ -56,8 +56,26 @@ Details of each fixture:
   leading chain (no move).
 - **Bounds.** The fp32 restatements measure 0.0-0.07 % against the float64 goldens (`cpu`).
 
-Not covered yet: k4v4 on the CPU, the KV split by tokens, MoE route / rows, the HC mixer and PLE, the GDN chain
-cores, and fixtures captured from real public text.
+## Prefill MoE and the HC mixer: the baseline a rewrite has to beat
+
+These two are device replays with generated data. They have no fixtures in git: 256 distinct experts are 192 MB per card.
+- `xenithium-xrv-moe-rows`: `moe_rows` on one TP2 card in split mode, the way prefill calls it, at a 4,096-row chunk.
+  - Weights: 256 distinct experts with int4 GPTQ-style weights, cut by `moe_split_tp`.
+  - Routing: Zipf-style, with weights (rank + 1 + A)^-S.
+  - Both paths: W4A16 and `prefill_moe_a8`, on the production block kernels or the segment kernels.
+  - Output: per-kernel ms, achieved TOPS against the nominal peak (EUs x max clock x 256 bf16 / 512 int8 ops), and the
+    unique experts' weight GB/s.
+  - Check: a float64 reference of the card's expert sum on sampled rows. W4A16 is bounded; W4A8 is lossy by design, so
+    its error is reported.
+  - `--route` checks the decode `moe_route` record, with ties, NaN and signed zeros.
+  - Top 8 of 256 over 4,096 rows is 32,768 assignments, an average of 128 rows per expert. The skew moves rows from
+    the tail to the head: at S 1, A 20 the head reaches about 560 rows and about 60 experts get 10-60 (a host simulation, an estimate).
+- `xenithium-xrv-hc-rows`: `hc_mixer_rows` at 4 x 2048, rank 256 + 4 injection rows.
+  - Output: per-stage ms (combine + norm, down + silu, up + gate mix) and the GEMMs' TFLOPS against the bf16 peak.
+  - Check: `hc_mix_ref` on sampled rows (residual, output, down output).
+
+Not covered yet: k4v4 on the CPU, the KV split by tokens, PLE, the GDN chain cores, and fixtures captured from real
+public text.
 
 ## The XMX prefill kernel's failure: root cause
 
