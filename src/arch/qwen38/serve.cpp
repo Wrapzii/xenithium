@@ -60,8 +60,17 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.step_rows_cap = step_rows_of(o) > kernels::kStepRows32 ? kernels::kMaxRows : 0;  // 64-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
-  if (o.kv == "int8-v4h") throw serve::OptionError("--kv int8-v4h: the rotated int8-v4 KV is built for the dense 27B (qwen35); arch qwen38 takes int8|bf16|int8-v4");
-  mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
+  // int8-v4h: int8-v4 with V rotated per 32-dim block (the QSA kernels' own value, QsaKv::i8v4h); k4v4: K and V 4-bit
+  // (rotated, a bf16 scale per 32 dims; the checkpoints' KV was trained for NVFP4)
+  mo.kv = o.kv == "bf16"       ? kernels::QsaKv::bf16
+          : o.kv == "int8-v4"  ? kernels::QsaKv::i8v4
+          : o.kv == "int8-v4h" ? kernels::QsaKv::i8v4h
+          : o.kv == "k4v4"     ? kernels::QsaKv::k4v4
+                               : kernels::QsaKv::i8;
+  if (o.kv == "k4v4" && o.tp == 4)  // Flash-Next on four cards: 6 q heads per card and kv head
+    throw serve::OptionError("--kv k4v4: the 4-bit K attention is built for 12 or 8 q heads per card and kv head (--tp 1 or 2)");
+  if (o.kv_split == "tokens" && kernels::qsa_kv_vrot(mo.kv))
+    throw serve::OptionError("--kv " + o.kv + ": the rotated KV is not built for the KV split by tokens (--kv-split heads)");
   if (o.kv_split == "tokens" && o.tp != 4)  // two cards per kv head: four cards (2 kv heads)
     throw serve::OptionError("--kv-split tokens: the two cards of a kv head split its tokens, so it needs four cards (--tp 4); at --tp " +
                              std::to_string(o.tp) + " each card holds whole kv heads");
@@ -158,7 +167,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
   const int cards = o.tp;  // TP1, TP2 or TP4
-  p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4", p.drafter = !mo.mtp_dir.empty();
+  p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4" || o.kv == "int8-v4h" || o.kv == "k4v4", p.kv_k4 = o.kv == "k4v4", p.drafter = !mo.mtp_dir.empty();
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   const model::Budget b = arch->budget(ck, p);
   serve::MemPlan m;

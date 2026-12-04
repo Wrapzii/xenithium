@@ -16,9 +16,10 @@
 //   score(b)  = sum_h relu(iq_h . kc[b]) / sqrt(128) over the complete blocks b < (p + 1) / 4
 //   select    the top 512 blocks (ties: lowest block; all of them when there are <= 512),
 //             ascending, then the open block's tail tokens 4 nblk .. p: <= 2,051 tokens
-//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / 12); a card's work-group
-//             takes its q heads of one kv head: 12 (one or two cards), 6 (four cards: the kv head on
-//             two cards, each with 6 of its q heads; the same bits per head)
+//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / G, G = q heads per kv head:
+//             12 for Flash-Next, 8 for Qwen4-35B-A3B's 16 q / 2 kv heads); a card's work-group takes its q heads of one
+//             kv head: G (one or two cards), 6 (Flash-Next on four cards: the kv head on two cards, each with 6 of its
+//             q heads; the same bits per head)
 //   out       bf16(bf16(attn) bf16(sigmoid(gate))) . Wo^T: per card a k slice -> fp32 partials,
 //             two-card sum (wire.hpp).
 //
@@ -34,6 +35,16 @@
 // bf16(amax / 7), code = rne(x (1 / s)) clamped to +-7 (IEEE divisions), two codes per byte (dim 2j in the low nibble,
 // 2j + 1 in the high one): a V row is 128 bytes + 16 bytes of scales (int8: 256 + 4). The codes widen to bf16 exactly;
 // each attention item's 16 dims share one scale per token, folded into its P (fp32) before P's hi / lo split.
+// int8-v4h: int8-v4 with the V row stored as H32 v / sqrt(32) per 32-dim block (vrot.hpp, vrot_ref's butterflies on
+// the bf16 value of v, fp32) before its int4 codes and scales. The attention is int8-v4's over the rotated rows (sums are
+// linear: o' = H o per block); the finish rotates o / l back (the same butterflies, then x 1 / sqrt 32) before bf16(.)
+// and the gate. Not with the split by tokens (its pair finish has no rotation).
+// k4v4 (4-bit K and V; the checkpoint's KV was trained for NVFP4): V as int8-v4h's; K as V: the normed, roped bf16 key
+// rotated per 32-dim block (H32 / sqrt 32, fp32) then int4 codes with a bf16 scale per 32 dims (qsa_ref_v4's rule), 128
+// bytes + 16 bytes of scales (K's scale pool holds bf16 [slot][8]); q is rotated alike after its norm and rope, rounded
+// to bf16 once, so q'.k' = q.k up to the roundings (H32 / sqrt 32 is orthonormal). The scores take the codes on DPAS
+// (exact bf16) and apply a token's K scale of each 32 dims to the 16-dim partials (fp32) before their sum. A row is 288
+// bytes per kv head (int8-v4: 404, bf16: 1,024). Not with the split by tokens.
 //
 // The KV split by tokens (QsaShape::split = tokens; four cards over two kv heads): the two cards that hold a kv head
 // (cards 2k and 2k + 1, kv_ways() 2) split its tokens instead of both storing all of them. The card with kv_side() s
@@ -85,12 +96,16 @@ namespace xenithium::kernels {
 
 using qsa_bf16 = sycl::ext::oneapi::bfloat16;
 
-enum class QsaKv : uint8_t { bf16, i8, i8v4 };  // i8v4: K int8, V int4
+// i8v4: K int8, V int4; i8v4h: int8-v4 with V rotated (vrot.hpp: H32 / sqrt 32 per 32-dim block before the int4 codes);
+// k4v4: K and V int4 with a bf16 scale per 32 dims, both rotated (q rotated alike)
+enum class QsaKv : uint8_t { bf16, i8, i8v4, i8v4h, k4v4 };
 // How the cards that hold the same kv head store its KV (above): `heads` = each holds all of its tokens, `tokens` = they
 // split the tokens (two cards per kv head only).
 enum class QsaKvSplit : uint8_t { heads, tokens };
-inline bool qsa_kv_scaled(QsaKv kv) { return kv != QsaKv::bf16; }  // 8-bit (4-bit V) codes + scale pools
-inline bool qsa_kv_v4(QsaKv kv) { return kv == QsaKv::i8v4; }
+constexpr bool qsa_kv_scaled(QsaKv kv) { return kv != QsaKv::bf16; }  // 8-bit (4-bit V) codes + scale pools
+constexpr bool qsa_kv_v4(QsaKv kv) { return kv == QsaKv::i8v4 || kv == QsaKv::i8v4h || kv == QsaKv::k4v4; }  // V int4 + bf16 scales per 32 dims
+constexpr bool qsa_kv_vrot(QsaKv kv) { return kv == QsaKv::i8v4h || kv == QsaKv::k4v4; }  // V rotated per 32-dim block
+constexpr bool qsa_kv_k4(QsaKv kv) { return kv == QsaKv::k4v4; }  // K int4 + bf16 scales per 32 dims, K and q rotated
 
 struct QsaShape {
   int hidden = 0, q_heads = 0, kv_heads = 0;  // the whole model
@@ -125,7 +140,9 @@ struct QsaShape {
   int qkv_n() const { return q_n() + peer_q_n() + 2 * hkv() * kQsaDim; }    // ... | the partner's q (split) | k | v
   int idx_n() const { return (kQsaIdxHeads + 1) * kQsaIdxDim; }
   int o_k() const { return hq() * kQsaDim; }
-  int kv_elem() const { return kv == QsaKv::bf16 ? 2 : 1; }                  // K bytes per element
+  int kv_elem() const { return kv == QsaKv::bf16 ? 2 : 1; }                  // K bytes per element (k4v4: 1 / 2, see k_row_bytes)
+  int k_row_bytes() const { return qsa_kv_k4(kv) ? kQsaDim / 2 : kQsaDim * kv_elem(); }  // one token's K of one head
+  int k_scale_bytes() const { return qsa_kv_k4(kv) ? kQsaV4Scales * 2 : 4; }  // K scale bytes per (token, kv head)
   int v_row_bytes() const { return qsa_kv_v4(kv) ? kQsaDim / 2 : kQsaDim * kv_elem(); }  // one token's V of one head
   int v_scale_bytes() const { return qsa_kv_v4(kv) ? kQsaV4Scales * 2 : 4; }  // V scale bytes per (token, kv head)
 };
@@ -143,9 +160,9 @@ struct QsaWeights {
 // by every slot; each slot (rows.hpp) has its own page table row and raw-key ring.
 struct QsaCache {
   // 64 = page_tokens() (32 per card with the split by tokens)
-  uint8_t *k = nullptr, *v = nullptr;   // [pages][hkv][64][256] x kv_elem bytes; v: [pages][hkv][64][v_row_bytes]
+  uint8_t *k = nullptr, *v = nullptr;   // [pages][hkv][64][k_row_bytes]; v: [pages][hkv][64][v_row_bytes]
   float *ks = nullptr, *vs = nullptr;   // [pages][hkv][64] fp32 (8-bit KV scales; unused for bf16); int8-v4's vs holds
-                                        // bf16 [pages][hkv][64][kQsaV4Scales] (one per 32 dims)
+                                        // bf16 [pages][hkv][64][kQsaV4Scales] (one per 32 dims), so does k4v4's ks
   qsa_bf16 *kc = nullptr;               // [pages][16][128] compressed index keys
   qsa_bf16 *ring = nullptr;             // [slots][16][128] raw index keys, slot position % 16
   const int32_t *pages = nullptr;       // [slots][slot_pages]: logical page -> physical page (device)
@@ -167,7 +184,7 @@ inline constexpr int kQsaTreeRows = kQsaRing - (kQsaCompress - 1);
 // One page's bytes on this card (all hkv heads, page_tokens() tokens).
 size_t qsa_page_kv_bytes(const QsaShape &s);  // K bytes of one page (all hkv heads)
 size_t qsa_page_v_bytes(const QsaShape &s);   // V bytes of one page (== K's but with int8-v4)
-size_t qsa_page_scale_floats(const QsaShape &s);   // K's scales of one page (and V's but with int8-v4)
+size_t qsa_page_scale_floats(const QsaShape &s);   // K's scales of one page, in floats (k4v4: bf16 pairs; V's but with 4-bit V)
 size_t qsa_page_vscale_floats(const QsaShape &s);  // V's scales of one page, in floats (int8-v4: bf16 pairs)
 size_t qsa_page_kc_elems();
 

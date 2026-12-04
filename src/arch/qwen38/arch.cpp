@@ -578,6 +578,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("dense_bytes must be 1 or 2");
   if (p.kv_bytes != 1 && p.kv_bytes != 2) throw std::runtime_error("kv_bytes must be 1 or 2");
   if (p.kv_v4 && p.kv_bytes != 1) throw std::runtime_error("kv_v4 (4-bit V) needs kv_bytes 1 (int8 K)");
+  if (p.kv_k4 && !p.kv_v4) throw std::runtime_error("kv_k4 (4-bit K) comes with kv_v4 (4-bit V)");
 
   const double C = p.cards, db = p.dense_bytes;
   const double KVC = std::min(C, static_cast<double>(c_.kv_heads));  // the kv heads' split (TP4: 2, each head on two cards)
@@ -645,9 +646,9 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
   const bool by_tokens = kv_by_tokens(p);
   const int kv_layers = full + (p.drafter ? 1 : 0);
   // K + V (int8-v4: V at half a byte per element) + the two fp32 scales of an 8-bit KV
-  // (int8-v4: 4-bit V + one bf16 scale per 32 dims)
-  const double kv_all = (p.kv_v4 ? 1.5 : 2.0) * c_.kv_heads * c_.head_dim * p.kv_bytes +
-                        (p.kv_bytes == 1 ? (4.0 + (p.kv_v4 ? 2.0 * kernels::kQsaV4Scales : 4.0)) * c_.kv_heads : 0);
+  // (int8-v4: 4-bit V + one bf16 scale per 32 dims; k4v4: K like that too)
+  const double kv_all = (p.kv_k4 ? 1.0 : p.kv_v4 ? 1.5 : 2.0) * c_.kv_heads * c_.head_dim * p.kv_bytes +
+                        (p.kv_bytes == 1 ? ((p.kv_k4 ? 2.0 * kernels::kQsaV4Scales : 4.0) + (p.kv_v4 ? 2.0 * kernels::kQsaV4Scales : 4.0)) * c_.kv_heads : 0);
   const double idx_all = static_cast<double>(c_.idx_head_dim) * 2 / c_.idx_compress;
   const double kv_tok_layer = by_tokens ? kv_all / C : kv_all / KVC;
   const double idx_tok_layer = idx_all;
@@ -661,7 +662,7 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
     const double step = kv_layers * (attended * kv_tok_layer + ctx * idx_tok_layer) * p.seqs;
     row("KV cache (" + std::to_string(p.context) + " x " + std::to_string(p.seqs) + " slot)", resident, step,
         std::to_string(kv_layers) + " layers" + (p.drafter ? " incl. the drafter's" : "") + ", " +
-            (p.kv_v4 ? "8-bit K, 4-bit V + scales" : p.kv_bytes == 1 ? "8-bit + scales" : "bf16") + ", split by " + (by_tokens ? "token" : "KV head") +
+            (p.kv_k4 ? "4-bit K and V + scales" : p.kv_v4 ? "8-bit K, 4-bit V + scales" : p.kv_bytes == 1 ? "8-bit + scales" : "bf16") + ", split by " + (by_tokens ? "token" : "KV head") +
             "; a step reads <= " + std::to_string(static_cast<int>(attended)) + " tokens + all compressed keys");
   }
   if (by_tokens) {

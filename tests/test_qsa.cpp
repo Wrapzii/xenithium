@@ -26,6 +26,7 @@
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/kernels/attention/qsa.hpp"
+#include "xenithium/kernels/attention/vrot.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace {
@@ -38,17 +39,39 @@ void expect(bool ok, const std::string &what) {
   if (!ok) ++g_failures;
 }
 float bfr(float v) { return k::bf16_value(k::bf16_bits(v)); }
-const char *kv_name(k::QsaKv kv) { return kv == k::QsaKv::i8 ? "int8" : kv == k::QsaKv::i8v4 ? "int8-v4" : "bf16"; }
+const char *kv_name(k::QsaKv kv) {
+  switch (kv) {
+    case k::QsaKv::i8: return "int8";
+    case k::QsaKv::i8v4: return "int8-v4";
+    case k::QsaKv::i8v4h: return "int8-v4h";
+    case k::QsaKv::k4v4: return "k4v4";
+    default: return "bf16";
+  }
+}
 
+// bf16 steps between a device value and bf16(ref): |dev - r| over r's bf16 spacing (2^(e - 8) for |r| in [2^(e-1), 2^e))
+double bf16_steps(float dev, double ref) {
+  const float r = bfr(static_cast<float>(ref));
+  int e = 0;
+  std::frexp(std::max(std::fabs(r), 1e-30f), &e);
+  return std::fabs(static_cast<double>(dev) - r) / std::ldexp(1.0, e - 8);
+}
 struct BoundCmp {
   double scaled = 0, w_dev = 0, w_ref = 0;
   size_t off = 0, n = 0;
+  double steps = 0;        // the largest bf16_steps
+  size_t over1 = 0;        // elements more than one bf16 step from bf16(ref)
+  size_t exact = 0;        // elements equal to fp32(ref)
   void add_row(const float *dev, const double *ref, int len) {
     double ss = 0;
     for (int i = 0; i < len; ++i) ss += ref[i] * ref[i];
     const double rms = std::sqrt(ss / len);
     for (int i = 0; i < len; ++i) {
       ++n;
+      const double st = bf16_steps(dev[i], ref[i]);
+      steps = std::max(steps, st);
+      over1 += st > 1.0;
+      exact += dev[i] == static_cast<float>(ref[i]);
       off += dev[i] != bfr(static_cast<float>(ref[i]));
       const double sc = std::fabs(dev[i] - ref[i]) / std::max({std::fabs(ref[i]), rms, 1e-30});
       if (!(sc <= scaled)) {
@@ -64,9 +87,9 @@ struct BoundCmp {
   }
   bool ok(double bound, double frac) const { return scaled <= bound && off <= frac * n; }
   std::string text() const {
-    char b[160];
-    std::snprintf(b, sizeof b, "worst %.2e of max(|ref|, rms) (dev %.6g ref %.6g), %zu / %zu differ (%.3f %%)", scaled, w_dev, w_ref, off, n,
-                  100.0 * off / std::max<size_t>(1, n));
+    char b[240];
+    std::snprintf(b, sizeof b, "worst %.2e of max(|ref|, rms) (dev %.6g ref %.6g), %zu / %zu differ (%.3f %%), max %.3g bf16 steps, %zu > 1 step", scaled,
+                  w_dev, w_ref, off, n, 100.0 * off / std::max<size_t>(1, n), steps, over1);
     return b;
   }
 };
@@ -87,6 +110,27 @@ std::vector<uint16_t> bits(const std::vector<float> &v) {
   std::vector<uint16_t> b(v.size());
   for (size_t i = 0; i < v.size(); ++i) b[i] = k::bf16_bits(v[i]);
   return b;
+}
+
+// Digests (FNV-1a 64 over the bytes) of a case's device results, one "[DIGEST] key hash" line each: two builds' logs
+// compare line for line (a kernel change that must keep an instance's bits, e.g. a new head group beside 12 / 6).
+struct Fnv {
+  uint64_t h = 1469598103934665603ull;
+  template <typename T>
+  Fnv &add(const std::vector<T> &v) {
+    const auto *b = reinterpret_cast<const unsigned char *>(v.data());
+    for (size_t i = 0; i < v.size() * sizeof(T); ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return *this;
+  }
+  template <typename T>
+  Fnv &add_all(const std::vector<std::vector<T>> &vv) {
+    for (const auto &v : vv) add(v);
+    return *this;
+  }
+};
+void digest(const std::string &key, const Fnv &f) { std::printf("[DIGEST] %s %016llx\n", key.c_str(), static_cast<unsigned long long>(f.h)); }
+std::string dkey(const k::QsaShape &s, const char *kvn, const char *what) {
+  return "G" + std::to_string(s.lgrp()) + "/q" + std::to_string(s.q_heads) + "/" + kvn + "/" + what;
 }
 
 // ---------------------------------------------------------------- select
@@ -170,9 +214,9 @@ struct Model {
   std::vector<float> o;  // [H][24 x 256]
   std::vector<float> qn, kn, iqn, ikn;
 };
-Model make_model(int H, uint32_t seed) {
+Model make_model(int H, uint32_t seed, int q_heads = 24) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, q_heads, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::normal_distribution<float> nd(0.f, 1.f);
   auto fill = [&](std::vector<float> &v, size_t n, float sd) {
@@ -280,7 +324,7 @@ Card make_card(xenithium::Fabric &f, int c, const Model &m, int cards, k::QsaKv 
   const size_t P = d.pool_pages;
   // the split's tree step area: rows past the pool's (the same arrays)
   const size_t area = s.kv_ways() > 1 ? static_cast<size_t>(k::kQsaTreeAreaRows) * hkv : 0, prow = static_cast<size_t>(hkv) * s.page_tokens();
-  d.c.k = static_cast<uint8_t *>(d.dev(f, c, P * k::qsa_page_kv_bytes(s) + area * 256 * s.kv_elem()));
+  d.c.k = static_cast<uint8_t *>(d.dev(f, c, P * k::qsa_page_kv_bytes(s) + area * s.k_row_bytes()));
   d.c.v = static_cast<uint8_t *>(d.dev(f, c, P * k::qsa_page_v_bytes(s) + area * s.v_row_bytes()));
   d.c.ks = static_cast<float *>(d.dev(f, c, (P * k::qsa_page_scale_floats(s) + area) * 4));
   d.c.vs = static_cast<float *>(d.dev(f, c, (P * k::qsa_page_vscale_floats(s) + area * s.v_scale_bytes() / 4) * 4));
@@ -402,6 +446,8 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
   const auto &s = d.s;
   const int H = s.hidden, hq = s.hq(), hkv = s.hkv(), D = 256, ldy = d.w.qkv.n, ldi = d.w.idx.n;
   const bool i8 = k::qsa_kv_scaled(s.kv), v4 = k::qsa_kv_v4(s.kv);  // int8 K (and V, or int4 V)
+  const bool vrot = k::qsa_kv_vrot(s.kv);  // int8-v4h: V stored rotated (vrot_ref), the references rotate the same way
+  const bool k4 = k::qsa_kv_k4(s.kv);      // k4v4: K as V (rotated int4 + bf16 scales per 32 dims), q rotated alike
   std::vector<std::vector<float>> raw(kCap, std::vector<float>(128));  // latest raw index key per position
   const auto rope = k::qsa_rope_table(kCap, 64, 1e7, k::QsaYarn{});
   std::vector<float> qnw(m.qn), knw(m.kn), iqw(m.iqn), ikw(m.ikn);
@@ -435,7 +481,15 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
     const auto kspool = rd(*d.q, d.c.ks, P * k::qsa_page_scale_floats(s)), vspool = rd(*d.q, d.c.vs, P * k::qsa_page_vscale_floats(s));
     const auto kcpool = rd16(*d.q, d.c.kc, P * k::qsa_page_kc_elems());
     auto slot_of = [&](int tok, int kh) { return (static_cast<size_t>(d.pages[tok / 64]) * hkv + kh) * 64 + tok % 64; };
+    // a 4-bit row's value: two int4 codes per byte (dim 2j low), one bf16 scale per 32 dims
+    auto v4_val = [&](const std::vector<uint8_t> &pool, const std::vector<float> &sp, size_t slot, int dd) {
+      const int byte = pool[slot * (D / 2) + dd / 2], nib = dd & 1 ? byte >> 4 : byte & 0xF;
+      uint16_t sb;
+      std::memcpy(&sb, reinterpret_cast<const uint8_t *>(sp.data()) + (slot * k::kQsaV4Scales + dd / k::kQsaV4Group) * 2, 2);
+      return static_cast<float>(nib >= 8 ? nib - 16 : nib) * k::bf16_value(sb);
+    };
     auto kv_val = [&](const std::vector<uint8_t> &pool, const std::vector<float> &sp, size_t slot, int dd) {
+      if (k4 && &pool == &kpool) return v4_val(pool, sp, slot, dd);
       if (i8) return static_cast<float>(static_cast<int8_t>(pool[slot * D + dd])) * sp[slot];
       uint16_t b;
       std::memcpy(&b, &pool[(slot * D + dd) * 2], 2);
@@ -456,6 +510,10 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
       for (int h = 0; h < hq; ++h) {  // q
         for (int j = 0; j < D; ++j) v[j] = bfr(y[static_cast<size_t>(r) * ldy + h * 2 * D + j]);
         k::qsa_ref_norm_rope(v.data(), qnw.data(), D, rr, s.eps, o.data());
+        if (k4) {  // k4v4: q rotated per 32-dim block, one bf16 rounding
+          k::vrot_ref(o.data(), D);
+          for (auto &x : o) x = bfr(x);
+        }
         cmp[0].add_rowf(&qd[(static_cast<size_t>(r) * hq + h) * D], o.data(), D);
       }
       for (int h = 0; h < 4; ++h) {  // iq
@@ -471,11 +529,21 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
         if (i8) {
           std::vector<int8_t> cd(D);
           float sc;
-          k::qsa_ref_i8(o.data(), D, cd.data(), &sc);
-          for (int j = 0; j < D; ++j) kref[j] = static_cast<float>(cd[j]) * sc;
+          if (k4) {  // k4v4: the host's codes of the rotated key
+            uint16_t gs[k::kQsaV4Scales];
+            std::vector<float> kr(o);
+            k::vrot_ref(kr.data(), D);
+            k::qsa_ref_v4(kr.data(), cd.data(), gs);
+            for (int j = 0; j < D; ++j) kref[j] = static_cast<float>(cd[j]) * k::bf16_value(gs[j / k::kQsaV4Group]);
+          } else {
+            k::qsa_ref_i8(o.data(), D, cd.data(), &sc);
+            for (int j = 0; j < D; ++j) kref[j] = static_cast<float>(cd[j]) * sc;
+          }
           if (v4) {
             uint16_t gs[k::kQsaV4Scales];
-            k::qsa_ref_v4(vv.data(), cd.data(), gs);
+            std::vector<float> vr(vv);
+            if (vrot) k::vrot_ref(vr.data(), D);  // int8-v4h: the codes of the rotated row (stored as such)
+            k::qsa_ref_v4(vr.data(), cd.data(), gs);
             for (int j = 0; j < D; ++j) vref[j] = static_cast<float>(cd[j]) * k::bf16_value(gs[j / k::kQsaV4Group]);
           } else {
             k::qsa_ref_i8(vv.data(), D, cd.data(), &sc);
@@ -523,6 +591,8 @@ Trace run_plan(Card &d, const Model &m, const std::vector<Step> &plan, uint32_t 
             K[t2 * D + j] = kv_val(kpool, kspool, slot_of(toks[t2], kh), j);
             V[t2 * D + j] = v_val(slot_of(toks[t2], kh), j);
           }
+        if (vrot)  // int8-v4h: the stored rows back in the original basis (H32 / sqrt 32 is its own inverse)
+          for (size_t t2 = 0; t2 < toks.size(); ++t2) k::vrot_ref(V.data() + t2 * D, D);
         for (int hh = 0; hh < s.grp(); ++hh) {
           const int h = kh * s.grp() + hh;
           std::vector<double> oo(D);
@@ -557,12 +627,17 @@ void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *
   bool sel_ok = true;
   double serr = 0;
   const Trace t = run_plan(d, m, plan, 1000, 0, check, cmp, &sel_ok, &serr, kvc);
+  digest(dkey(d.s, kv_name(kv), "decode out"), Fnv().add_all(t.out));
+  digest(dkey(d.s, kv_name(kv), "decode attn"), Fnv().add_all(t.attn));
+  digest(dkey(d.s, kv_name(kv), "decode sel"), Fnv().add_all(t.sel));
   char what[600];
   const bool i8 = k::qsa_kv_scaled(kv);
   std::printf("%s, %s KV: %zu steps to position %d, %zu checked\n", tag, kv_name(kv), plan.size(), plan.back().pos + plan.back().rows,
               check.size());
-  std::snprintf(what, sizeof what, "%s q (norm + rope) vs reference from the device's projections: %s", tag, cmp[0].text().c_str());
-  expect(cmp[0].ok(1.0 / 128, 0.01), what);
+  const bool k4 = k::qsa_kv_k4(kv);
+  std::snprintf(what, sizeof what, "%s q (norm + rope%s) vs reference from the device's projections: %s", tag, k4 ? " + rotation" : "", cmp[0].text().c_str());
+  // (k4v4: a q element one ulp off before the rotation moves the 32 rotated values of its block a little: more flips)
+  expect(cmp[0].ok(1.0 / 128, k4 ? 0.1 : 0.01), what);
   std::snprintf(what, sizeof what, "%s iq: %s", tag, cmp[1].text().c_str());
   expect(cmp[1].ok(1.0 / 128, 0.01), what);
   std::snprintf(what, sizeof what, "%s K as stored vs reference: %s; V: %s", tag, kvc[0].text().c_str(), kvc[1].text().c_str());
@@ -570,7 +645,13 @@ void test_decode(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *
   // a code by one step; V (no norm) is exact for every dtype. int8 code x scale is not a bf16 value, so
   // BoundCmp's "differ from bf16(ref)" count is no measure there: the bound alone decides.
   const double kv_frac = i8 ? 1.0 : 0.0;
-  expect(kvc[0].ok(i8 ? 1.0 / 16 : 1.0 / 128, i8 ? 1.0 : 0.01) && kvc[1].ok(1e-9, kv_frac), what);
+  if (k4) {  // k4v4: a 4-bit code step is ~1 / 3 of a row's rms: K == the host's codes of the rotated key but where the
+             // device's normed key differs by an ulp (rare), then by at most a step
+    std::printf("  k4v4 K: %zu / %zu stored values == the host's codes x scales (%.3f %%)\n", kvc[0].exact, kvc[0].n, 100.0 * kvc[0].exact / std::max<size_t>(1, kvc[0].n));
+    expect(kvc[0].exact >= 0.99 * kvc[0].n && kvc[0].scaled <= 0.75 && kvc[1].ok(1e-9, kv_frac), what);
+  } else {
+    expect(kvc[0].ok(i8 ? 1.0 / 16 : 1.0 / 128, i8 ? 1.0 : 0.01) && kvc[1].ok(1e-9, kv_frac), what);
+  }
   std::snprintf(what, sizeof what, "%s compressed keys vs reference from the raw keys: %s", tag, cmp[2].text().c_str());
   expect(cmp[2].ok(1.0 / 64, 0.01), what);
   std::snprintf(what, sizeof what, "%s scores vs reference from the device's iq / kc: worst error %.2e of sum |products| (fp32 order)", tag, serr);
@@ -774,7 +855,7 @@ void test_cards_split(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const c
   int reach = 0;  // positions [0, reach) written at some step (speculative rows run past the kept ones)
   for (const auto &st : plan) reach = std::max(reach, st.pos + st.rows);
   const auto &s1 = one.s;
-  const int krow = 256 * s1.kv_elem(), vrow = s1.v_row_bytes(), vsb = s1.v_scale_bytes();
+  const int krow = s1.k_row_bytes(), vrow = s1.v_row_bytes(), vsb = s1.v_scale_bytes();
   const size_t P1 = one.pool_pages;
   const auto k1 = rd(*one.q, one.c.k, P1 * k::qsa_page_kv_bytes(s1)), v1 = rd(*one.q, one.c.v, P1 * k::qsa_page_v_bytes(s1));
   const auto ks1 = rd(*one.q, reinterpret_cast<const uint8_t *>(one.c.ks), P1 * k::qsa_page_scale_floats(s1) * 4);
@@ -919,9 +1000,9 @@ void test_cards_owner(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const c
 // (o_proj over arbitrary bf16 attn values, another k order) gets the step bound. Chunks: at 6
 // (inside the first blocks: the ring), and at 2,000 across the 512-block budget (batches with and
 // without score / select).
-Model make_int_model(int H, uint32_t seed) {
+Model make_int_model(int H, uint32_t seed, int q_heads = 24) {
   Model m;
-  m.s = k::QsaShape{H, 24, 2, 1, 0, 1e-6f, k::QsaKv::i8};
+  m.s = k::QsaShape{H, q_heads, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> c127(-127, 127), c3(-3, 3);
   std::normal_distribution<float> nd(0.f, 1.f);
@@ -1039,6 +1120,13 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
   unsetenv("XEN_QSA_PF_TILES");
   const Got b8 = path(true);
   if (pf_env) setenv("XEN_QSA_PF_TILES", pf_keep.c_str(), 1);
+  {
+    const std::string at = "rows " + std::to_string(M) + " at " + std::to_string(p0) + " ";
+    digest(dkey(s, kv_name(kv), (at + "decode-path attn").c_str()), Fnv().add(a.attn).add(a.out).add(a.next));
+    digest(dkey(s, kv_name(kv), (at + "decode-path kv").c_str()), Fnv().add(a.k).add(a.v).add(a.ks).add(a.vs).add(a.kc).add(a.ring));
+    digest(dkey(s, kv_name(kv), (at + "tiles1 attn").c_str()), Fnv().add(b.attn).add(b.out).add(b.next));
+    digest(dkey(s, kv_name(kv), (at + "tiles8 attn").c_str()), Fnv().add(b8.attn).add(b8.out).add(b8.next));
+  }
   BoundCmp oc, ac8, oc8;
   for (int r = 0; r < M; ++r) oc8.add_rowf(&b8.out[static_cast<size_t>(r) * H], &a.out[static_cast<size_t>(r) * H], H);
   {
@@ -1219,7 +1307,7 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
     const size_t P = d[0].d.pool_pages;
     if (split) {  // each card's half pages == one card's rows of its kv head at the positions it owns
       const auto &s1 = one.d.s;
-      const int krow = 256 * s1.kv_elem(), vrow = s1.v_row_bytes();
+      const int krow = s1.k_row_bytes(), vrow = s1.v_row_bytes();
       const auto k1 = rd(*one.d.q, one.d.c.k, P * k::qsa_page_kv_bytes(s1)), v1 = rd(*one.d.q, one.d.c.v, P * k::qsa_page_v_bytes(s1));
       for (int c = 0; c < C; ++c) {
         const auto kc = rd(*d[c].d.q, d[c].d.c.k, P * k::qsa_page_kv_bytes(d[c].d.s)), vc = rd(*d[c].d.q, d[c].d.c.v, P * k::qsa_page_v_bytes(d[c].d.s));
@@ -1519,10 +1607,15 @@ void fill_random(Card &d, const k::QsaCache &c, size_t pages, uint32_t seed) {
     auto *k16 = reinterpret_cast<uint16_t *>(kb.data()), *v16 = reinterpret_cast<uint16_t *>(vb.data());
     for (size_t i = 0; i < kb.size() / 2; ++i) k16[i] = k::bf16_bits(uv(rng)), v16[i] = k::bf16_bits(uv(rng));
   } else {
-    for (auto &v : kb) v = static_cast<uint8_t>(static_cast<int8_t>(c127(rng)));
+    for (auto &v : kb) v = k::qsa_kv_k4(s.kv) ? static_cast<uint8_t>(byte(rng)) : static_cast<uint8_t>(static_cast<int8_t>(c127(rng)));
     for (auto &v : vb) v = k::qsa_kv_v4(s.kv) ? static_cast<uint8_t>(byte(rng)) : static_cast<uint8_t>(static_cast<int8_t>(c127(rng)));
     std::vector<float> ks(pages * k::qsa_page_scale_floats(s)), vs(pages * k::qsa_page_vscale_floats(s));
-    for (auto &v : ks) v = us(rng);
+    if (k::qsa_kv_k4(s.kv)) {  // k4v4: K's bf16 scales, one per 32 dims
+      auto *b = reinterpret_cast<uint16_t *>(ks.data());
+      for (size_t i = 0; i < ks.size() * 2; ++i) b[i] = k::bf16_bits(us(rng) * 10.f);
+    } else {
+      for (auto &v : ks) v = us(rng);
+    }
     if (k::qsa_kv_v4(s.kv)) {
       auto *b = reinterpret_cast<uint16_t *>(vs.data());
       for (size_t i = 0; i < vs.size() * 2; ++i) b[i] = k::bf16_bits(us(rng) * 10.f);
@@ -1638,7 +1731,7 @@ std::vector<uint8_t> path_state(TreeRig &g, int card, int slot, int p0, int n) {
   Card &d = g.d[card];
   const k::QsaCache &c = g.c[card];
   const auto &s = d.s;
-  const int hkv = s.hkv(), krow = 256 * s.kv_elem(), vrow = s.v_row_bytes(), vsb = s.v_scale_bytes();
+  const int hkv = s.hkv(), krow = s.k_row_bytes(), vrow = s.v_row_bytes(), vsb = s.v_scale_bytes(), ksb = s.k_scale_bytes();
   const bool scaled = k::qsa_kv_scaled(s.kv);
   const int t0 = std::max(0, p0 - 3), t1 = p0 + n, ways = s.kv_ways(), ptok = s.page_tokens();
   auto page_of = [&](int t) { return static_cast<size_t>(g.table[static_cast<size_t>(slot) * g.lp + t / k::kQsaPage]); };
@@ -1654,7 +1747,7 @@ std::vector<uint8_t> path_state(TreeRig &g, int card, int slot, int p0, int n) {
       take(c.k, sl * krow, krow);
       take(c.v, sl * vrow, vrow);
       if (scaled) {
-        take(c.ks, sl * 4, 4);
+        take(c.ks, sl * ksb, ksb);
         take(c.vs, sl * vsb, vsb);
       }
     }
@@ -1890,30 +1983,46 @@ void test_every(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *t
   free_card(f, e);
 }
 
+// XEN_TEST_QSA_ONLY=a,b,...: run only these sections (default: all of them)
+bool section(const char *name) {
+  const char *e = std::getenv("XEN_TEST_QSA_ONLY");
+  if (!e || !*e) return true;
+  const std::string list = std::string(",") + e + ",";
+  return list.find(std::string(",") + name + ",") != std::string::npos;
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
     const bool two = loader.size() > 1;
     xenithium::Fabric f(loader, two ? std::vector<size_t>{0, 1} : std::vector<size_t>{0});
-    test_select(f);
+    if (section("select")) test_select(f);
     const Model model = make_model(2560, 21);
-    test_decode(f, model, k::QsaKv::i8, "model dims (h 2560, 24 q / 2 kv heads)");
-    test_decode(f, model, k::QsaKv::bf16, "model dims (h 2560, 24 q / 2 kv heads)");
-    test_decode(f, model, k::QsaKv::i8v4, "model dims (h 2560, 24 q / 2 kv heads)");  // K int8, V int4
-    test_segments(f, model, k::QsaKv::i8, "model dims, int8 KV:");
-    test_segments(f, model, k::QsaKv::i8v4, "model dims, int8-v4 KV:");
-    test_every(f, model, k::QsaKv::i8v4, "model dims");
-    test_every(f, model, k::QsaKv::bf16, "model dims");
+    if (section("decode")) {
+      test_decode(f, model, k::QsaKv::i8, "model dims (h 2560, 24 q / 2 kv heads)");
+      test_decode(f, model, k::QsaKv::bf16, "model dims (h 2560, 24 q / 2 kv heads)");
+      test_decode(f, model, k::QsaKv::i8v4, "model dims (h 2560, 24 q / 2 kv heads)");  // K int8, V int4
+    }
+    if (section("segments")) {
+      test_segments(f, model, k::QsaKv::i8, "model dims, int8 KV:");
+      test_segments(f, model, k::QsaKv::i8v4, "model dims, int8-v4 KV:");
+    }
+    if (section("every")) {
+      test_every(f, model, k::QsaKv::i8v4, "model dims");
+      test_every(f, model, k::QsaKv::bf16, "model dims");
+    }
     // draft trees on one card (every KV dtype, every context), two cards (int8, one context)
-    test_tree_refusals(f, model);
-    for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, model, kv, {1500, 3000, 9000, 16400}, "trees");
-    if (f.size() > 1) test_trees(f, 2, model, k::QsaKv::i8, {9000}, "trees");
-    if (f.size() > 1) {
+    if (section("trees")) {
+      test_tree_refusals(f, model);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, model, kv, {1500, 3000, 9000, 16400}, "trees");
+      if (f.size() > 1) test_trees(f, 2, model, k::QsaKv::i8, {9000}, "trees");
+    }
+    if (f.size() > 1 && section("cards")) {
       test_cards(f, model, k::QsaKv::i8, "int8 KV");
       test_cards(f, model, k::QsaKv::bf16, "bf16 KV");
       test_cards(f, model, k::QsaKv::i8v4, "int8-v4 KV");
     }
-    if (loader.size() >= 4) {  // TP4 (a kv head on two cards, 6 q heads per card)
+    if (loader.size() >= 4 && section("cards")) {  // TP4 (a kv head on two cards, 6 q heads per card)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       test_cards(f4, model, k::QsaKv::i8, "int8 KV");
       test_cards(f4, model, k::QsaKv::bf16, "bf16 KV");
@@ -1932,12 +2041,97 @@ int main() {
     } else {
       std::printf("[SKIP] four-card QSA: %zu card(s) visible\n", loader.size());
     }
-    {
+    if (section("rows")) {
       const Model im = make_int_model(2560, 23);
       test_rows(f, im, k::QsaKv::i8, 6, 37, "integer data,");
       test_rows(f, im, k::QsaKv::i8, 2000, 300, "integer data,");
       test_rows(f, im, k::QsaKv::bf16, 2000, 300, "integer data,");
       test_rows(f, im, k::QsaKv::i8v4, 2000, 300, "integer data,");
+    }
+    // The six-q-head attention instance (four cards' 6 of a kv head's 12) on one card: a 12 q / 2 kv head model, every
+    // head of a kv head in one work-group as at TP4 (the same instance and bits per head), against the references.
+    if (section("g6")) {
+      const Model m6 = make_model(2560, 21, 12), im6 = make_int_model(2560, 23, 12);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m6, kv, "group 6 (h 2560, 12 q / 2 kv heads)");
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im6, kv, 2000, 300, "group 6, integer data,");
+    }
+    // int8-v4h: V rotated per 32-dim block (Flash-Next's group 12 and Qwen4's 8): stored codes == the host's codes of the
+    // rotated row, attention vs the reference over the stored rows rotated back; rows == decode, trees == chains
+    // (sections v4h, v4h-trees, v4h-rows)
+    {
+      const k::QsaKv kv = k::QsaKv::i8v4h;
+      if (section("v4h")) {
+        const Model m8 = make_model(2048, 31, 16);
+        test_decode(f, model, kv, "model dims (h 2560, 24 q / 2 kv heads)");
+        test_decode(f, m8, kv, "group 8 (h 2048, 16 q / 2 kv heads)");
+        test_segments(f, m8, kv, "group 8, int8-v4h KV:");
+        test_every(f, m8, kv, "group 8");
+        if (f.size() > 1) test_cards(f, m8, kv, "group 8, int8-v4h KV");
+      }
+      if (section("v4h-trees")) test_trees(f, 1, make_model(2048, 31, 16), kv, {1500, 9000}, "group 8 trees");
+      if (section("v4h-rows")) {
+        test_rows(f, make_int_model(2560, 23), kv, 2000, 300, "integer data,");
+        test_rows(f, make_int_model(2048, 33, 16), kv, 2000, 300, "group 8, integer data,");
+      }
+    }
+    // k4v4: K and V 4-bit (rotated; q rotated alike), groups 12 and 8: stored codes == the host's codes of the rotated
+    // rows, attention vs the reference over q' . K' (rotated basis) and V rotated back; rows == decode, trees == chains
+    // (sections k4v4, k4v4-trees, k4v4-rows)
+    if (section("k4v4-trees")) {
+      test_trees(f, 1, make_model(2048, 31, 16), k::QsaKv::k4v4, {1500, 9000}, "group 8 trees");
+      test_trees(f, 1, model, k::QsaKv::k4v4, {9000}, "trees");
+    }
+    if (section("k4v4-rows")) {
+      const Model im8 = make_int_model(2048, 33, 16);
+      test_rows(f, make_int_model(2560, 23), k::QsaKv::k4v4, 2000, 300, "integer data,");
+      test_rows(f, im8, k::QsaKv::k4v4, 6, 37, "group 8, integer data,");
+      test_rows(f, im8, k::QsaKv::k4v4, 2000, 300, "group 8, integer data,");
+    }
+    if (section("k4v4")) {
+      const k::QsaKv kv = k::QsaKv::k4v4;
+      const Model m8 = make_model(2048, 31, 16);
+      test_decode(f, model, kv, "model dims (h 2560, 24 q / 2 kv heads)");
+      test_decode(f, m8, kv, "group 8 (h 2048, 16 q / 2 kv heads)");
+      test_segments(f, m8, kv, "group 8, k4v4 KV:");
+      test_every(f, m8, kv, "group 8");
+      if (f.size() > 1) test_cards(f, m8, kv, "group 8, k4v4 KV");
+      // the refusals: four cards' 6 heads per card, the KV split by tokens
+      bool refused = false;
+      try {
+        Model m6 = make_model(2560, 21, 12);
+        Card d6 = make_card(f, 0, m6, 1, kv, 1, false, 0);
+        try {
+          run_step(d6, Step{0, 1, 0}, bits(make_x(m6.s.hidden, 1)), nullptr, 0, 0);
+          d6.q->wait_and_throw();
+        } catch (const std::invalid_argument &) {
+          refused = true;
+        }
+        free_card(f, d6);
+      } catch (const std::invalid_argument &) {
+        refused = true;
+      }
+      expect(refused, "k4v4 with 6 q heads per card and kv head refuses");
+    }
+    // Qwen4-35B-A3B's group: 16 q / 2 kv heads = 8 q heads per kv head, one 8-row DPAS call (one card: 2 kv heads x 8; two
+    // cards: one kv head and its 8 q heads each)
+    // (sections g8, g8-trees, g8-rows)
+    {
+      const Model m8 = make_model(2048, 31, 16);
+      const char *t8 = "group 8 (h 2048, 16 q / 2 kv heads)";
+      if (section("g8")) {
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m8, kv, t8);
+        test_segments(f, m8, k::QsaKv::i8v4, "group 8, int8-v4 KV:");
+        test_every(f, m8, k::QsaKv::i8v4, t8);
+        if (f.size() > 1)
+          for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_cards(f, m8, kv, (std::string("group 8, ") + kv_name(kv) + " KV").c_str());
+      }
+      if (section("g8-trees"))
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, m8, kv, {1500, 9000}, "group 8 trees");
+      if (section("g8-rows")) {
+        const Model im8 = make_int_model(2048, 33, 16);
+        test_rows(f, im8, k::QsaKv::i8, 6, 37, "group 8, integer data,");
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
+      }
     }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
