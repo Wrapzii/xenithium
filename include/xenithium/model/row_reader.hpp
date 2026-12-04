@@ -2,7 +2,8 @@
 // Model-agnostic: a table is a list of segments (file, absolute offset of its first row, rows),
 // concatenated in order, every row `row_bytes` long. A gather of n row ids reads each row with
 // one pread on a pool of threads (the caller works too) and returns when all are in `out.
-// Reads go through the page cache: rows that repeat (common n-grams) are memory reads.
+// Reads go through the page cache with readahead off (POSIX_FADV_RANDOM): rows that repeat (common n-grams) are memory
+// reads. A failed read is retried a few times (EAGAIN / EIO / short) before the gather throws; slow gathers are logged.
 // A random read from NVMe is latency-bound, so a step's rows are read in parallel.
 #pragma once
 
@@ -36,6 +37,13 @@ class RowReader {
   void gather(const int64_t *ids, size_t n, uint8_t *out);
   // Evict the table's files from the page cache (posix_fadvise DONTNEED; clean pages only).
   void drop_cache() const;
+  // Gathers that take >= ms are counted and logged to stderr (the first, then every 64th): default 50 ms.
+  void set_slow_ms(double ms) { slow_ms_ = ms; }
+  struct Stats {
+    uint64_t gathers = 0, slow = 0, retries = 0;  // retries: reads repeated after EAGAIN / EIO / a short read
+    double mean_ms = 0, max_ms = 0;
+  };
+  Stats stats() const;  // call between gathers
 
  private:
   void work();
@@ -69,6 +77,11 @@ class RowReader {
   std::atomic<size_t> done_{0};
   std::atomic<bool> failed_{false};
   std::string error_;
+  static constexpr int kRetries = 4;  // per read, pauses 4 / 8 / 16 / 32 ms
+  std::atomic<uint64_t> retries_{0};
+  // gather timing (written by the gathering thread only)
+  double slow_ms_ = 50, gather_ms_ = 0, max_ms_ = 0;
+  uint64_t gathers_ = 0, slow_ = 0;
 };
 
 }  // namespace xenithium:model

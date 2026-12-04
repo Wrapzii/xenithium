@@ -1497,6 +1497,22 @@ void row_reader() {
       for (size_t i = 0; i < n; ++i)
         for (size_t b = 0; b < kRowBytes; ++b) bad += out[i * kRowBytes + b] != byte_of(ids[i], b);
     }
+    const auto st = reader.stats();
+    expect(st.gathers == static_cast<uint64_t>(kGathers) && st.retries == 0 && st.max_ms >= st.mean_ms,
+           "row reader: stats count every gather, no retried reads on a healthy file");
+  }
+  {  // a table that claims rows past the file's end: the read is retried, then the gather throws naming the row
+    xenithium::model::RowReader reader({{file.string(), 0, kRows + 8}}, kRowBytes, 4);
+    const int64_t id = kRows + 3;
+    std::vector<uint8_t> out(kRowBytes);
+    std::string what;
+    try {
+      reader.gather(&id, 1, out.data());
+    } catch (const std::exception &e) {
+      what = e.what();
+    }
+    expect(what.find("row " + std::to_string(id)) != std::string::npos && what.find("retries") != std::string::npos && reader.stats().retries == 4,
+           "row reader: a short read is retried 4 times, then the gather throws naming the row (" + what + ")");
   }
   fs::remove_all(dir);
   expect(bad == 0, "row reader: 20,000 gathers of 1-64 rows on 32 threads, each into a fresh buffer: every row in place when gather returns (" +
