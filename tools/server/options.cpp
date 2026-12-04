@@ -65,6 +65,10 @@
 // --prefill-fetch N [0] qwen38 on two cards: VRAM for N cold expert blobs per layer, three times per card; a prompt
 //   call of 4,096 rows and more copies each layer's cold experts (up to N) into it on the copy engine while the layers
 //   before it compute, instead of its MoE reading them over PCIe (0 = off); identical output
+// --graphs-ahead-max N [65536] qwen38: the warm-up records the step and drafter graphs of the QSA bound buckets up to N
+//   tokens of context ahead (0 = every bucket up to the capacity); a longer bucket's graphs record on a step's first use
+//   (~10 ms a graph, once). The graphs past 64K cost 1.3-1.5 GiB a card at 16 slots, VRAM the warm-up takes out of
+//   --reserve; identical output
 // --prefill-graphs 0|1 [0] qwen38: a prompt call of fewer than 128 rows replays its layers from a recorded graph per
 //   card once its shape (rows, position bucket, wire parities; any slot) has run twice; identical output, 1-2 ms less
 //   per such call on two or four cards, 20-60 ms to record a shape
@@ -252,6 +256,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--yarn-tiers", "on|off", str(o.yarn_tiers)},
       {"--threads", "N", i32(o.threads)},
       {"--graphs", "0|1", on(o.graphs)},
+      {"--graphs-ahead-max", "N", i64(o.graphs_ahead_max)},
       // prefill
       {"--prefill-chunk", "N", i32(o.prefill_chunk)},
       {"--prefill-stall-ms", "MS", f64(o.prefill_stall_ms)},
@@ -423,6 +428,7 @@ int validate(const serve::Options &o) {
   if (o.unequal_segments != 0 && o.unequal_segments != 1) return bad("--unequal-segments takes 0 or 1");
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");
   if (o.conf_rows != 0 && o.conf_rows != 1) return bad("--conf-rows takes 0 or 1");
+  if (o.graphs_ahead_max < 0) return bad("--graphs-ahead-max takes 0 (every bucket) or a context in tokens");
   if (o.prefill_short < 0 || o.prefill_short > 32) return bad("--prefill-short takes 0 (off) .. 32 rows");
   if (o.prefill_gemm_rows < 128 || o.prefill_gemm_rows > 4096) return bad("--prefill-gemm-rows takes 128 .. 4096 rows per call");
   if (o.prefill_fetch < 0 || o.prefill_fetch > 512) return bad("--prefill-fetch takes 0 (off) .. 512 expert blobs per layer");

@@ -304,7 +304,14 @@ class Backend final : public serve::Backend {
     // the layouts cover (up to kLayoutBoundMax), then the layouts there, then the longer buckets. The graph VRAM the
     // floors leave thus goes to the layouts that every step of an agent conversation can take before graphs that only
     // steps past kLayoutBoundMax replay (those record on first use once the floor is reached).
-    const auto buckets = m.bound_buckets();
+    auto buckets = m.bound_buckets();
+    if (o_.graphs_ahead_max > 0) {  // --graphs-ahead-max: the longer buckets record on first use
+      const size_t all = buckets.size();
+      std::erase_if(buckets, [&](int64_t b) { return b > o_.graphs_ahead_max; });
+      if (buckets.size() < all)
+        std::fprintf(stderr, "server: bound-bucket graphs past %lld tokens record on first use (%zu of %zu buckets ahead; --graphs-ahead-max)\n",
+                     static_cast<long long>(o_.graphs_ahead_max), buckets.size(), all);
+    }
     const bool conf_layouts = o_.conf_rows != 0;
     const auto split = conf_layouts ? std::upper_bound(buckets.begin(), buckets.end(), kLayoutBoundMax) : buckets.begin();
     record_buckets_ahead({buckets.begin(), split});

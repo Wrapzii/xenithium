@@ -39,6 +39,9 @@ struct Options {
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
   int threads = 16;
   bool graphs = true;
+  // qwen38: the bound-bucket step / drafter graphs the warm-up records ahead, up to this many tokens of context (0 = up
+  // to the capacity); the longer buckets record on first use (--graphs-ahead-max)
+  int64_t graphs_ahead_max = 65536;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
 
   // ---- prefill ----
