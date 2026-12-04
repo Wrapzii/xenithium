@@ -29,6 +29,9 @@ namespace xenithium::arch::qwen35 {
 
 namespace {
 
+// The cards these archs run on: --tp 1 one, else two (serve::cards_for refuses --tp 4 here, qwen38's).
+int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : 2; }
+
 // The settings as this arch serves them: `auto` values resolved, options the arch has no use for switched off.
 serve::Options resolve(serve::Options o, std::string_view arch_id) {
   const bool llama = arch_id == "llama", flint = arch_id == "flint";
@@ -224,7 +227,7 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   constexpr double G = 1073741824.0;
   const serve::Options o = resolve(opt, arch_id);
   const bool llama = arch_id == "llama", flint = arch_id == "flint", dense27 = !llama && !flint;
-  const int C = o.tp == 1 ? 1 : 2;
+  const int C = cards_of(o);
   if (!dense27 && o.slots > 8) throw serve::OptionError("slots 1..8 (arch " + std::string(arch_id) + ")");  // (the model's check)
   const double half = 2.0 / C;  // what splits over the cards by head or row: a TP2 card holds half of it
   const auto ck = model::Checkpoint::open(o.model_dir);
@@ -328,7 +331,8 @@ std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, st
   const double page = kvb * kPage;
   // the load's own check on its first pool (Model: 1.5 GiB kept for the runtime's first use; what the warm-up and the
   // staged parts take later is still free then)
-  const double later = (o.warmup ? first_use : 0.0) + staged + (dense27 && block ? 0.09 : 0.0);  // (a block drafter's load line: 0.09 more)
+  // (the image tower is staged too, but the load's check keeps it free: ModelOptions::later_bytes)
+  const double later = (o.warmup ? first_use : 0.0) + staged - (vp.on ? vp.max_gib() : 0.0) + (dense27 && block ? 0.09 : 0.0);  // (a block drafter's load line: 0.09 more)
   const int64_t fit0 = static_cast<int64_t>(std::max(0.0, room + (later - 1.5) * G - rings) / page);
   const int64_t fit = static_cast<int64_t>(std::max(0.0, room - reserve * G - rings) / page);
   int64_t pool = 0;
@@ -372,13 +376,14 @@ class Backend final : public serve::Backend {
     const bool flint = arch_id == "flint";
     if (o_.vision && arch_id != "qwen35")  // llama / flint checkpoints carry no vision tower
       throw serve::OptionError("--vision 1: arch " + std::string(arch_id) + " has no image input");
-    const serve::VisionPlan vp = serve::vision_plan(o_, cfg, o_.tp == 1 ? 1 : 2);
+    const serve::VisionPlan vp = serve::vision_plan(o_, cfg, cards_of(o_));
     ModelOptions mo = model_options(o_, flint);
     if (!o_.lora.empty())  // a bad adapter ends the start here (exit 2), before the cards are opened
-      lora_vram(o_, arch_id == "llama" ? arch::llama::parse_config(cfg) : Config::parse(cfg), o_.tp == 1 ? 1 : 2, mo.prefill_chunk);
+      lora_vram(o_, arch_id == "llama" ? arch::llama::parse_config(cfg) : Config::parse(cfg), cards_of(o_), mo.prefill_chunk);
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true), false);  // no queue profiling
     mo.loader = loader_.get();
+    mo.later_bytes = vp.bytes;  // the tower loads after the model: its VRAM stays free in the load's KV checks
     model_ = std::make_unique<Model>(*fab_, o_.model_dir, mo);
     StepOptions so;
     so.wire_bf16 = o_.wire == "bf16";

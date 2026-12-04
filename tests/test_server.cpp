@@ -17,10 +17,12 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <numeric>
 #include <set>
 #include <span>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "xenithium/util/image.hpp"
@@ -610,6 +612,13 @@ class FakeModel final : public core::StepModel {
   void snap_fork(int dst, int src, int id) override {
     const FSnap &f = fsnaps.at(static_cast<size_t>(id));
     held_pages_.resize(hist_.size(), 0);
+    shared_pages_.resize(hist_.size(), 0);
+    if (fork_shares && pool_pages > 0) {  // the pages below the snapshot become the source's (counted once)
+      const int n = static_cast<int>(f.hist.size() / kPage);
+      int &h = held_pages_[static_cast<size_t>(dst)];
+      if (n > h) shared_pages_[static_cast<size_t>(dst)] = n - h, h = n;
+      ++shared_forks;
+    }
     const bool dst_pages = pool_pages <= 0 || static_cast<size_t>(held_pages_[static_cast<size_t>(dst)]) * kPage >= f.hist.size();
     if (!f.used || f.slot != src || dst == src || !rows_match(src, f.hist) || !dst_pages) ++errors, ++snap_errors;
     if (!tier_limits.empty() && tier_of(dst) != f.tier) ++errors, ++tier_misses;  // the engine set dst's tier at begin
@@ -635,6 +644,8 @@ class FakeModel final : public core::StepModel {
     held_pages_.resize(hist_.size(), 0);
     int &h = held_pages_.at(static_cast<size_t>(s));
     h = std::min(h, static_cast<int>((tokens + kPage - 1) / kPage));
+    shared_pages_.resize(hist_.size(), 0);
+    shared_pages_[static_cast<size_t>(s)] = std::min(shared_pages_[static_cast<size_t>(s)], h);
   }
   int64_t kv_held_tokens(int s) const override {
     return pool_pages <= 0 || static_cast<size_t>(s) >= held_pages_.size() ? 0 : static_cast<int64_t>(held_pages_[static_cast<size_t>(s)]) * kPage;
@@ -677,9 +688,16 @@ class FakeModel final : public core::StepModel {
   static constexpr int kPage = 8;
   int pool_pages = 0;
   int64_t kv_pool_tokens() const override { return static_cast<int64_t>(pool_pages) * kPage; }
+  // StepModel:kv_fork_shares: a fork maps dst's pages below the snapshot onto the source's (shared_pages_: those
+  // dst holds without taking them from the pool)
+  bool fork_shares = false;
+  int shared_forks = 0;
+  std::vector<int> shared_pages_;
+  bool kv_fork_shares() const override { return fork_shares; }
   int64_t kv_free_tokens() const override {
     int held = 0;
     for (int h : held_pages_) held += h;
+    for (int h : shared_pages_) held -= h;
     return static_cast<int64_t>(pool_pages - held) * kPage;
   }
   bool kv_reserve(int s, int64_t tokens) override {
@@ -698,6 +716,8 @@ class FakeModel final : public core::StepModel {
     if (pool_pages <= 0) return;
     held_pages_.resize(hist_.size(), 0);
     held_pages_.at(static_cast<size_t>(s)) = 0;
+    shared_pages_.resize(hist_.size(), 0);
+    shared_pages_[static_cast<size_t>(s)] = 0;
   }
   int max_held = 0, kv_misses = 0;
   // KV lending (qwen38-like): lend_keep > 0 = a slot holding more than lend_keep tokens keeps lent experts
@@ -3160,6 +3180,51 @@ struct FakeMedia final : xenithium::server::MediaHook {
   int32_t vision_end() const override { return ve; }
 };
 
+// A message that quotes a placeholder's text (a pasted chat log, engine source) next to a real image: the quote is read
+// as text, the image fills the template's placeholder; a request without media keeps the tokenizer's plain encoding.
+template <class Body>
+void test_placeholder_literals(const std::string &base, RecEngine &rec, const FakeMedia &media, const text::Tokenizer &tok,
+                               const text::ChatFormat &chat, const std::string &img_obj, Body body) {
+  const std::string quote = "Quoted: <|video_pad|> and <|image_pad|>, twice <|image_pad|>.";
+  {  // the tokenizer: spans read their bytes as text, no spans == encode(text)
+    const text::Tokenizer::TextSpan spans[] = {{.begin = 8, .end = 21}, {.begin = 26, .end = 39}};
+    const auto plain = tok.encode(quote), as_text = tok.encode(quote, spans);
+    const bool same = tok.encode(quote, {}) == plain;
+    const auto pads = std::count(as_text.begin(), as_text.end(), media.pad) + std::count(as_text.begin(), as_text.end(), media.vpad);
+    expect(same && pads == 1 && tok.decode(as_text, false) == quote,
+           "tokenizer: bytes inside an as-text span are not parsed as special tokens (" + std::to_string(pads) + " left of 3), no spans == encode");
+  }
+  auto last_prompt = [&] {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    return rec.got.empty() ? std::vector<int32_t>{} : rec.got.back().first;
+  };
+  const std::string tools =
+      R"(,"tools":[{"type":"function","function":{"name":"look","description":"reads <|image_pad|> tokens","parameters":{"type":"object","properties":{}}}}])";
+  int st = 0;
+  const auto v = post(base + "/v1/chat/completions", body(R"({"type":"text","text":")" + quote + R"("},)" + img_obj, tools), &st);
+  if (st != 200) std::printf("  quoted placeholders: %s\n", json::dump(v).c_str());
+  const auto got = last_prompt();
+  const int64_t img0 = media.next - 1000;
+  int image_ids = 0;
+  for (int32_t t : got) image_ids += t >= img0 && t < img0 + 1000;
+  const auto pads = std::count(got.begin(), got.end(), media.pad) + std::count(got.begin(), got.end(), media.vpad);
+  const std::string text = tok.decode(got, false);
+  expect(st == 200 && pads == 0 && image_ids > 0 && text.find(quote) != std::string::npos && text.find("reads <|image_pad|> tokens") != std::string::npos,
+         "server: an image beside text quoting <|image_pad|> / <|video_pad|> (message and tool text): the quotes stay text, the image fills its part (" +
+             std::to_string(st) + ", " + std::to_string(pads) + " placeholder ids left)");
+  // no media: the prompt is the tokenizer's plain encoding of the render, quotes parsed as before
+  int st2 = 0;
+  const std::string req = R"({"messages":[{"role":"user","content":")" + quote + R"("}],"max_tokens":4})";
+  post(base + "/v1/chat/completions", req, &st2);
+  json::Value parsed;
+  json::parse(req, parsed);
+  text::ChatOptions opt;
+  opt.images = true;
+  std::string rendered, err;
+  chat.render(*parsed.get("messages"), nullptr, opt, rendered, err);
+  expect(st2 == 200 && last_prompt() == tok.encode(rendered), "server: text quoting a placeholder without media is encoded as before (" + std::to_string(st2) + ")");
+}
+
 void test_images(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
@@ -3279,6 +3344,7 @@ void test_images(const std::string &tokdir) {
     post(r.base + "/v1/chat/completions", body("{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}"), &st3);
     expect(st3 == 400, "server: a video the hook refuses gets 400 (" + std::to_string(st3) + ")");
   }
+  test_placeholder_literals(r.base, rec, media, tok, *chat, img_obj, body);
   // http(s) image URLs, fetched by the server (a local file server; the fetcher's own gate is test-fetch)
   FileServer files({{"/c.png", png}});
   const std::string url = "http://127.0.0.1:" + std::to_string(files.port());
@@ -3499,6 +3565,69 @@ void test_responses_tools(const std::string &tokdir) {
          "server: /v1/responses stream: function_call item added, argument deltas, arguments done, completed");
 }
 
+// Calls the qwen3_xml reference parser loses (a Hermes JSON body in <tool_call>, a call missing its `<function`
+// prefix) come back as tool calls with finish_reason tool_calls, streamed and not.
+void test_chat_tool_recovery(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const struct {
+    const char *what, *script;
+  } cases[] = {
+      {"a JSON call in <tool_call>",
+       "ok</think>Now the driver:\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"},
+      {"a call missing its <function prefix", "ok</think>Re-running:\n\n=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"},
+  };
+  const std::string tools =
+      "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}]";
+  for (const auto &cs : cases) {
+    core::StubConfig sc;
+    sc.model.name = "test-model";
+    sc.model.max_model_len = 4096;
+    sc.script = tok.encode(cs.script);
+    sc.script.push_back(tok.token_id("<|im_end|>"));
+    sc.eos_ids = {tok.token_id("<|im_end|>")};
+    sc.step_ms = 1;
+    sc.tokens_per_step = 3;
+    sc.slots = 2;
+    core::StubEngine stub(sc);
+    Running r;
+    start_server(r, stub, tok, chat.get());
+    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}]," + tools;
+    int st = 0;
+    const auto v = post(r.base + "/v1/chat/completions", body + "}", &st);
+    const json::Value *c = v.get_array("choices");
+    const json::Value *msg = c && !c->arr.empty() ? c->arr[0].get_object("message") : nullptr;
+    const json::Value *calls = msg ? msg->get_array("tool_calls") : nullptr;
+    const std::string *f = c && !c->arr.empty() ? c->arr[0].get_string("finish_reason") : nullptr;
+    const json::Value *fn = calls && calls->arr.size() == 1 ? calls->arr[0].get_object("function") : nullptr;
+    expect(st == 200 && fn && fn->get_string("name") && *fn->get_string("name") == "get_weather" && fn->get_string("arguments") &&
+               *fn->get_string("arguments") == "{\"city\": \"Paris\"}" && f && *f == "tool_calls",
+           std::string("server: ") + cs.what + " -> a tool call, finish tool_calls (" + json::dump(v).substr(0, 400) + ")");
+    const auto res = xenithium::http::request("POST", r.base + "/v1/chat/completions", body + ",\"stream\":true}", 30);
+    std::string name, args, finish;
+    for (size_t p = 0; (p = res.body.find("data: ", p)) != std::string::npos;) {
+      const size_t e = res.body.find("\n\n", p);
+      json::Value ev;
+      if (json::parse(res.body.substr(p + 6, e - p - 6), ev))
+        if (const json::Value *ch = ev.get_array("choices"); ch && !ch->arr.empty()) {
+          if (const std::string *fr = ch->arr[0].get_string("finish_reason")) finish = *fr;
+          const json::Value *d = ch->arr[0].get_object("delta");
+          if (const json::Value *tc = d ? d->get_array("tool_calls") : nullptr)
+            for (const auto &x : tc->arr)
+              if (const json::Value *xf = x.get_object("function")) {
+                if (const std::string *s = xf->get_string("name")) name += *s;
+                if (const std::string *s = xf->get_string("arguments")) args += *s;
+              }
+        }
+      p = e == std::string::npos ? res.body.size() : e;
+    }
+    expect(res.status == 200 && name == "get_weather" && args == "{\"city\": \"Paris\"}" && finish == "tool_calls",
+           std::string("server stream: ") + cs.what + " -> the same tool call, finish tool_calls (" + name + " " + args + " " + finish + ")");
+  }
+}
+
 // usage.prompt_tokens_details.cached_tokens is the request's own prefix-cache share (the stub's cache: the longest
 // prefix shared with an earlier prompt, up to the last token), on every endpoint, streamed or not
 void test_cached_usage(const std::string &tokdir) {
@@ -3557,6 +3686,79 @@ void test_cached_usage(const std::string &tokdir) {
     const int c = u ? details(*u, "input_tokens_details") : -2;
     expect(in > 1 && c == in - 1, "server: /v1/responses usage reports input_tokens_details.cached_tokens (" + std::to_string(c) + " of " + std::to_string(in) + ")");
   }
+}
+
+// A prompt longer than the window with no max_tokens is a context-length error, not "max_tokens must be at least 1":
+// the default (the room left) is negative there. A sent max_tokens < 1 is still the max_tokens error.
+void test_context_error(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 256;
+  sc.script = tok.encode("The answer is 4.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 1;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  auto message_of = [](const json::Value &v) {
+    const json::Value *e = v.get_object("error");
+    const std::string *m = e ? e->get_string("message") : nullptr;
+    return m ? *m : std::string();
+  };
+  std::string words;
+  for (int i = 0; i < 400; ++i) words += "hello ";  // over 256 tokens whatever the merges
+  const std::string over = "[{\"role\":\"user\",\"content\":\"" + words + "\"}]";
+  int st = 0;
+  auto v = post(r.base + "/v1/chat/completions", "{\"messages\":" + over + "}", &st);
+  std::string m = message_of(v);
+  expect(st == 400 && m.find("maximum context length is 256 tokens") != std::string::npos && m.find("max_tokens must") == std::string::npos,
+         "server: an over-long chat prompt without max_tokens gets the context-length error (" + std::to_string(st) + ": " + m.substr(0, 120) + ")");
+  v = post(r.base + "/v1/chat/completions", "{\"messages\":" + over + ",\"max_tokens\":16}", &st);
+  m = message_of(v);
+  expect(st == 400 && m.find("maximum context length is 256 tokens") != std::string::npos,
+         "server: an over-long chat prompt with a max_tokens gets the context-length error (" + m.substr(0, 120) + ")");
+  for (const char *key : {"max_tokens", "max_completion_tokens"}) {
+    v = post(r.base + "/v1/chat/completions",
+             std::string("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"") + key + "\":0}", &st);
+    m = message_of(v);
+    expect(st == 400 && m == "max_tokens must be at least 1", std::string("server: a sent ") + key + " of 0 is \"max_tokens must be at least 1\" (" + m + ")");
+  }
+  // an over-long prompt reports no negative output request
+  v = post(r.base + "/v1/chat/completions", "{\"messages\":" + over + "}", &st);
+  m = message_of(v);
+  expect(m.find("requested 0 output tokens") != std::string::npos && m.find("requested -") == std::string::npos,
+         "server: the context-length error for an unset cap does not report a negative request (" + m.substr(0, 120) + ")");
+  // completions: a prompt of exactly max_model_len tokens, and a cap past the room, are context errors; the last token fits
+  auto ids = [](int n) {
+    std::string a = "[";
+    for (int i = 0; i < n; ++i) a += (i ? ",5" : "5");
+    return a + "]";
+  };
+  for (const auto& [n, cap, ok] : {std::tuple<int, int, bool>{256, 1, false}, {255, 2, false}, {255, 1, true}}) {
+    v = post(r.base + "/v1/completions", "{\"prompt\":" + ids(n) + ",\"max_tokens\":" + std::to_string(cap) + "}", &st);
+    m = message_of(v);
+    expect(ok ? st == 200 : st == 400 && m.find("maximum context length is 256 tokens") != std::string::npos,
+           "server: completions prompt " + std::to_string(n) + " + max_tokens " + std::to_string(cap) + (ok ? " fits" : " is a context-length error") +
+               " (" + std::to_string(st) + ": " + m.substr(0, 80) + ")");
+  }
+  // max_completion_tokens wins over max_tokens when both are sent: a valid one rescues an invalid max_tokens
+  v = post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_completion_tokens\":4,\"max_tokens\":0}", &st);
+  expect(st == 200, "server: max_completion_tokens takes precedence over max_tokens (" + std::to_string(st) + ")");
+  // a prompt that fits, no max_tokens: the cap is the room left (ignore_eos runs the stub to it)
+  v = post(r.base + "/v1/chat/completions",
+           "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"ignore_eos\":true,\"temperature\":0}", &st);
+  const json::Value *u = v.get_object("usage");
+  const json::Value *pt = u ? u->get("prompt_tokens") : nullptr, *ct = u ? u->get("completion_tokens") : nullptr;
+  expect(st == 200 && pt && ct && static_cast<long long>(pt->num + ct->num) == 256,
+         "server: a chat prompt that fits, without max_tokens, may use the rest of the window (" + std::to_string(st) + ", " +
+             (pt && ct ? std::to_string(static_cast<long long>(pt->num)) + "+" + std::to_string(static_cast<long long>(ct->num)) : std::string("?")) + ")");
+  r.srv->stop();
+  r.th.join();
 }
 
 void test_prefix_mark(const std::string &tokdir) {
@@ -4260,13 +4462,21 @@ struct PcRun {
   uint64_t cached_sum = 0;
 };
 
-PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, bool sampled, int turns = 6, int extra = 0, int sessions = 3, int align = 1, bool live = false) {
+// the snapshot policy switches of a run (BatchConfig::prefix_mark_last ...)
+struct PcPolicy {
+  bool last = false, reserve = false;
+  bool fork = false;  // prefix_fork_unshared, on a fake whose forks share the pages below the snapshot
+};
+
+PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, bool sampled, int turns = 6, int extra = 0, int sessions = 3, int align = 1, bool live = false,
+             const PcPolicy &pol = {}) {
   PcRun res;
   FakeModel fm(slots, 1024, 16, kVocab);
   fm.align = align;
   fm.pool_pages = pool_pages;
   fm.depth = depth;
   fm.snap_cap = snap_cap;
+  fm.fork_shares = pol.fork;
   core::BatchConfig bc;
   bc.eos_ids = {0};
   bc.log_interval_s = 0;
@@ -4274,6 +4484,9 @@ PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, boo
   bc.prefix_min_tokens = 16;
   bc.prefix_mark_min = 16;
   bc.prefix_live = live;
+  bc.prefix_fork_unshared = pol.fork;
+  bc.prefix_mark_last = pol.last;
+  bc.prefix_slot_reserve = pol.reserve;
   core::BatchEngine e(fm, bc);
   Collect c;
   e.start(&c);
@@ -4363,8 +4576,17 @@ void test_prefix_cache() {
     bool preempts = false;
     int align = 1;  // the model's snap_align
     bool live = false;  // BatchConfig:prefix_live
+    PcPolicy pol = {};
   };
   const Case cases[] = {
+      // the snapshot policy switches (snapshots at multiples of 8 with 16-row calls: an engine with snap_align ==
+      // prefill_chunk and calls sized to a stall budget is not modelled here, see test_prefix_policy)
+      {"3 slots, store of 4, multiples of 8, mark at the last call start + slot reserve", 3, 0, 0, 4, false, 6, 0, false, 8, false, {true, true}},
+      {"3 slots, store of 4, multiples of 8, policy, drafter", 3, 0, 3, 4, false, 6, 0, false, 8, false, {true, true}},
+      {"4 slots, store of 3, slot reserve", 4, 0, 0, 3, false, 6, 0, false, 1, false, {false, true}},
+      {"3 slots, tight pool, forks reserve unshared pages", 3, 64, 0, 64, false, 6, 0, false, 8, false, {false, false, true}},
+      {"3 slots, tight pool, forks reserve unshared pages, drafter", 3, 64, 3, 64, false, 6, 0, false, 8, false, {false, false, true}},
+      {"3 slots, long outputs on a tight pool, forks reserve unshared pages, all switches", 3, 100, 0, 6, false, 3, 150, true, 8, false, {true, true, true}},
       {"2 slots, fixed KV, plain", 2, 0, 0, 64, false},
       {"2 slots, fixed KV, plain, live resumes", 2, 0, 0, 64, false, 6, 0, false, 1, true},
       {"2 slots, fixed KV, drafter", 2, 0, 3, 64, false},
@@ -4384,13 +4606,14 @@ void test_prefix_cache() {
   for (const Case &k : cases) {
     const std::string tag = std::string("prefix cache (") + k.name + "): ";
     const PcRun ref = pc_run(false, k.slots, k.pool_pages, k.depth, k.snap_cap, k.sampled, k.turns, k.extra, 3, k.align, k.live);
-    const PcRun got = pc_run(true, k.slots, k.pool_pages, k.depth, k.snap_cap, k.sampled, k.turns, k.extra, 3, k.align, k.live);
+    const PcRun got = pc_run(true, k.slots, k.pool_pages, k.depth, k.snap_cap, k.sampled, k.turns, k.extra, 3, k.align, k.live, k.pol);
     const size_t n = 3 * static_cast<size_t>(k.turns);
     expect(ref.ok && got.ok && ref.toks.size() == n && got.toks.size() == n, tag + "every turn of every session ends");
     if (k.preempts) expect(got.st.preemptions > 0, tag + "the pool preempted running requests (" + std::to_string(got.st.preemptions) + ")");
     expect(got.toks == ref.toks, tag + "every output == the engine without the cache");
     expect(ref.errors == 0 && got.errors == 0, tag + "no model misuse (" + std::to_string(got.snap_errors) + " snapshot, " +
-                                                    std::to_string(got.strict_errors) + " drafter-row errors)");
+                                                    std::to_string(got.strict_errors) + " drafter-row errors; " + std::to_string(got.errors) + " in all, " +
+                                                    std::to_string(ref.errors) + " without the cache)");
     expect(got.st.prefix_hits > 0 && got.st.prefix_hits < got.st.prefix_queries && ref.st.prefix_hits == 0,
            tag + std::to_string(got.st.prefix_hits) + " of " + std::to_string(got.st.prefix_queries) + " prompt tokens from the cache (" +
                std::to_string(got.resumes) + " live, " + std::to_string(got.restores) + " restores, " + std::to_string(got.forks) + " forks, " +
@@ -4435,6 +4658,53 @@ void test_prefix_cache() {
     const auto st = e.stats();
     expect(h1 == 0 && st.prefix_hits > 0 && st.prefix_hits < 100 && c.toks[1] == c.toks[2] && c.toks[1] == c.toks[3] && fm.errors == 0,
            "prefix cache: a prompt-logprobs request starts cold (" + std::to_string(st.prefix_hits) + " hit tokens from the third request only)");
+  }
+  for (const int depth : {0, 3}) {  // a follow-up that adds fewer than snap_align rows past the parked slot's live state
+    struct Short {
+      int resumes = 0, errors = 0;
+      uint64_t hits = 0;
+      std::vector<int32_t> second;
+    };
+    auto run = [&](bool cache, bool live) {
+      FakeModel fm(2, 1024, 16, kVocab);
+      fm.align = 16;
+      fm.depth = depth;
+      fm.snap_cap = 16;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.prefix_cache = cache;
+      bc.prefix_min_tokens = 16;
+      bc.prefix_mark_min = 16;
+      bc.prefix_live = live;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.ignore_eos = true;
+      p.max_tokens = 12;
+      auto pr = prompt_of(6, 90);
+      p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;
+      e.submit(1, pr, p);
+      c.wait(1);
+      pr.insert(pr.end(), c.toks[1].begin(), c.toks[1].end());
+      const auto add = prompt_of(77, 5);  // with the reply's last token: 6 rows past the live state, under 16
+      pr.insert(pr.end(), add.begin(), add.end());
+      p.prefix_mark = static_cast<int32_t>(pr.size()) - 3;
+      e.submit(2, pr, p);
+      c.wait(2);
+      e.stop();
+      return Short{fm.resumes, fm.errors, e.stats().prefix_hits, c.toks[2]};
+    };
+    const std::string tag = std::string("prefix cache (a short follow-up") + (depth > 0 ? ", drafter" : "") + "): ";
+    const Short cold = run(false, false), live = run(true, true), exact = run(true, false);
+    // prefix_live gives up a cold prefill's numerics for the live state already: it continues the short tail
+    expect(live.resumes == 1 && live.second == cold.second && live.errors == 0,
+           tag + "live resumes continue the live state (" + std::to_string(live.resumes) + " resumes, " + std::to_string(live.hits) + " hit tokens)");
+    // without it the live state (decode rows) is no continuation: the snapshot at the first prompt's mark is
+    expect(exact.resumes == 0 && exact.hits > 0 && exact.second == cold.second && exact.errors == 0,
+           tag + "without live resumes the mark's snapshot continues it (" + std::to_string(exact.hits) + " hit tokens)");
   }
   {  // a request cancelled inside a prefill call in parts: its slot's live state is never resumed; the same prompt again
      // continues from the snapshots of its earlier calls (or cold) and gives the uncancelled output
@@ -4701,6 +4971,118 @@ void test_prefix_cache() {
   }
 }
 
+// The snapshot policy switches on an interleaved multi-slot chat trace with snap_align == prefill_chunk (16 here; the
+// served 27B with library GEMMs: 2,048) and a store smaller than the slots' turns need. Sessions share no prefix and run
+// one request at a time in a fixed order, so every turn's continuation point is deterministic: it is compared with the
+// furthest one its own never-evicted history offers - aligned: the largest multiple of the chunk at or below the
+// previous prompt's end that the prompt may continue from (pc_find's rule).
+struct PolRun {
+  std::vector<int64_t> hit, ideal_al;  // per continuing turn
+  std::map<uint64_t, std::vector<int32_t>> toks;
+  int errors = 0, restores = 0;
+  bool ok = true;
+};
+
+PolRun pol_run(bool cache, const PcPolicy &pol, int snap_cap, int depth) {
+  constexpr int kSessions = 3, kTurns = 7, kChunk = 16;
+  PolRun res;
+  FakeModel fm(kSessions, 1024, kChunk, kVocab);
+  fm.align = kChunk;
+  fm.depth = depth;
+  fm.snap_cap = snap_cap;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefix_cache = cache;
+  bc.prefix_min_tokens = 16;
+  bc.prefix_mark_min = 16;
+  bc.prefix_share = false;  // one request at a time anyway
+  bc.prefix_mark_last = pol.last;
+  bc.prefix_slot_reserve = pol.reserve;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  const std::vector<int32_t> gen{5, 6};  // the "generation prompt" every prompt ends with (its start = the mark)
+  std::vector<std::vector<int32_t>> prompt(kSessions);
+  for (int s = 0; s < kSessions; ++s) {
+    prompt[static_cast<size_t>(s)] = prompt_of(300 + 7 * s, 37 + 13 * s);
+    prompt[static_cast<size_t>(s)].insert(prompt[static_cast<size_t>(s)].end(), gen.begin(), gen.end());
+  }
+  std::vector<std::vector<int32_t>> prev(kSessions), prev_out(kSessions);
+  uint64_t id = 0;
+  for (int t = 0; t < kTurns && res.ok; ++t)
+    for (int s = 0; s < kSessions && res.ok; ++s) {
+      auto &P = prompt[static_cast<size_t>(s)];
+      const int64_t TN = static_cast<int64_t>(P.size());
+      if (t > 0) {  // the continuation points this turn could have, from the session's own history
+        const auto &Pp = prev[static_cast<size_t>(s)];
+        std::vector<int32_t> h = Pp;
+        h.insert(h.end(), prev_out[static_cast<size_t>(s)].begin(), prev_out[static_cast<size_t>(s)].end());
+        int64_t L = 0;
+        while (L < TN && L < static_cast<int64_t>(h.size()) && P[static_cast<size_t>(L)] == h[static_cast<size_t>(L)]) ++L;
+        const int64_t lim = std::min({depth > 0 ? L - 1 : L, TN - 1, static_cast<int64_t>(Pp.size())});
+        int64_t al = lim / kChunk * kChunk;
+        while (al >= 16 && !(TN - al >= kChunk || al == (TN - 1) / kChunk * kChunk)) al -= kChunk;
+        res.ideal_al.push_back(std::max<int64_t>(al, 0));
+      }
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.ignore_eos = true;
+      p.max_tokens = 4 + (s + t) % 3;
+      p.prefix_mark = static_cast<int32_t>(TN - static_cast<int64_t>(gen.size()));
+      const uint64_t hits0 = e.stats().prefix_hits;
+      e.submit(++id, P, p);
+      if (!c.wait(id, 30)) {
+        res.ok = false;
+        break;
+      }
+      if (t > 0) res.hit.push_back(static_cast<int64_t>(e.stats().prefix_hits - hits0));
+      std::vector<int32_t> out;
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        out = c.toks[id];
+      }
+      // the next turn as a chat template renders it: the prompt (with its generation prompt), the reply rendered back
+      // (other tokens than the generated ones: its reasoning dropped), new text, the generation prompt again
+      prev[static_cast<size_t>(s)] = P;
+      prev_out[static_cast<size_t>(s)] = out;
+      const auto reply = prompt_of(500 + 13 * s + t, 5);
+      const auto add = prompt_of(900 + 17 * s + 3 * t, 20 + 9 * ((s + t) % 3));
+      P.insert(P.end(), reply.begin(), reply.end());
+      P.insert(P.end(), add.begin(), add.end());
+      P.insert(P.end(), gen.begin(), gen.end());
+    }
+  e.stop();
+  res.toks = c.toks;
+  res.errors = fm.errors;
+  res.restores = fm.restores;
+  return res;
+}
+
+void test_prefix_policy() {
+  auto list = [](const std::vector<int64_t> &v) {
+    std::string s;
+    for (int64_t x : v) s += (s.empty() ? "" : " ") + std::to_string(x);
+    return s;
+  };
+  auto sum = [](const std::vector<int64_t> &v) { return std::accumulate(v.begin(), v.end(), int64_t{0}); };
+  for (const int depth : {0, 3}) {
+    const std::string tag = std::string("prefix policy") + (depth ? " (drafter)" : "") + ": ";
+    const PolRun ref = pol_run(false, {}, 4, depth);
+    const PolRun off = pol_run(true, {}, 4, depth);
+    const PolRun last = pol_run(true, {true, false}, 4, depth);
+    const PolRun on = pol_run(true, {true, true}, 4, depth);
+    for (const PolRun *r : {&ref, &off, &last, &on})
+      expect(r->ok && r->errors == 0 && r->toks == ref.toks && r->toks.size() == 21, tag + "every reply == the engine without the cache, no model misuse");
+    std::printf("%sideal aligned %s (sum %lld)\n  off %s (sum %lld)\n  mark at the last call start %s (sum %lld)\n  + slot reserve %s (sum %lld)\n",
+                tag.c_str(), list(on.ideal_al).c_str(), static_cast<long long>(sum(on.ideal_al)), list(off.hit).c_str(), static_cast<long long>(sum(off.hit)),
+                list(last.hit).c_str(), static_cast<long long>(sum(last.hit)), list(on.hit).c_str(), static_cast<long long>(sum(on.hit)));
+    expect(sum(off.hit) < sum(off.ideal_al), tag + "today's policy re-prefills tokens a never-evicted history holds (" + std::to_string(sum(off.hit)) + " of " +
+                                                  std::to_string(sum(off.ideal_al)) + " continued)");
+    expect(on.hit == on.ideal_al, tag + "mark at the last call start + slot reserve: every turn continues from its furthest aligned snapshot");
+  }
+}
+
 // The prefill cost fit (BatchEngine:record_prefill): one call far over its prediction (a first use) stays out of the fit,
 // so the prompts after it are not cut into many more parts than their cost asks for.
 void test_prefill_fit() {
@@ -4768,14 +5150,17 @@ int main() {
   test_kv_lend_park();
   test_yarn_tiers();
   test_prefix_cache();
+  test_prefix_policy();
   test_prefill_fit();
   test_warm_up();
   test_constraint(dir);
   test_server(dir);
   test_prefix_mark(dir);
+  test_context_error(dir);
   test_images(dir);
   test_responses(dir);
   test_responses_tools(dir);
+  test_chat_tool_recovery(dir);
   test_cached_usage(dir);
   test_prepare(dir);
   std::filesystem::remove_all(dir);

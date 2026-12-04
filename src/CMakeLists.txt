@@ -33,7 +33,7 @@ xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
 add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
-            server/responses.cpp)  # /v1/responses
+            server/placeholder_literals.cpp server/responses.cpp)  # /v1/responses
 xenithium_host(xenithium_serve)
 target_link_libraries(xenithium_serve PUBLIC xenithium_text Threads::Threads)
 

@@ -55,6 +55,7 @@ add_executable(xenithium-xrv-qsa-trained-score xrv_qsa_trained_score.cpp)
 xenithium_sycl(xenithium-xrv-qsa-trained-score)
 target_link_libraries(xenithium-xrv-qsa-trained-score PRIVATE xenithium_kernels)
 xenithium_test(gqa GPU LIBS xenithium_kernels)
+xenithium_test(tqsa-accept GPU LIBS xenithium_kernels)  # XEN_ACCEPT_BATCH: batched == per-segment accept, byte for byte
 xenithium_test(gqa128 GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(gqa-flint GPU TIMEOUT 600 LIBS xenithium_kernels)
 xenithium_test(moe-aff GPU TIMEOUT 600 LIBS xenithium_kernels)

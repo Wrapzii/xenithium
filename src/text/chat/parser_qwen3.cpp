@@ -13,7 +13,15 @@ namespace {
 class Qwen3Parser final : public text::OutputParser {
  public:
   Qwen3Parser(bool thinking, bool tools, const Value *schemas, bool raw_content, bool qwen4)
-      : thinking_(thinking), tools_(tools), raw_(raw_content), qwen4_(qwen4), schemas_(schemas), s1_(thinking ? kReasoning : kAfter) {}
+      : thinking_(thinking), tools_(tools), raw_(raw_content), qwen4_(qwen4), schemas_(schemas), s1_(thinking ? kReasoning : kAfter) {
+    // The request's tool names: a call that lost its `<function` prefix is recognised only by one of them.
+    if (tools_ && !raw_ && schemas_ && schemas_->is_array())
+      for (const auto &t : schemas_->arr) {
+        const Value *fn = t.get_object("function");
+        const std::string *n = fn ? fn->get_string("name") : nullptr;
+        if (n && !n->empty()) names_.push_back(*n);
+      }
+  }
 
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
     out_ = &out;
@@ -25,6 +33,7 @@ class Qwen3Parser final : public text::OutputParser {
     out_ = &out;
     if (thinking_) lex1_.finish([&](Lit k, std::string_view t) { pass1(k, t); });
     lex2_.finish([&](Lit k, std::string_view t) { pass2(k, t); });
+    flush_hold();
     if (s2_ != kContent) end_call();  // a call cut off by the end of generation still counts
     if (!tool_seen_) {
       emit_content(held_);
@@ -69,19 +78,53 @@ class Qwen3Parser final : public text::OutputParser {
   }
 
   // Pass 2: the qwen3 tool-call state machine. Text in the preamble (between
-  // <tool_call> and <function=) and between </function> and </tool_call> is dropped; inside
-  // the arguments everything but </function> is argument text.
+  // <tool_call> and <function=) and between </function> and </tool_call> is dropped, except
+  // that a preamble closed by </tool_call> with no <function= is read as a Hermes-style JSON
+  // call ({"name": ..., "arguments": ...}); inside the arguments everything but </function> is
+  // argument text, and a </tool_call> outside any <parameter=> also closes the call.
   void pass2(Lit k, std::string_view t) {
     if (k == kSpecial) return;
     switch (s2_) {
       case kContent:
+        if (!names_.empty()) {  // a call missing its `<function` prefix: a line `=NAME>` then `<parameter=`
+          if (k == kText) return scan_text(t);
+          if (k == kCloseAngle && !gt_ && hold_.size() > 1 && known_name(std::string_view(hold_).substr(1))) {
+            hold_ += t;
+            gt_ = true;
+            return;
+          }
+          if (k == kParamStart && gt_) {
+            const std::string name = hold_.substr(1, hold_.find('>') - 1);
+            hold_.clear();
+            gt_ = line_start_ = false;
+            begin_call(kArgs);
+            name_ = name;
+            args_ += t;
+            return;
+          }
+          flush_hold();
+          line_start_ = false;
+        }
         if (k == kToolStart) return begin_call(kPreamble);
         if (k == kFuncPrefix) return begin_call(kName);  // <function= without <tool_call>
         if (k == kThinkEnd) return;
         return text(t);
       case kPreamble:
-        if (k == kToolEnd) end_call(), s2_ = kContent;
-        else if (k == kFuncPrefix) s2_ = kName;
+        if (k == kParamStart || k == kFuncEnd) {  // `<tool_call>` then `function=NAME>` (the `<` lost) or `=NAME>`
+          std::string nm;
+          if (preamble_name(nm)) {
+            pre_.clear();
+            name_ = nm;
+            if (k == kFuncEnd) return end_call(), void(s2_ = kBetween);  // no parameters: an empty call
+            s2_ = kArgs;
+            in_param_ = true;
+            args_ += t;
+            return;
+          }
+        }
+        if (k == kToolEnd) end_call(), s2_ = kContent, line_start_ = false;
+        else if (k == kFuncPrefix) s2_ = kName, pre_.clear();
+        else pre_ += t;
         return;
       case kName:
         if (k == kCloseAngle) s2_ = kArgs;
@@ -89,8 +132,11 @@ class Qwen3Parser final : public text::OutputParser {
         else name_ += t;
         return;
       case kArgs:
-        if (k == kFuncEnd) end_call(), s2_ = kBetween;
-        else args_ += t;
+        if (k == kFuncEnd) return end_call(), void(s2_ = kBetween);
+        if (k == kToolEnd && !in_param_) return end_call(), void(s2_ = kContent), void(line_start_ = false);
+        if (k == kParamStart) in_param_ = true;
+        else if (k == kParamEnd) in_param_ = false;
+        args_ += t;
         return;
       case kBetween:
         if (k == kToolEnd) s2_ = kContent;
@@ -102,9 +148,73 @@ class Qwen3Parser final : public text::OutputParser {
 
   void begin_call(S2 next) {
     tool_seen_ = open_ = true;
+    in_param_ = false;
     name_.clear();
     args_.clear();
+    pre_.clear();
     s2_ = next;
+  }
+
+  // ---- a call missing its `<function` prefix: `=NAME>` alone on a line (NAME a request tool),
+  // then only whitespace before `<parameter=`. The line is held while it can still become one;
+  // anything else releases it as content unchanged. Char by char, so every split agrees.
+  bool known_name(std::string_view n) const {
+    for (const auto &x : names_)
+      if (x == n) return true;
+    return false;
+  }
+  // The preamble of a <tool_call> whose `<function=` lost its `<` (or all of `<function`): `function=NAME>` or
+  // `=NAME>` alone, then <parameter= or </function>. NAME must be one of the request's tools when it lists any.
+  bool preamble_name(std::string &out) const {
+    std::string_view s = py_strip(pre_);
+    if (s.substr(0, 8) == "function") s.remove_prefix(8);
+    if (s.size() < 3 || s.front() != '=' || s.back() != '>') return false;
+    s = s.substr(1, s.size() - 2);
+    for (const char c : s)
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+        return false;
+    if (!names_.empty() && !known_name(s)) return false;
+    out.assign(s.data(), s.size());
+    return true;
+  }
+  bool name_prefix(std::string_view n) const {
+    for (const auto &x : names_)
+      if (starts_with(x, n)) return true;
+    return false;
+  }
+  void flush_hold() {
+    gt_ = false;
+    if (hold_.empty()) return;
+    std::string h;
+    h.swap(hold_);
+    text(h);
+  }
+  void scan_text(std::string_view t) {
+    size_t i = 0;
+    while (i < t.size()) {
+      const char c = t[i];
+      if (gt_) {  // after `=NAME>`: whitespace waits for `<parameter=`
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+          hold_ += c;
+          ++i;
+          continue;
+        }
+        flush_hold();
+      } else if (!hold_.empty() || line_start_) {
+        if (hold_.empty() ? c == '=' : name_prefix(hold_.substr(1) + c)) {
+          hold_ += c;
+          line_start_ = false;
+          ++i;
+          continue;
+        }
+        flush_hold();
+      }
+      const size_t nl = t.find('\n', i);
+      const size_t end = nl == npos ? t.size() : nl + 1;
+      text(t.substr(i, end - i));
+      line_start_ = nl != npos;
+      i = end;
+    }
   }
 
   // A call is complete: it is a tool call when its name is non-empty after strip; it is emitted
@@ -116,7 +226,7 @@ class Qwen3Parser final : public text::OutputParser {
       return;
     }
     open_ = false;
-    if (name_.empty() && args_.empty()) return;
+    if (name_.empty() && args_.empty()) return json_call();
     // With no name after <function=, one is taken from a `"name": "..."` in the body
     // (its arguments still come from <parameter=> tags only).
     std::string raw_name = name_;
@@ -135,6 +245,37 @@ class Qwen3Parser final : public text::OutputParser {
     std::string args_text = json::dump(args, json::Style::python);
     called_ = true;
     if (!tools_) return;  // a request without tools: the call is parsed (it shapes the content) but not returned
+    out_->push_back({text::Delta::tool_start, name, calls_});
+    out_->push_back({text::Delta::tool_args, std::move(args_text), calls_});
+    ++calls_;
+  }
+
+  // A <tool_call> with no <function=: the Hermes JSON form `{"name": N, "arguments": A}` (A an
+  // object or a JSON string of one; "parameters" is accepted for "arguments"). Anything else
+  // (empty, not JSON, no string name) is dropped as before.
+  void json_call() {
+    const std::string_view body = py_strip(pre_);
+    if (body.empty() || body.front() != '{') return;
+    Value v;
+    if (!py_json_loads(body, v) || !v.is_object()) return;
+    const std::string *n = v.get_string("name");
+    if (!n) return;
+    const std::string name(py_strip(*n));
+    if (name.empty()) return;
+    named_ = true;
+    Value args = Value::object();
+    const Value *a = v.get("arguments");
+    if (!a) a = v.get("parameters");
+    if (a && a->is_object()) {
+      args = *a;
+    } else if (a && a->is_string()) {
+      Value parsed;
+      if (py_json_loads(py_strip(a->str), parsed) && parsed.is_object()) args = std::move(parsed);
+    }
+    fix_arg_types(args, schemas_, name);
+    std::string args_text = json::dump(args, json::Style::python);
+    called_ = true;
+    if (!tools_) return;
     out_->push_back({text::Delta::tool_start, name, calls_});
     out_->push_back({text::Delta::tool_args, std::move(args_text), calls_});
     ++calls_;
@@ -171,7 +312,10 @@ class Qwen3Parser final : public text::OutputParser {
   Lexer lex1_, lex2_;
   S1 s1_;
   S2 s2_ = kContent;
-  std::string name_, args_;  // the open call
+  std::string name_, args_, pre_;  // the open call (pre_: its preamble, a JSON call's body)
+  std::vector<std::string> names_;  // the request's tool names
+  std::string hold_;  // content held while it may be a prefix-less call's `=NAME>` line
+  bool gt_ = false, line_start_ = true, in_param_ = false;
   bool open_ = false, tool_seen_ = false, named_ = false, called_ = false, emitted_ = false;
   std::string held_, after_;
   int calls_ = 0;

@@ -58,14 +58,17 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
     const auto pieces = snap_pieces(c, slot);
     size_t total = 0;
     for (const auto &p : pieces) total += p.second;
-    if (!save) q.memcpy(stage, r.host[c], total);
+    // Kernels, not d2d memcpys the next step's kernels may overtake; the host copy and the kernels on each other's
+    // events explicitly (the in-order queue alone did not order a copy and a kernel on the B60, L0 v2)
+    std::vector<sycl::event> deps;
+    if (!save) deps.push_back(q.memcpy(stage, r.host[c], total));
+    std::vector<sycl::event> done;
     size_t off = 0;
     for (const auto &[dev, n] : pieces) {
-      if (save) q.memcpy(stage + off, dev, n);
-      else q.memcpy(dev, stage + off, n);
+      done.push_back(save ? copy_kernel(q, stage + off, dev, n) : copy_kernel(q, dev, stage + off, n, deps));
       off += n;
     }
-    if (save) q.memcpy(r.host[c], stage, total);
+    if (save) q.memcpy(r.host[c], stage, total, done);
   }
 }
 
@@ -148,7 +151,9 @@ void Model::snap_fork(int dst, int src, int id) {
   }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
-    q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4);
+    // waited: kv_copy_pages reads the pairs right behind, and the in-order queue alone did not order a copy and the
+    // next kernel on the B60 (L0 v2)
+    q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4).wait();
     std::vector<k::KvPageBuf> bufs;
     auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
       bufs.push_back({cc.k, k::qsa_page_kv_bytes(sh)});

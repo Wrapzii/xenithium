@@ -436,7 +436,12 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
     if (st.snap_pos >= 0) {  // the scan in two parts around snap_pos, S copied out between them
       traced(GdnStage::state, gdn_scan(q, s, m, st.pos, accept, sc.qn, sc.kn, sc.cv, sc.gate, sc.lgate, st.S, sc.o, sc.scan, nm, 1, st.snap_pos, &pre));
       traced(GdnStage::scan_pre, pre);
-      traced(GdnStage::state, q.memcpy(st.snap_S, st.S, gdn_S_elems(s) * 4));
+      {  // a copy kernel, not a d2d q.memcpy: the second scan part right behind it writes S (on the B60, L0 v2, a d2d
+         // memcpy on an in-order queue can be overtaken by the next kernel)
+        float *dst = st.snap_S;
+        const float *src = st.S;
+        traced(GdnStage::state, q.parallel_for(sycl::range<1>(gdn_S_elems(s)), [=](sycl::id<1> i) { dst[i] = src[i]; }));
+      }
       traced(GdnStage::state, gdn_scan(q, s, m, st.pos, accept, sc.qn, sc.kn, sc.cv, sc.gate, sc.lgate, st.S, sc.o, sc.scan, nm, 2, st.snap_pos));
     } else {
       traced(GdnStage::state, gdn_scan(q, s, m, st.pos, accept, sc.qn, sc.kn, sc.cv, sc.gate, sc.lgate, st.rec ? st.bufs.S : st.S, sc.o, sc.scan, nm, 0, -1, &pre, st.rec,

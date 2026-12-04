@@ -38,7 +38,7 @@
 // prefix --model DIR --ppl F [--mtp DIR] [--prompt-len P] [--generate G] [--seqs TURNS] [--hot-rank F] [--snap-prepin 0|1] (the
 // qwen38 prefix cache: call boundaries, snapshot restore / fork / live resume vs cold, costs, an agent session's TTFT
 // per turn with the cache off / on / on + live; tools/probe/prefix.cpp)
-// prefix35 --model DIR [--tp 1|2] --ppl F [--prompt-len P] [--generate G] [--context N] [--dflash DIR] [--seqs TURNS] [--snap-prepin 0|1] (qwen38-27b
+// prefix35 --model DIR [--tp 1|2] --ppl F [--prompt-len P] [--generate G] [--context N] [--dflash DIR] [--seqs TURNS] [--snap-prepin 0|1] [--kv-v4 0|1] [--head-w4 0|1] [--pf-a8 0|1] (qwen38-27b
 // the prefix cache: snapshot restore / fork / live resume bit-identity, their timings, an agent session's
 // TTFT per turn with the cache off and on; tools/probe/qwen35_prefix.cpp)
 // select35 --model DIR [--ppl F [--pf-lens P,P]] [--doc F,F] [--sel-budgets B,B] [--generate T] [--step-reps N] [--dec-attn exact|int8-fast] (

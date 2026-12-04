@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -97,6 +98,7 @@ struct VisionTower::Card {
   bf16 *patches = nullptr, *pw = nullptr, *mrg = nullptr;
   int32_t *idx = nullptr;
   float *cs = nullptr, *sn = nullptr;
+  float *attn_scale = nullptr;  // hd^-0.5, the attention's scale (vit_attention reads it on the device)
 };
 
 size_t VisionTower::bytes_on(const model::VisionConfig &v, int max_patches, int cards, int c) {
@@ -180,6 +182,9 @@ VisionTower::VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::
       C->idx = static_cast<int32_t *>(dev(c, n * 4 * 4));
       C->pw = static_cast<bf16 *>(dev(c, n * 4 * 2));
     }
+    C->attn_scale = static_cast<float *>(dev(c, sizeof(float)));
+    const float attn_scale = 1.f / std::sqrt(static_cast<float>(vc.head_dim()));
+    fab_.compute(static_cast<size_t>(c)).memcpy(C->attn_scale, &attn_scale, sizeof attn_scale).wait();
     cards_.push_back(std::move(C));
   }
   host_ = fab_.alloc_host(std::max(static_cast<size_t>(N) * H * 2, static_cast<size_t>(N / 4) * vc.out_hidden * 2) + 4096);
@@ -221,7 +226,7 @@ void VisionTower::encode(const model::VisionInput &in, const std::vector<void *>
       k::vit_layer_norm(q, N, H, x, B.n1g, B.n1b, kLnEps, C.xn);
       k::vit_linear(q, N, 3 * H, H, C.xn, H, B.qkv_w, B.qkv_b, k::VitAct::none, nullptr, C.qkv, 3 * H);
       k::vit_rope(q, N, heads, hd, C.cs, C.sn, C.qkv);
-      k::vit_attention(q, N, heads, hd, C.qkv, C.o);
+      k::vit_attention(q, N, heads, hd, C.qkv, C.attn_scale, C.o);
       k::vit_linear(q, N, H, H, C.o, H, B.proj_w, B.proj_b, k::VitAct::none, x, y, H);
       k::vit_layer_norm(q, N, H, y, B.n2g, B.n2b, kLnEps, C.xn);
       k::vit_linear(q, N, I, H, C.xn, H, B.fc1_w, B.fc1_b, k::VitAct::gelu_tanh, nullptr, C.h, I);

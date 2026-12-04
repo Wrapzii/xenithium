@@ -181,7 +181,10 @@
 // starts when that is at least N tokens in: the snapshot the next turn continues from; costs one short call),
 // --prefix-live 0|1 [0] (continue from a finished request's live state, its reply included: no reply re-prefill, but
 // the reply's rows are decode rows where the run without the cache prefills them, so results differ in the last bits;
-// 0 = from the mark's snapshot, identical results).
+// 0 = from the mark's snapshot, identical results), --pc-mark-last 0|1 [1] (the snapshot where a chat prompt's next
+// turn resumes is a mark, kept against plain snapshots), --pc-slot-reserve 0|1 [1] (each slot keeps the snapshot its
+// next turn continues from against other slots' snapshots; 0 and 0 = the plain least-recently-used store). The two
+// policy switches move no call boundary: outputs are those of the store without them.
 //
 // --step-rows 8|16|32|64 [0 = the model's], --seg-rows 8|16 [16], --draft-depths D1,D2.. [the built-in table] (qwen35):
 // a step's rows in all; one sequence's verify rows (16 = a DSpine b16 drafter, 16-row GDN logs; 8 = an 8-block DFlash 2
@@ -333,6 +336,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--prefix-cache-gib", "F", f64(o.prefix_cache_gib)},
       {"--prefix-mark-min", "N", i32(o.prefix_mark_min)},
       {"--prefix-live", "0|1", i32(o.prefix_live)},
+      {"--pc-mark-last", "0|1", i32(o.pc_mark_last)},
+      {"--pc-slot-reserve", "0|1", i32(o.pc_slot_reserve)},
       // image input
       {"--vision", "0|1", i32(o.vision)},
       {"--vision-max-pixels", "N", i64(o.vision_max_pixels)},
@@ -433,8 +438,9 @@ int validate(const serve::Options &o) {
   if (o.prefill_gemm_rows < 128 || o.prefill_gemm_rows > 4096) return bad("--prefill-gemm-rows takes 128 .. 4096 rows per call");
   if (o.prefill_fetch < 0 || o.prefill_fetch > 512) return bad("--prefill-fetch takes 0 (off) .. 512 expert blobs per layer");
   if (o.hot < 0) return bad("--hot takes 0 (auto) or a positive expert count (the routed experts in VRAM over all layers)");
-  if (o.attn_tail < 0 || o.attn_tail > 2 || (o.prefix_cache != 0 && o.prefix_cache != 1) || (o.prefix_live != 0 && o.prefix_live != 1) || !(o.prefix_cache_gib >= 0) || o.prefix_mark_min < 0)
-    return bad("--attn-tail takes 0, 1 or 2, --prefix-cache and --prefix-live take 0 or 1, --prefix-cache-gib a size >= 0, --prefix-mark-min a token count >= 0");
+  if (o.attn_tail < 0 || o.attn_tail > 2 || (o.prefix_cache != 0 && o.prefix_cache != 1) || (o.prefix_live != 0 && o.prefix_live != 1) || !(o.prefix_cache_gib >= 0) || o.prefix_mark_min < 0 ||
+      (o.pc_mark_last != 0 && o.pc_mark_last != 1) || (o.pc_slot_reserve != 0 && o.pc_slot_reserve != 1))
+    return bad("--attn-tail takes 0, 1 or 2, --prefix-cache, --prefix-live, --pc-mark-last and --pc-slot-reserve take 0 or 1, --prefix-cache-gib a size >= 0, --prefix-mark-min a token count >= 0");
   if ((o.vision != 0 && o.vision != 1) || o.vision_max_pixels < 65536 || o.vision_max_pixels > 16777216 || o.vision_images < 1 || o.vision_images > 256)
     return bad("--vision takes 0 or 1, --vision-max-pixels 65,536..16,777,216 pixels, --vision-images 1..256");
   if ((o.media_urls != 0 && o.media_urls != 1) || !(o.media_timeout_s > 0 && o.media_timeout_s <= 600))

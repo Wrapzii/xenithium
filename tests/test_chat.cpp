@@ -216,6 +216,106 @@ void parser_case(const text::ChatFormat &fmt, const json::Value &c) {
   }
 }
 
+// A recovery case beyond the golden (calls the reference parser loses): the whole result must be `want`, and every
+// split of the output (each single cut, one byte at a time) must give the same result.
+int g_recovery = 0;
+void recovery_case(const text::ChatFormat &fmt, const std::string &name, bool thinking, const json::Value *tools,
+                   const std::string &output, const Parsed &want) {
+  ++g_recovery;
+  const std::string n = "recovery/" + name;
+  const Parsed whole = run_parser(fmt, thinking, tools, output, {});
+  if (!check(whole == want && whole.well_formed && whole.count == static_cast<int>(whole.calls.size()), n))
+    std::printf("    want: %s\n    got:  %s\n", describe(want).c_str(), describe(whole).c_str());
+  bool ok = true;
+  for (size_t i = 1; i < output.size() && ok; ++i) {
+    const Parsed split = run_parser(fmt, thinking, tools, output, {i});
+    if (!(split == whole && split.well_formed)) {
+      ok = false;
+      std::printf("    cut %zu: %s\n    whole: %s\n", i, describe(split).c_str(), describe(whole).c_str());
+    }
+  }
+  check(ok, n + " every cut");
+  std::vector<size_t> bytes;
+  for (size_t i = 1; i < output.size(); ++i) bytes.push_back(i);
+  const Parsed by_byte = run_parser(fmt, thinking, tools, output, bytes);
+  if (!check(by_byte == whole && by_byte.well_formed, n + " 1-byte chunks"))
+    std::printf("    whole: %s\n    bytes: %s\n", describe(whole).c_str(), describe(by_byte).c_str());
+}
+
+Parsed want_of(std::string reasoning, std::string content, std::vector<std::pair<std::string, std::string>> calls) {
+  Parsed p;
+  p.reasoning = std::move(reasoning);
+  p.content = std::move(content);
+  p.calls = std::move(calls);
+  return p;
+}
+
+void recovery_cases(const text::ChatFormat &fmt) {
+  json::Value tools;
+  check(json::parse(R"([{"type":"function","function":{"name":"execute_code","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}},
+                       {"type":"function","function":{"name":"terminal","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}}}}}])",
+                    tools),
+        "recovery tools json");
+  const json::Value *t = &tools;
+  // (A) a Hermes JSON call inside <tool_call>: returned, its arguments typed by the schema.
+  recovery_case(fmt, "json_call", true, t,
+                "r</think>Now the driver:\n\n<tool_call>\n{\"name\": \"terminal\", \"arguments\": {\"command\": \"ls -l\", \"timeout\": \"30\"}}\n</tool_call>",
+                want_of("r", "Now the driver:", {{"terminal", "{\"command\": \"ls -l\", \"timeout\": 30}"}}));
+  recovery_case(fmt, "json_call_string_args", false, t,
+                "Flushing:<tool_call>{\"name\": \"terminal\", \"arguments\": \"{\\\"command\\\": \\\"sync\\\"}\"}</tool_call>",
+                want_of("", "Flushing:", {{"terminal", "{\"command\": \"sync\"}"}}));
+  recovery_case(fmt, "json_call_parameters", false, t,
+                "<tool_call>{\"name\": \"execute_code\", \"parameters\": {\"code\": \"print(1 > 0)\"}}</tool_call>",
+                want_of("", "", {{"execute_code", "{\"code\": \"print(1 > 0)\"}"}}));
+  recovery_case(fmt, "json_call_then_xml_call", false, t,
+                "a<tool_call>{\"name\": \"terminal\", \"arguments\": {}}</tool_call>\n<tool_call>\n<function=execute_code>\n<parameter=code>\nx\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "a", {{"terminal", "{}"}, {"execute_code", "{\"code\": \"x\"}"}}));
+  recovery_case(fmt, "json_call_not_json", false, t, "a<tool_call>not json</tool_call> b", want_of("", "a b", {}));
+  recovery_case(fmt, "json_call_cut", false, t, "a<tool_call>{\"name\": \"terminal\", \"argu", want_of("", "a", {}));
+  // A </tool_call> outside any parameter closes a call with no </function>: the next call is its own.
+  recovery_case(fmt, "tool_end_without_function_end", false, t,
+                "go<tool_call>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</tool_call>\n<tool_call>\n<function=execute_code>\n<parameter=code>\ny\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "go", {{"terminal", "{\"command\": \"ls\"}"}, {"execute_code", "{\"code\": \"y\"}"}}));
+  // (B) a call that lost its `<function` prefix, for a request tool name.
+  recovery_case(fmt, "missing_function_prefix", true, t,
+                "r</think>Copying and re-running:\n\n=execute_code>\n<parameter=code>\nfrom hermes_tools import terminal\nprint(terminal('ls'))\n</parameter>",
+                want_of("r", "Copying and re-running:", {{"execute_code", "{\"code\": \"from hermes_tools import terminal\\nprint(terminal('ls'))\"}"}}));
+  recovery_case(fmt, "missing_function_prefix_closed", false, t,
+                "=terminal>  \n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>\nafter",
+                want_of("", "", {{"terminal", "{\"command\": \"pwd\"}"}}));
+  // ... never for an unknown name, nor without the <parameter= that follows, nor mid-line.
+  recovery_case(fmt, "missing_prefix_unknown_name", false, t,
+                "Running:\n\n=execute_cod>\n<parameter=code>\nx\n</parameter>",
+                want_of("", "Running:\n\n=execute_cod>\n<parameter=code>\nx\n</parameter>", {}));
+  recovery_case(fmt, "missing_prefix_longer_name", false, t,
+                "=terminals>\n<parameter=command>\nx\n</parameter>",
+                want_of("", "=terminals>\n<parameter=command>\nx\n</parameter>", {}));
+  recovery_case(fmt, "prose_eq_name_gt", false, t, "Set a=foo> b and\n=terminal> is the arrow\n=terminal>\nno param\n=",
+                want_of("", "Set a=foo> b and\n=terminal> is the arrow\n=terminal>\nno param\n=", {}));
+  recovery_case(fmt, "prose_mid_line", false, t, "x =terminal>\n<parameter=command>\nls\n</parameter>",
+                want_of("", "x =terminal>\n<parameter=command>\nls\n</parameter>", {}));
+  // (C) inside <tool_call>, a `<function=` that lost its `<` (or `<function`): the call is returned; with no
+  // parameters it is an empty call (the tool reports the missing argument instead of the turn ending silently).
+  recovery_case(fmt, "preamble_function_lost_lt", true, t,
+                "r</think>Testing:\n\n<tool_call>\nfunction=execute_code>\n<parameter=code>\nprint(1 > 0)\n</parameter>\n</function>\n</tool_call>",
+                want_of("r", "Testing:", {{"execute_code", "{\"code\": \"print(1 > 0)\"}"}}));
+  recovery_case(fmt, "preamble_eq_name", false, t,
+                "<tool_call>\n=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "", {{"terminal", "{\"command\": \"ls\"}"}}));
+  recovery_case(fmt, "preamble_function_lost_lt_no_params", false, t,
+                "Checking:\n<tool_call>\nfunction=execute_code>\n</function>\n</tool_call>",
+                want_of("", "Checking:", {{"execute_code", "{}"}}));
+  recovery_case(fmt, "preamble_lost_lt_then_call", false, t,
+                "<tool_call>\nfunction=terminal>\n<parameter=command>\npwd\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=execute_code>\n<parameter=code>\ny\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "", {{"terminal", "{\"command\": \"pwd\"}"}, {"execute_code", "{\"code\": \"y\"}"}}));
+  recovery_case(fmt, "preamble_unknown_name", false, t,
+                "a<tool_call>\nfunction=execute_cod>\n<parameter=code>\nx\n</parameter>\n</function>\n</tool_call>",
+                want_of("", "a", {}));
+  // With no tools in the request the prefix-less form stays text.
+  recovery_case(fmt, "missing_prefix_no_tools", false, nullptr, "=terminal>\n<parameter=command>\nls\n</parameter>",
+                want_of("", "=terminal>\n<parameter=command>\nls\n</parameter>", {}));
+}
+
 std::string default_golden(const char *file) {
   std::string f = __FILE__;
   const size_t slash = f.find_last_of('/');
@@ -406,6 +506,8 @@ int main(int argc, char **argv) {
   const auto &parser = golden.get_array("parser")->arr;
   for (const auto &c : render) render_case(*fmt, c);
   for (const auto &c : parser) parser_case(*fmt, c);
+  g_no_tool_calls = false;
+  recovery_cases(*fmt);
 
   // The bool overload is the schema-less form: same parse, arguments left as strings.
   {
@@ -501,6 +603,7 @@ int main(int argc, char **argv) {
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
               "jinja %zu render cases\n",
               render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, jinja_cases);
+  std::printf("chat: %d tool-call recovery cases\n", g_recovery);
   std::printf("chat: qwen4 %zu render cases (%zu with ids), %zu parser cases; its Jinja template %zu of %zu renders identical\n", q4.render, q4.ids,
               q4.parser, q4.jinja_same, q4.jinja);
   std::printf("chat: %d checks, %d failed\n", g_checks, g_failures);

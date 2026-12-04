@@ -162,6 +162,8 @@ void Model::load_mtp(const std::string &dir) {
     M->seg_host = static_cast<int32_t *>(pin(static_cast<size_t>(Mtp::kPasses) * k::kMaxSegs * k::kSegRec * 4));
     M->ids_host = static_cast<int32_t *>(pin(static_cast<size_t>(Head::kRows) * 4));
     M->noise_pin = static_cast<k::DraftNoiseRec *>(pin(static_cast<size_t>(slots()) * sizeof(k::DraftNoiseRec)));
+    M->next_rows = opt_.prefill_chunk + k::kDecodeRows;  // as the chunk buffers: a chunk + a short last slice's padding
+    M->next_host = static_cast<int32_t *>(pin(static_cast<size_t>(M->next_rows) * 4));
   }
   M->ck = model::Checkpoint::open(dir);
   const auto &ck = M->ck;
@@ -683,17 +685,19 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
   Mtp &M = *mtp_;
   const int H = cfg_.hidden, S = hs_.shape.streams, W = hs_.shape.width(), per = ms_.shape.per_card();
   if (!ms_.shape.tp) throw std::logic_error("qwen38 mtp: the many-row prefill pass needs expert TP (moe_rows)");
-  if (m < 1 || static_cast<int>(next.size()) != m) throw std::invalid_argument("qwen38 mtp: prefill rows");
+  if (m < 1 || static_cast<int>(next.size()) != m || m > M.next_rows) throw std::invalid_argument("qwen38 mtp: prefill rows");
   (void)per;
   std::vector<k::HcState> ds(static_cast<size_t>(nc_));
-  const int32_t *next_dev = vis_map(next.data(), m, vis_next_);  // image positions -> image rows
+  // image positions -> image rows, into the pinned source the cards copy from (next and vis_next_ may be gone or
+  // rewritten before the last card's queue reaches the copy)
+  std::copy_n(vis_map(next.data(), m, vis_next_), m, M.next_host);
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     Card &K = *cards_[static_cast<size_t>(c)];
     Mtp::Card &X = M.cards[static_cast<size_t>(c)];
     k::HcState &st = cs[static_cast<size_t>(c)];
     k::hc_combine(q, hs_.shape, m, st, K.pf.ym);  // the target's hidden of every row -> st.residual()
-    q.memcpy(K.pf.ids, next_dev, static_cast<size_t>(m) * 4);
+    q.memcpy(K.pf.ids, M.next_host, static_cast<size_t>(m) * 4);
     embed_rows(q, c, K.pf.ids, m, 1, K.pf.xa);
     k::mtp_front_norm(q, H, S, m, K.pf.xa, st.residual(), X.norm_e, X.norm_h, hs_.shape.eps, K.pf.xm, K.pf.hc.xn);
     k::pf_dense(q, m, X.fe, K.pf.xm, H, k::PfOut{K.pf.hc.part, nullptr, H}, K.pf.a8.on());
@@ -760,8 +764,8 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
       X.st.cur = d.cur;
       X.st.lcur = d.lcur;
       X.st.lora_ld = d.lora_ld;
-      q.memcpy(X.st.res[X.st.cur], d.res[d.cur] + static_cast<size_t>(s) * 4 * W, static_cast<size_t>(k::kDecodeRows) * W * 2);
-      q.memcpy(X.st.lora[X.st.lcur], d.lora[d.lcur] + static_cast<size_t>(s) * 4 * d.lora_ld, static_cast<size_t>(k::kDecodeRows) * d.lora_ld * 4);
+      copy_kernel(q, X.st.res[X.st.cur], d.res[d.cur] + static_cast<size_t>(s) * 4 * W, static_cast<size_t>(k::kDecodeRows) * W * 2);  // hc_mixer reads both
+      copy_kernel(q, X.st.lora[X.st.lcur], d.lora[d.lcur] + static_cast<size_t>(s) * 4 * d.lora_ld, static_cast<size_t>(k::kDecodeRows) * d.lora_ld * 4);
       k::hc_mixer(q, hs_.shape, rows, X.st, K.pf.ym + static_cast<size_t>(s) * 4 * H, X.fin, head_->scratch(c), X.out);
     }
     mtp_lm_pick(rows, per_card([&](int c) -> const bf16 * { return M.cards[static_cast<size_t>(c)].out; }),
@@ -873,8 +877,8 @@ std::vector<std::vector<int32_t>> Model::draft_chains(const std::vector<int> &ro
       const Mtp::Card &X = M.cards[static_cast<size_t>(c)];
       for (size_t j = 0; j < live.size(); ++j) {
         const Chain &h = ch[static_cast<size_t>(live[j])];
-        q.memcpy(X.gh + j * W, X.st.res[X.st.cur] + static_cast<size_t>(h.src) * W, static_cast<size_t>(W) * 2);
-        q.memcpy(X.gid + j, X.tok + (kk - 2) * Mtp::kTokStride + h.src, 4);
+        copy_kernel(q, X.gh + j * W, X.st.res[X.st.cur] + static_cast<size_t>(h.src) * W, static_cast<size_t>(W) * 2);
+        copy_kernel(q, X.gid + j, X.tok + (kk - 2) * Mtp::kTokStride + h.src, 4);
       }
     }
     for (int i : live) segs.push_back({ch[static_cast<size_t>(i)].slot, ch[static_cast<size_t>(i)].pos1 + kk - 1});

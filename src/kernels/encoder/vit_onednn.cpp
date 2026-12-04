@@ -8,7 +8,6 @@
 #include <oneapi/dnnl/dnnl_sycl.hpp>
 #include <sycl/sycl.hpp>
 
-#include <cmath>
 #include <list>
 #include <map>
 #include <memory>
@@ -93,7 +92,7 @@ Attn build_attn(Dev &d, int seq, int heads, int hd) {
   mm1.set_attr<bool>(g::op::attr::transpose_b, true);
   mm1.add_inputs({a.q, a.k});
   mm1.add_outputs({sc});
-  a.scale = lt(id++, ldt::f32, 0, lay::strided, prop::host_scalar);
+  a.scale = lt(id++, ldt::f32, lt::dims{1}, lay::strided);  // the caller's device fp32 (vit.hpp)
   lt scaled(id++, ldt::f32, ssz, lay::strided);
   g::op mul(id++, g::op::kind::Multiply, "scale");
   mul.add_inputs({sc, a.scale});
@@ -144,7 +143,7 @@ sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, i
   return dnnl::sycl_interop::execute(it->second, d.st, args);
 }
 
-sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, vit_bf16 *o) {
+sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o) {
   std::lock_guard<std::mutex> lk(g_mu);
   Dev &d = dev_of(q);
   Attn *a = nullptr;
@@ -159,10 +158,9 @@ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_
     if (d.attn.size() > 16) d.attn.pop_back();
     a = &d.attn.front();
   }
-  float scale = 1.f / std::sqrt(static_cast<float>(hd));
   vit_bf16 *base = const_cast<vit_bf16 *>(qkv);
   std::vector<g::tensor> in = {g::tensor(a->q, d.geng, base), g::tensor(a->k, d.geng, base + static_cast<size_t>(heads) * hd),
-                               g::tensor::make_scalar_tensor(a->scale, &scale), g::tensor(a->v, d.geng, base + static_cast<size_t>(2) * heads * hd)};
+                               g::tensor(a->scale, d.geng, const_cast<float *>(scale)), g::tensor(a->v, d.geng, base + static_cast<size_t>(2) * heads * hd)};
   std::vector<g::tensor> out = {g::tensor(a->out, d.geng, o)};
   return g::sycl_interop::execute(a->cp, d.gst, in, out);
 }

@@ -27,6 +27,12 @@
 
 namespace xenithium::arch::qwen38 {
 
+// A device-to-device copy as a kernel, not q.memcpy: on the B60 (Level Zero v2 adapter, copy offload) a d2d memcpy on
+// an in-order queue can be overtaken by the next kernel, which then reads the destination stale or overwrites the
+// source first (qwen35 77f4516). Words where size and pointers allow, else bytes.
+// deps: events the kernel waits for explicitly (a copy right before it on the queue, as the same hazard may order it late).
+sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes, const std::vector<sycl::event> &deps = {});
+
 // A graph's finalize failed (device memory); the host state is the recording's start again.
 struct GraphRecordError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -171,11 +177,16 @@ struct Model::Mtp {
   bool rot = false;                                    // the drafter's experts in the block-Hadamard basis (its config)
   std::vector<Card> cards;
   std::vector<void *> mem;                             // device allocations (released by ~Model)
-  // The passes' copy sources are pinned (a pageable copy is staged by the runtime on the host): seg_host
-  // [kPasses][kMaxSegs * kSegRec], ids_host [kMaxRows], noise_pin [slots]; each is rewritten only after the step that
-  // read it has finished (the token read between steps).
+  // The passes' copy sources are pinned and outlive their copies: the runtime maps a pageable source and the copy reads
+  // it when the queue reaches it, after the call returned, so a source freed or reused before then hands the cards
+  // other bytes. seg_host [kPasses][kMaxSegs * kSegRec], ids_host [kMaxRows], noise_pin [slots]: each is rewritten
+  // only after the step that read it has finished (the token read between steps). next_host [prefill_chunk + 4]: the
+  // prompt rows' next tokens for mtp_prefill_rows, rewritten only by the next chunk's call, which comes after its
+  // head's wait on every card.
   int32_t *seg_host = nullptr;
   int32_t *ids_host = nullptr;
+  int32_t *next_host = nullptr;
+  int next_rows = 0;  // next_host's capacity in rows
   kernels::DraftNoiseRec *noise_pin = nullptr;
   std::vector<kernels::DraftNoiseRec> noise_host;  // [slots] the host values of cards[].noise
   bool noise_dirty = true;                             // noise_host changed since the last upload

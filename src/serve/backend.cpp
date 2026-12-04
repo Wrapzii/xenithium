@@ -129,8 +129,10 @@ std::string plan_json(const MemPlan &p) {
 
 void log_prefix_cache(int capacity, double bytes_card0, double bytes_card1, const Options &o, bool first_use, int more_cards) {
   const char *live = o.prefix_live ? "on" : "off";
+  char policy[64];  // the store's policy (core::BatchConfig::prefix_mark_last / prefix_slot_reserve)
+  std::snprintf(policy, sizeof policy, ", resume marks %s, slot reserve %s", o.pc_mark_last ? "on" : "off", o.pc_slot_reserve ? "on" : "off");
   if (capacity > 0 && bytes_card0 == 0)
-    std::fprintf(stderr, "server: prefix cache on: KV pages only (no recurrent state to snapshot), mark from %d tokens, live resumes %s\n", o.prefix_mark_min, live);
+    std::fprintf(stderr, "server: prefix cache on: KV pages only (no recurrent state to snapshot), mark from %d tokens, live resumes %s%s\n", o.prefix_mark_min, live, policy);
   else if (capacity > 0) {
     // the model cuts the capacity to the host RAM left after its load (util:snap_capacity): say so when it did
     const double one = bytes_card0 + bytes_card1 * (1 + more_cards), gib = capacity * one / 1073741824.0;
@@ -139,8 +141,8 @@ void log_prefix_cache(int capacity, double bytes_card0, double bytes_card1, cons
     char per[96];
     if (more_cards > 0) std::snprintf(per, sizeof per, "%.1f per card on %d cards", bytes_card0 / 1048576.0, 2 + more_cards);
     else std::snprintf(per, sizeof per, "%.1f + %.1f per card", bytes_card0 / 1048576.0, bytes_card1 / 1048576.0);
-    std::fprintf(stderr, "server: prefix cache on: up to %d snapshots of %.1f MiB (%s) in %.2f GiB of pinned host memory%s%s, mark from %d tokens, live resumes %s\n",
-                 capacity, one / 1048576.0, per, gib, cut, first_use ? " (allocated on first use)" : "", o.prefix_mark_min, live);
+    std::fprintf(stderr, "server: prefix cache on: up to %d snapshots of %.1f MiB (%s) in %.2f GiB of pinned host memory%s%s, mark from %d tokens, live resumes %s%s\n",
+                 capacity, one / 1048576.0, per, gib, cut, first_use ? " (allocated on first use)" : "", o.prefix_mark_min, live, policy);
   } else
     std::fprintf(stderr, "server: prefix cache off%s\n", o.prefix_cache ? " (--prefix-cache-gib holds no snapshot)" : "");
 }
@@ -307,8 +309,10 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
   const int64_t pp = static_cast<int64_t>(v.vc.patch) * v.vc.patch, mm = static_cast<int64_t>(v.vc.merge) * v.vc.merge;
   v.max_patches = static_cast<int>(o.vision_max_pixels / pp / mm * mm);
   v.rows = static_cast<int64_t>(o.vision_images) * (v.max_patches / mm);
-  for (int c = 0; c < cards; ++c)  // the tower on the first cards, the image rows on all
-    v.gib.push_back(static_cast<double>(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.vc, v.rows)) / 1073741824.0);
+  for (int c = 0; c < cards; ++c) {  // the tower on the first cards, the image rows on all
+    v.bytes.push_back(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.vc, v.rows));
+    v.gib.push_back(static_cast<double>(v.bytes.back()) / 1073741824.0);
+  }
   return v;
 }
 

@@ -267,6 +267,8 @@ sycl::event gqa_pack_trained_qsa(sycl::queue &q, int rows, int hkv, const GqaSte
                                 const int32_t *sel, const int32_t *sel_n,
                                 int32_t *entries, int32_t *counts, int32_t *status, uint32_t dense_rows = 0, bool gather = false);
 sycl::event gqa_bounds_page(sycl::queue &q, const GqaShape &s, const GqaCache *caches, int n_caches, int slot, int page);
+// XEN_ACCEPT_BATCH: gqa_bounds_page of up to kGqaMoveSegs (slot, page) pairs in one launch (the same bounds)
+sycl::event gqa_bounds_pages(sycl::queue &q, const GqaShape &s, const GqaCache *caches, int n_caches, const int32_t *slots, const int32_t *pages, int n);
 sycl::event gqa_bounds_range(sycl::queue &q, const GqaShape &s, const GqaCache &c, int pos0, int m);
 sycl::event gqa_select(sycl::queue &q, const GqaShape &s, int rows, const GqaCache &c, const int32_t *rec, int stride, int seg_rows, const gqa_bf16 *qb,
                        int budget, int pos_bound, const GqaScratch &sc, const int32_t *slot_heads = nullptr);
@@ -290,6 +292,14 @@ struct GqaMove {
   int from[kTreeRows] = {}, to[kTreeRows] = {};
 };
 sycl::event gqa_kv_move(sycl::queue &q, const GqaShape &s, const GqaCache *caches, int n_caches, int slot, int p0, const GqaMove &mv);
+// XEN_ACCEPT_BATCH: gqa_kv_move of up to kGqaMoveSegs segments of one step (distinct slots: each moves
+// within its own pages) in one launch; the same bytes as one gqa_kv_move per segment, in order.
+inline constexpr int kGqaMoveSegs = 16;
+struct GqaMoveSeg {
+  int slot = 0, p0 = 0;
+  GqaMove mv;
+};
+sycl::event gqa_kv_move_many(sycl::queue &q, const GqaShape &s, const GqaCache *caches, int n_caches, const GqaMoveSeg *segs, int n_segs);
 
 // ---- many rows (prefill) ---------------------------------------------------------
 // Page-selected prefill attention (opt-in, lossy; gqa_rows' `select`). A many-row call whose

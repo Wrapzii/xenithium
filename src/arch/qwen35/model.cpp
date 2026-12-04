@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -176,6 +177,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (flint) flint_options(opt_);
   const int C = static_cast<int>(fab.size());
   if (C < 1 || C > 2) throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2)");
+  // every card's share, or none: a card past the list would keep no room for the tower and pass the KV checks
+  if (!opt.later_bytes.empty() && opt.later_bytes.size() != fab.size())
+    throw std::invalid_argument("qwen35 model: later_bytes names " + std::to_string(opt.later_bytes.size()) + " cards, the model runs on " + std::to_string(C) +
+                                " (serve::vision_plan for the fabric's cards)");
   cap_ = (std::max<int64_t>(opt.context, 64) + 63) / 64 * 64;
   if (cap_ > k::kQsaMaxTokens) throw std::runtime_error("qwen35 model: context above the attention kernels' 1,048,576 tokens");
   // 16-row steps for qwen35; llama / flint keep 8 (zero-point / affine W4, the flint MoE). 32-row steps on request
@@ -620,15 +625,14 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
       const double room = (vram_free_before_kv_ - kFirstUseGib) * 1073741824.0;
       for (int c = 0; c < static_cast<int>(cards_.size()); ++c) {
         const double page = static_cast<double>(kv_page_bytes(c)), rings = static_cast<double>(ring_bytes_of(c));
-        if (static_cast<double>(pool) * page + rings <= room) continue;
-        const int64_t fit_ctx = room > rings ? static_cast<int64_t>((room - rings) / page) * k::kQsaPage : 0;
-        char m[400];
-        std::snprintf(m, sizeof m,
-                      "qwen35 model: the KV of %lld tokens needs %.2f GiB per card, %.2f GiB of VRAM is free (%.1f kept for the runtime): "
-                      "a max context of at most %lld tokens fits one request here (lower --context / XEN_CONTEXT%s)",
-                      static_cast<long long>(pool * k::kQsaPage), (static_cast<double>(pool) * page + rings) / 1073741824.0, vram_free_before_kv_,
-                      kFirstUseGib, static_cast<long long>(fit_ctx), opt.kv_pool_tokens > 0 ? " or --kv-pool-tokens" : "");
-        throw std::runtime_error(m);
+        const double later = static_cast<double>(later_bytes_of(c)), room_c = room - later;
+        if (static_cast<double>(pool) * page + rings <= room_c) continue;
+        const int64_t fit_ctx = room_c > rings ? static_cast<int64_t>((room_c - rings) / page) * k::kQsaPage : 0;
+        throw std::runtime_error(std::format(
+            "qwen35 model: the KV of {} tokens needs {:.2f} GiB per card, {:.2f} GiB of VRAM is free ({:.1f} kept for the runtime, {:.2f} for the "
+            "vision tower loaded after the model): a max context of at most {} tokens fits one request here (lower --context / XEN_CONTEXT{})",
+            pool * k::kQsaPage, (static_cast<double>(pool) * page + rings) / 1073741824.0, vram_free_before_kv_, kFirstUseGib, later / 1073741824.0, fit_ctx,
+            opt.kv_pool_tokens > 0 ? " or --kv-pool-tokens" : ""));
       }
     }
     if (!qsa_bank.empty()) {
@@ -642,13 +646,20 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         // buffer; budget that buffer instead of silently spending the reserve.
         const size_t snap=opt.snap_gib>0 && !opt_.prefill_slices?
           std::max<size_t>(snap_bytes(c),4096)+std::max<size_t>(2*size_t(slot_pages)*4,4096):0;
-        std::fprintf(stderr,"trained QSA budget: rank=%d free=%llu kv_bytes=%zu selector_bytes=%zu snapshot_device_bytes=%zu runtime_margin=%zu layers=%s\n",
-                     c,static_cast<unsigned long long>(v.free),kv_bytes,qsa_bytes,snap,startup_margin,qsa_layers.c_str());
-        if (!v.ok || v.free<kv_bytes+qsa_bytes+snap+startup_margin)
-          throw std::runtime_error("trained QSA: refusing allocation; rank="+std::to_string(c)+" selector_bytes="+std::to_string(qsa_bytes)+" kv_bytes="+std::to_string(kv_bytes));
+        const size_t later=later_bytes_of(c);  // the vision tower + image rows, allocated after the model
+        std::fprintf(stderr,"trained QSA budget: rank=%d free=%llu kv_bytes=%zu selector_bytes=%zu snapshot_device_bytes=%zu vision_bytes=%zu runtime_margin=%zu layers=%s\n",
+                     c,static_cast<unsigned long long>(v.free),kv_bytes,qsa_bytes,snap,later,startup_margin,qsa_layers.c_str());
+        if (!v.ok || (v.free<kv_bytes+qsa_bytes+snap+later+startup_margin)) {
+          // the largest shared pool that fits next to the selector, the snapshots, the rings and the vision tower
+          const size_t other=qsa_bytes+snap+later+startup_margin+ring_bytes_of(c);
+          const int64_t fit=v.ok && v.free>other ? static_cast<int64_t>((v.free-other)/kv_page_bytes(c))*k::kQsaPage : 0;
+          throw std::runtime_error("trained QSA: refusing allocation; rank="+std::to_string(c)+" selector_bytes="+std::to_string(qsa_bytes)+" kv_bytes="+std::to_string(kv_bytes)+
+                                   " vision_bytes="+std::to_string(later)+" free="+std::to_string(v.free)+": a KV pool of at most "+std::to_string(fit)+" tokens fits (--kv-pool-tokens)");
+        }
       }
       trained_qsa3_=std::make_unique<trained_qsa::Device>(fab_,std::span<const trained_qsa::Layer>(qsa_bank),opt_.slots,static_cast<int>(cap_),opt_.prefill_chunk,step_rows_,trained_qsa_prefill_min_>0);
       qsa_covered_.assign(opt_.slots,-1);
+      qsa_delta_dev_.assign(opt_.slots,0);
     }
     kv_alloc(pool);
   }
@@ -818,10 +829,34 @@ bool qsa_resident_snapshots() {
   }();
   return enabled;
 }
+// XEN_QSA_RESIDENT_KEEP (default on, =0 off): a broken prefill call (prefill_abort: a cancel or preemption between a split
+// call's parts) and a restore of an untracked snapshot drop the resident proof of the slot's snapshots ABOVE the position
+// the slot writes from only (as kv_trim does). Below it neither wrote a complete index group (nor a KV page): those
+// snapshots still hold. Off: every snapshot of the slot loses it (the conversation then runs untracked, dense, from its
+// next turn on).
+bool qsa_resident_keep() {
+  static const bool on=!std::getenv("XEN_QSA_RESIDENT_KEEP") || std::string_view(std::getenv("XEN_QSA_RESIDENT_KEEP"))!="0";
+  return on;
+}
+// XEN_QSA_TRACK_SHORT (default on, =0 off): a fresh prompt of any length starts the selector's index at token 0 (off: only
+// prompts past kTrainedQsaShort; a conversation that starts shorter then never gets one and verifies densely at any length
+// later). The route is unchanged below kTrainedQsaShort (dense); the index only follows the sequence.
+bool qsa_track_short() {
+  static const bool on=!std::getenv("XEN_QSA_TRACK_SHORT") || std::string_view(std::getenv("XEN_QSA_TRACK_SHORT"))!="0";
+  return on;
+}
 }
 void Model::qsa_invalidate_snapshots(int slot,int64_t retained) {
   if(!qsa_resident_snapshots()) return;
   for(auto &r:snaps_) if(r.used && r.qsa_owner==slot && r.pos>retained) r.qsa_owner=-1;
+}
+bool Model::kv_fork_shares() const { return opt_.kv_share && kvp_.shared(); }
+bool Model::prefix_tracked(int slot,int id) const {
+  if(!trained_qsa3_) return true;
+  if(id<0) return qsa_covered_.at(static_cast<size_t>(slot))>=0 && qsa_covered_.at(static_cast<size_t>(slot))==position(slot);
+  const SnapRec &r=snaps_.at(static_cast<size_t>(id));
+  // the same proof snap_restore accepts (a fork also needs XEN_QSA_RESIDENT_FORK_COPY=1)
+  return r.used && qsa_resident_snapshots() && r.qsa_owner==slot && r.pos>0 && r.pos%k::kQsaPage==0 && qsa_rope_ok(r.rope_delta);
 }
 void Model::reset_slot(int s) {
   if(trained_qsa3_) {qsa_covered_[s]=-1;qsa_invalidate_snapshots(s);}
@@ -1403,7 +1438,7 @@ int Model::snap_save(int slot) {
   r.pos = sq.pos;
   r.qsa_owner=-1;
   if(qsa_resident_snapshots() && trained_qsa3_ && sq.pos>0 && sq.pos%k::kQsaPage==0 &&
-     sq.rope_delta==0 && qsa_covered_[slot]==sq.pos) {
+     qsa_rope_ok(sq.rope_delta) && qsa_covered_[slot]==sq.pos) {
     r.qsa_owner=slot;
     std::fprintf(stderr,"QSA_RESIDENT_SAVE id=%d slot=%d pos=%lld\n",id,slot,static_cast<long long>(sq.pos));
   }
@@ -1451,9 +1486,10 @@ void Model::snap_restore(int slot, int id) {
     // Target KV alone is not proof. Only the original slot's complete groups,
     // never overwritten since the aligned snapshot was recorded, qualify.
     const bool retained=qsa_resident_snapshots() && r.qsa_owner==slot && r.pos>0 &&
-        r.pos%k::kQsaPage==0 && r.rope_delta==0;
-    qsa_invalidate_snapshots(slot,retained?r.pos:-1);
-    qsa_covered_[slot]=retained?r.pos:-1;
+        r.pos%k::kQsaPage==0 && qsa_rope_ok(r.rope_delta);
+    qsa_invalidate_snapshots(slot,retained || qsa_resident_keep()?r.pos:-1);
+    if(retained) qsa_track_from(slot,r.pos);
+    else qsa_covered_[slot]=-1;
     if(qsa_resident_snapshots())
       std::fprintf(stderr,"QSA_RESIDENT_RESTORE id=%d slot=%d pos=%lld retained=%d\n",id,slot,static_cast<long long>(r.pos),int(retained));
   }
@@ -1530,15 +1566,19 @@ void Model::snap_fork(int dst, int src, int id) {
     const char *s=std::getenv("XEN_QSA_RESIDENT_FORK_COPY");return s && std::string_view(s)=="1";
   }();
   const bool qsa_fork=copy_qsa && qsa_resident_snapshots() && trained_qsa3_ && snap.qsa_owner==src &&
-      snap.pos>0 && snap.pos%k::kQsaPage==0 && snap.rope_delta==0;
+      snap.pos>0 && snap.pos%k::kQsaPage==0 && qsa_rope_ok(snap.rope_delta);
   const int n = model::KvPages::pages_for(snap.pos);
-  if (kvp_.held_pages(src) < n || kvp_.held_pages(dst) < n) throw std::logic_error("qwen35 model: a fork needs the snapshot's pages on both slots");
+  // (dst may hold fewer pages when they are shared below: kv_fork_shares, BatchConfig::prefix_fork_unshared)
+  if (kvp_.held_pages(src) < n || (kvp_.held_pages(dst) < n && !kv_fork_shares()))
+    throw std::logic_error("qwen35 model: a fork needs the snapshot's pages on both slots");
   if (mtp_) mtp_->settle(*head_, src, std::numeric_limits<int64_t>::max());  // the source's deferred drafter KV rows written
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();
   // the pages below the snapshot (a page boundary: neither slot writes there again; kv_cow copies a page either one is
   // about to write) are shared, not copied (ModelOptions::kv_share)
   if (opt_.kv_share && kvp_.share(dst, src, n)) {
     kv_upload();
+  } else if (kvp_.held_pages(dst) < n) {
+    throw std::logic_error("qwen35 model: a fork onto a slot without the snapshot's pages could not share them");
   } else {
     std::vector<int32_t> pairs(2 * static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
@@ -1552,7 +1592,7 @@ void Model::snap_fork(int dst, int src, int id) {
     // Native prefix matching and the ordinary target KV fork succeeded. Only
     // then publish copied, immutable, completed-summary groups at dst.
     const auto bytes=trained_qsa3_->copy_aligned_prefix(dst,src,static_cast<int>(snap.pos));
-    qsa_covered_[dst]=snap.pos;
+    qsa_track_from(dst,snap.pos);
     std::fprintf(stderr,"QSA_RESIDENT_FORK id=%d src=%d dst=%d pos=%lld bytes_per_rank=%zu\n",id,src,dst,
       static_cast<long long>(snap.pos),bytes);
   }
@@ -1594,10 +1634,11 @@ void Model::note_prompt(int slot,int64_t total,int64_t restored) {
   if(!trained_qsa3_) return;
   // A fresh long prompt starts the index at token 0. A resumed/restored
   // request has no proof of coverage, even if it reuses the same slot ID.
-  const bool fresh=restored==0 && position(slot)==0 && total>kTrainedQsaShort;
+  const bool fresh=restored==0 && position(slot)==0 && (total>kTrainedQsaShort || (qsa_track_short() && total>0));
   const bool retained=qsa_resident_snapshots() && restored>0 && restored%k::kQsaPage==0 &&
       restored==position(slot) && qsa_covered_.at(slot)==restored;
-  qsa_covered_.at(slot)=fresh?0:retained?restored:-1;
+  if(fresh) qsa_track_from(slot,0);
+  else if(!retained) qsa_covered_.at(slot)=-1;  // (retained: the restore or fork set it to restored)
   static const bool log=util::env_flag("XEN_QSA_TRIAL_ROUTE_LOG");
   if(log) std::fprintf(stderr,"QSA_TRIAL_PROMPT slot=%d tokens=%lld restored=%lld tracking=%d\n",slot,
                        static_cast<long long>(total),static_cast<long long>(restored),int(fresh || retained));
@@ -1972,6 +2013,14 @@ void Model::accept_tree(const int *path, int n) {
 // The accept of a step whose segments may be trees. Each tree segment's walked rows become its positions p0 .. p0 + n
 // - 1 (their K / V moved there; the GDN commits along the path at the next step), and the step's rows are re-laid per
 // segment in path order (row r0 + i = r0 + path[i], rows past n repeat the last) for draft_batch.
+// XEN_ACCEPT_BATCH=1 (default off): the accept's per-segment launches as one per card: the trained QSA
+// accept (Device::accept_many), a tree's K / V moves (gqa_kv_move_many), the closed pages' bounds (gqa_bounds_pages).
+// The same state (tests/test_tqsa_accept.cpp).
+static bool accept_batched() {
+  static const bool on = [] { const char *e = std::getenv("XEN_ACCEPT_BATCH"); return e && e[0] == '1'; }();
+  return on;
+}
+
 void Model::accept_batch(const std::vector<int> &n, const std::vector<const int *> &paths) {
   const std::vector<int64_t> pos_before = step_positions();
   accept_paths(n, paths);
@@ -2025,14 +2074,28 @@ void Model::accept_paths(const std::vector<int> &n, const std::vector<const int 
     const std::vector<k::GqaCache> &cs = attn.caches;
     if (!cs.empty()) {
       const k::GqaShape ash = attn_.shape_of(static_cast<int>(c), attn.layer0);
-      for (size_t i = 0; i < ns; ++i) {
-        if (!paths[i] || seqs_[static_cast<size_t>(batch_slots_[i])].path == 0) continue;
-        k::GqaMove mv;
-        for (int x = 0; x < n[i]; ++x) mv.from[x] = paths[i][x], mv.to[x] = x;
-        mv.n = n[i];
-        for (size_t j = 0; j < cs.size(); j += k::kGqaMoveCaches)
-          k::gqa_kv_move(q, ash, cs.data() + j, static_cast<int>(std::min<size_t>(k::kGqaMoveCaches, cs.size() - j)), batch_slots_[i], static_cast<int>(p0[i]), mv);
-      }
+      if (accept_batched()) {  // XEN_ACCEPT_BATCH: every segment's moves in one launch per 16 caches
+        std::vector<k::GqaMoveSeg> ms;
+        for (size_t i = 0; i < ns; ++i) {
+          if (!paths[i] || seqs_[static_cast<size_t>(batch_slots_[i])].path == 0) continue;
+          k::GqaMoveSeg m{batch_slots_[i], static_cast<int>(p0[i]), k::GqaMove{}};
+          for (int x = 0; x < n[i]; ++x) m.mv.from[x] = paths[i][x], m.mv.to[x] = x;
+          m.mv.n = n[i];
+          ms.push_back(m);
+        }
+        for (size_t i0 = 0; i0 < ms.size(); i0 += k::kGqaMoveSegs)
+          for (size_t j = 0; j < cs.size(); j += k::kGqaMoveCaches)
+            k::gqa_kv_move_many(q, ash, cs.data() + j, static_cast<int>(std::min<size_t>(k::kGqaMoveCaches, cs.size() - j)), ms.data() + i0,
+                                static_cast<int>(std::min<size_t>(k::kGqaMoveSegs, ms.size() - i0)));
+      } else
+        for (size_t i = 0; i < ns; ++i) {
+          if (!paths[i] || seqs_[static_cast<size_t>(batch_slots_[i])].path == 0) continue;
+          k::GqaMove mv;
+          for (int x = 0; x < n[i]; ++x) mv.from[x] = paths[i][x], mv.to[x] = x;
+          mv.n = n[i];
+          for (size_t j = 0; j < cs.size(); j += k::kGqaMoveCaches)
+            k::gqa_kv_move(q, ash, cs.data() + j, static_cast<int>(std::min<size_t>(k::kGqaMoveCaches, cs.size() - j)), batch_slots_[i], static_cast<int>(p0[i]), mv);
+        }
     }
     // the head's rows (MTP's pass 1 reads them) in path order
     bf16 *xn = head_->card(static_cast<int>(c)).xn;
@@ -2108,7 +2171,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     Seq &sq = seqs_[static_cast<size_t>(g.slot)];
     if(trained_qsa3_) {
       auto &covered=qsa_covered_[g.slot];
-      if(covered!=sq.pos || sq.rope_delta!=0) covered=-1;
+      if(covered!=sq.pos || !qsa_rope_ok(sq.rope_delta)) covered=-1;
+      if(covered>=0) qsa_sync_delta(g.slot,sq.rope_delta);
       if(covered>=0) for(int r=r0;r<r0+g.rows;++r) qsa_stage_rows_|=uint32_t(1)<<r;
       if(covered>=std::max<int64_t>(kTrainedQsaShort,qsa_decode_min_pos()))
         for(int r=r0;r<r0+g.rows;++r) qsa_ok_rows|=uint32_t(1)<<r;
@@ -2289,6 +2353,25 @@ int64_t Model::page_bound_errors(int slot, std::span<const int> pages) {
 void Model::close_pages(std::span<const int64_t> pos_before) {
   if (!opt_.page_bounds()) return;  // the caches keep no bounds
   save_seq();
+  if (accept_batched()) {  // XEN_ACCEPT_BATCH: every closed page of the step in one launch per card and 16 caches
+    std::vector<int32_t> sl, pg;
+    for (size_t i = 0; i < batch_slots_.size() && i < pos_before.size(); ++i) {
+      const int64_t page = pos_before[i] / k::kQsaPage;
+      if (seqs_[static_cast<size_t>(batch_slots_[i])].pos / k::kQsaPage == page) continue;
+      sl.push_back(batch_slots_[i]), pg.push_back(static_cast<int32_t>(page));
+    }
+    if (sl.empty()) return;
+    for (size_t c = 0; c < cards_.size(); ++c) {
+      const AttnCaches attn = attn_caches(c);
+      if (attn.caches.empty()) continue;
+      const k::GqaShape shape = attn_.shape_of(static_cast<int>(c), attn.layer0);
+      for (size_t i0 = 0; i0 < sl.size(); i0 += k::kGqaMoveSegs)
+        for (size_t j = 0; j < attn.caches.size(); j += k::kGqaMoveCaches)
+          k::gqa_bounds_pages(fab_.compute(c), shape, attn.caches.data() + j, static_cast<int>(std::min<size_t>(k::kGqaMoveCaches, attn.caches.size() - j)),
+                              sl.data() + i0, pg.data() + i0, static_cast<int>(std::min<size_t>(k::kGqaMoveSegs, sl.size() - i0)));
+    }
+    return;
+  }
   for (size_t i = 0; i < batch_slots_.size() && i < pos_before.size(); ++i) {
     const int slot = batch_slots_[i];
     const int64_t page = pos_before[i] / k::kQsaPage;
@@ -2312,14 +2395,16 @@ void Model::accept_counts(const std::vector<int> &n, const std::vector<const int
     if (sq.pending_accept != 0 || n[i] < 1 || n[i] > sq.last_rows) throw std::logic_error("qwen35 model: accept 1..rows once per step");
   }
   int trained_row0=0;
+  std::vector<trained_qsa::detail::AcceptSeg> qsa_segs;  // XEN_ACCEPT_BATCH: the step's trained QSA accepts, one call
   for (size_t i = 0; i < n.size(); ++i) {
     Seq &sq = seqs_[static_cast<size_t>(batch_slots_[i])];
     if (trained_qsa3_) {
       auto &covered=qsa_covered_[batch_slots_[i]];
       if(covered==sq.pos && (qsa_stage_rows_&(uint32_t(1)<<trained_row0))) {
         const int *path=paths?(*paths)[i]:nullptr;
-        trained_qsa3_->accept(batch_slots_[i],static_cast<int>(sq.pos),trained_row0,n[i],last_tree_,
-                              path?k::tree_path_word(path,n[i]):0);
+        const uint64_t word=path?k::tree_path_word(path,n[i]):uint64_t(0);
+        if(accept_batched()) qsa_segs.push_back({batch_slots_[i],static_cast<int>(sq.pos),trained_row0,n[i],word});
+        else trained_qsa3_->accept(batch_slots_[i],static_cast<int>(sq.pos),trained_row0,n[i],last_tree_,word);
         covered+=n[i];
       } else covered=-1;
     }
@@ -2327,6 +2412,7 @@ void Model::accept_counts(const std::vector<int> &n, const std::vector<const int
     sq.pending_accept = n[i];
     sq.pos += n[i];
   }
+  if(!qsa_segs.empty()) trained_qsa3_->accept_many(qsa_segs.data(),static_cast<int>(qsa_segs.size()),last_tree_);
   load_seq();
 }
 
@@ -2597,6 +2683,7 @@ void Model::pf_start(const int32_t *ids, int m, bool head_all, const std::functi
   }
   pf_.rope_rows = false;
   pf_.snap_rope = seqs_[static_cast<size_t>(slot_)].rope_delta;
+  pf_delta_before_ = pf_.snap_rope;
   if (vis_ || tier_limit_.size() > 1) pf_rope_rows(ids, m);  // the rows' M-RoPE, or a tier's delta
   if (vis_) {  // the ids for the device (image ids -> pool rows, encoded first)
     vis_ids_.resize(static_cast<size_t>(m));
@@ -2615,6 +2702,7 @@ void Model::pf_rope_rows(const int32_t *ids, int m) {
   const int rot = attn_.shape.rot;
   pf_.rope_rows = true;
   pf_rope_host_.resize(static_cast<size_t>(m) * rot);
+  pf_thw_host_.resize(static_cast<size_t>(m) * 3);
   model::MropeImage im;
   for (int r = 0; r < m; ++r) {
     const int64_t P = pos_ + r;
@@ -2623,12 +2711,28 @@ void Model::pf_rope_rows(const int32_t *ids, int m) {
     int64_t thw[3];
     model::Mrope::row(P, d, img ? &im : nullptr, img ? static_cast<int>(ids[r] - im.base) : 0, thw);
     mrope_.compose(rope_host_.data(), rot, thw, pf_rope_host_.data() + static_cast<size_t>(r) * rot);
+    for (int i = 0; i < 3; ++i) pf_thw_host_[static_cast<size_t>(r) * 3 + i] = static_cast<int32_t>(thw[i]);
   }
   sq.rope_delta = d;
 }
 
+void Model::qsa_sync_delta(int slot, int64_t delta) {
+  const auto d = static_cast<int32_t>(delta);
+  auto &held = qsa_delta_dev_[static_cast<size_t>(slot)];
+  if (held == d) return;
+  for (size_t c = 0; c < cards_.size(); ++c) trained_qsa3_->set_delta(static_cast<int>(c), slot, d);
+  held = d;
+}
+
+void Model::qsa_track_from(int slot, int64_t pos) {
+  if (pos % k::kQsaPage != 0) throw std::logic_error("qwen35 model: selector coverage starts at position 0 or an aligned snapshot");
+  qsa_covered_[static_cast<size_t>(slot)] = pos;
+  // No 4-row block is open at an aligned position, but the slot's open-block entry may still name one of its previous
+  // sequence, at a position this sequence reaches with another (t, h, w) once images moved the deltas apart.
+  trained_qsa3_->clear_open(slot);
+}
+
 void Model::set_vision(VisionStore *store) {
-  if (trained_qsa3_ && store) throw std::invalid_argument("trained QSA layer3 is text-only");
   if (!store) return;
   if (!mrope_cfg_) throw std::invalid_argument("qwen35 model: image input needs the interleaved M-RoPE config (mrope_section)");
   if (opt_.prefill_slices || opt_.prefill_attn_slices) throw std::invalid_argument("qwen35 model: image input runs the many-row prefill only");
@@ -2638,6 +2742,7 @@ void Model::set_vision(VisionStore *store) {
                                 std::to_string(cards_.size()));
   vis_ = store;
   for (int i = 0; i < 3; ++i) mrope_.sec[i] = cfg_.mrope_section[static_cast<size_t>(i)];
+  if (trained_qsa3_) trained_qsa3_->set_mrope(mrope_.axis_mask(1), mrope_.axis_mask(2));  // the selector's rope follows the rows' (t, h, w)
   std::vector<const bf16 *> pools;
   for (size_t c = 0; c < cards_.size(); ++c) {
     pools.push_back(static_cast<const bf16 *>(store->pool(static_cast<int>(c))));
@@ -2701,6 +2806,117 @@ int Model::snap_take() {
   return id;
 }
 
+// ---- diagnostics: lhash_on (the probe's XEN_P35_LAYER_HASH) ----
+void Model::lhash_on(int level, size_t mib) {
+  lh_.level = level;
+  if (level <= 0 || !lh_.dev.empty() || !mib) return;
+  lh_.cap_entries = mib << 17;
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    void *p = fab_.alloc(c, lh_.cap_entries * 8);
+    cards_[c]->mem.push_back(p);
+    lh_.dev.push_back(static_cast<uint64_t *>(p));
+  }
+  lh_.used.assign(cards_.size(), 0);
+}
+
+void Model::lhash_begin(int64_t capture) {
+  for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait_and_throw();
+  lh_.pts.clear();
+  lh_.flushed = 0;
+  lh_.capture = capture;
+  lh_.cap.clear();
+  lh_.overflow = false;
+  std::fill(lh_.used.begin(), lh_.used.end(), size_t{0});
+}
+
+namespace {
+constexpr size_t kLhBlk = 16384;
+inline uint64_t lh_mix(uint64_t h) {
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  return h;
+}
+}  // namespace
+
+void Model::lh_hash(int c, int layer, const char *op, int dtype, const void *p, size_t bytes, size_t row_bytes, int row0) {
+  if (lh_.level <= 0 || !p || !bytes) return;
+  const size_t n = (bytes + kLhBlk - 1) / kLhBlk;
+  size_t &u = lh_.used[static_cast<size_t>(c)];
+  if (u + n > lh_.cap_entries) {
+    if (!lh_.overflow) std::fprintf(stderr, "lhash: the chunk's hashes overflow %zu entries per card (raise XEN_P35_LAYER_HASH_MIB); points dropped\n", lh_.cap_entries);
+    lh_.overflow = true;
+    return;
+  }
+  LhPoint pt;
+  pt.pos = pos_, pt.layer = layer, pt.card = c, pt.op = op, pt.dtype = dtype, pt.row0 = row0;
+  pt.bytes = bytes, pt.row_bytes = row_bytes, pt.blk = kLhBlk, pt.n = n, pt.at = u;
+  u += n;
+  uint64_t *out = lh_.dev[static_cast<size_t>(c)] + pt.at;
+  const unsigned char *src = static_cast<const unsigned char *>(p);
+  const bool al = reinterpret_cast<uintptr_t>(p) % 4 == 0;
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+    const size_t b0 = id[0] * kLhBlk, e = b0 + kLhBlk < bytes ? b0 + kLhBlk : bytes;
+    uint64_t h = 0xcbf29ce484222325ull;
+    size_t i = b0;
+    if (al)
+      for (; i + 4 <= e; i += 4) h = (h ^ *reinterpret_cast<const uint32_t *>(src + i)) * 0x100000001b3ull;
+    for (; i < e; ++i) h = (h ^ src[i]) * 0x100000001b3ull;
+    out[id[0]] = lh_mix(h);
+  });
+  if (lh_.capture == static_cast<int64_t>(lh_.pts.size())) {  // in order behind the hash: the same bytes
+    lh_.cap.resize(bytes);
+    q.memcpy(lh_.cap.data(), p, bytes);
+  }
+  lh_.pts.push_back(std::move(pt));
+}
+
+void Model::lh_pages(int c, int layer, const char *op, const void *base, size_t page_bytes, const int32_t *table, int64_t lp0, int np) {
+  if (lh_.level <= 0 || !base || !table || !page_bytes || np <= 0) return;
+  const size_t n = static_cast<size_t>(np);
+  size_t &u = lh_.used[static_cast<size_t>(c)];
+  if (u + n > lh_.cap_entries) {
+    if (!lh_.overflow) std::fprintf(stderr, "lhash: the chunk's hashes overflow %zu entries per card (raise XEN_P35_LAYER_HASH_MIB); points dropped\n", lh_.cap_entries);
+    lh_.overflow = true;
+    return;
+  }
+  LhPoint pt;
+  pt.pos = pos_, pt.layer = layer, pt.card = c, pt.op = op, pt.dtype = 3, pt.row0 = -1, pt.page0 = lp0;
+  pt.bytes = n * page_bytes, pt.row_bytes = 0, pt.blk = page_bytes, pt.n = n, pt.at = u;
+  u += n;
+  uint64_t *out = lh_.dev[static_cast<size_t>(c)] + pt.at;
+  const unsigned char *src = static_cast<const unsigned char *>(base);
+  const bool al = reinterpret_cast<uintptr_t>(base) % 4 == 0 && page_bytes % 4 == 0;
+  const int32_t *tab = table + lp0;
+  fab_.compute(static_cast<size_t>(c)).parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+    const unsigned char *s = src + static_cast<size_t>(tab[id[0]]) * page_bytes;
+    uint64_t h = 0xcbf29ce484222325ull;
+    size_t i = 0;
+    if (al)
+      for (; i + 4 <= page_bytes; i += 4) h = (h ^ *reinterpret_cast<const uint32_t *>(s + i)) * 0x100000001b3ull;
+    for (; i < page_bytes; ++i) h = (h ^ s[i]) * 0x100000001b3ull;
+    out[id[0]] = lh_mix(h);
+  });
+  lh_.pts.push_back(std::move(pt));
+}
+
+void Model::lh_flush() {  // the queues drained: the chunk's hashes to the host
+  if (lh_.level <= 0) return;
+  std::vector<std::vector<uint64_t>> h(cards_.size());
+  for (size_t c = 0; c < cards_.size(); ++c) {
+    h[c].resize(lh_.used[c]);
+    if (lh_.used[c]) fab_.compute(c).memcpy(h[c].data(), lh_.dev[c], lh_.used[c] * 8).wait_and_throw();
+    lh_.used[c] = 0;
+  }
+  for (size_t i = lh_.flushed; i < lh_.pts.size(); ++i) {
+    LhPoint &pt = lh_.pts[i];
+    const auto &v = h[static_cast<size_t>(pt.card)];
+    pt.h.assign(v.begin() + static_cast<std::ptrdiff_t>(pt.at), v.begin() + static_cast<std::ptrdiff_t>(pt.at + pt.n));
+  }
+  lh_.flushed = lh_.pts.size();
+}
+
 // Layers [pf_.l, pf_.l + layers) of the started chunk (a call in parts; the embed with the first, the head and
 // the drafter KV with the last). Between parts every queue is drained and no split sum is pending, so decode steps of
 // OTHER slots may run (they share no buffer with the chunk's). Returns true when the chunk is done.
@@ -2731,8 +2947,16 @@ bool Model::pf_step(int layers) {
   const bool multi = !pf_.segs.empty();
   if(trained_qsa3_) {
     if(multi) {
-      for(const auto &sg:pf_.segs) if(sg.rope || qsa_covered_[sg.slot]!=sg.pos) qsa_covered_[sg.slot]=-1;
-    } else if(pf_.rope_rows || qsa_covered_[slot_]!=pos_) qsa_covered_[slot_]=-1;
+      for(const auto &sg:pf_.segs) {
+        if((sg.rope && !qsa_follows_rope_delta()) || qsa_covered_[sg.slot]!=sg.pos) qsa_covered_[sg.slot]=-1;
+        if(qsa_covered_[sg.slot]>=0) qsa_sync_delta(sg.slot,seqs_[static_cast<size_t>(sg.slot)].rope_delta);  // (text: unchanged)
+      }
+    } else {
+      if((pf_.rope_rows && !qsa_follows_rope_delta()) || qsa_covered_[slot_]!=pos_) qsa_covered_[slot_]=-1;
+      // the chunk's own rows carry their (t, h, w); the delta from before it rotates an open block's earlier text row.
+      // The next step loads the delta past the chunk.
+      if(qsa_covered_[slot_]>=0) qsa_sync_delta(slot_,pf_delta_before_);
+    }
   }
   if (multi) {  // every segment's slices; the padding rows between segments are 4-row slices at position 0
     std::fill(rows.begin(), rows.end(), 4);
@@ -2782,14 +3006,42 @@ bool Model::pf_step(int layers) {
     q.memcpy(cards_[c]->pf_pos, pos.data(), static_cast<size_t>(S) * 4);
     q.memcpy(cards_[c]->pf_acc, acc.data(), static_cast<size_t>(S) * 4);
     if (pf_.rope_rows) q.memcpy(cards_[c]->pf_rope, pf_rope_host_.data(), pf_rope_host_.size() * 2);  // (host rows kept to the chunk's end)
+    if (trained_qsa3_) {  // a single sequence's rows carry their (t, h, w); merged segments are text (prefill_mergeable
+                          // takes no image row): position + delta, as their attention rope rows
+      const bool own = pf_.rope_rows && !multi && qsa_covered_[slot_] >= 0;
+      trained_qsa3_->set_rows_thw(static_cast<int>(c), own ? pf_thw_host_.data() : nullptr, own ? static_cast<int>(pf_thw_host_.size() / 3) : 0);
+    }
   }
   mark(pf_prof_.embed);
+  if (lh_.level > 0)  // the embedded rows, and the slices' position / accept words as the kernels will read them (host copies above)
+    for (size_t c = 0; c < C; ++c) {
+      lh_hash(static_cast<int>(c), -1, "embed", 0, cards_[c]->pf_res, static_cast<size_t>(m) * H * 2, static_cast<size_t>(H) * 2);
+      lh_hash(static_cast<int>(c), -1, "pf.pos", 3, cards_[c]->pf_pos, static_cast<size_t>(S) * 4, 0);
+      lh_hash(static_cast<int>(c), -1, "pf.acc", 3, cards_[c]->pf_acc, static_cast<size_t>(S) * 4, 0);
+    }
   }
   std::vector<MlpWeights> mw(C);
   std::vector<const bf16 *> xs(C);
   k::GqaEvents ae;
   k::GdnEvents ge;
   const bool split = rows_mode && opt_.prefill_split && C == 2 && m >= kPfSplitMinRows;
+  // diagnostics (lhash_on): a summed [m][H] bf16 buffer's rows that are valid on card c (its own rows when split), and
+  // a norm's outputs (xn unless the norm wrote only its W4A8 codes; the codes and row-major scales with W4A8 on)
+  const int lh = lh_.level;
+  auto lh_rows = [&](size_t c, int l, const char *op, const bf16 *buf) {
+    int lo = 0, hi = m;
+    if (split) k::pair_split_owner_rows(static_cast<int>(c), m, &lo, &hi);
+    lh_hash(static_cast<int>(c), l, op, 0, buf + static_cast<size_t>(lo) * H, static_cast<size_t>(hi - lo) * H * 2, static_cast<size_t>(H) * 2, lo);
+  };
+  auto lh_norm = [&](size_t c, int l, bool post, bool codes_only) {
+    const Card &cd = *cards_[c];
+    const bool q8 = k::w4a16_pf_a8();
+    if (!(codes_only && q8)) lh_hash(static_cast<int>(c), l, post ? "post.xn" : "in.xn", 0, cd.pf_xn, static_cast<size_t>(m) * H * 2, static_cast<size_t>(H) * 2);
+    if (q8) {
+      lh_hash(static_cast<int>(c), l, post ? "post.xq" : "in.xq", 2, cd.pf_xq, static_cast<size_t>(m) * H, static_cast<size_t>(H));
+      lh_hash(static_cast<int>(c), l, post ? "post.xs" : "in.xs", 1, cd.pf_xs_rows, static_cast<size_t>(m) * (H / 128) * 4, static_cast<size_t>(H / 128) * 4);
+    }
+  };
   // the producers send the peer's rows on the side queue; the consumer (norm + its first GEMM) takes the peer's
   // rows late. Both from kSendMinRows.
   constexpr int kSendMinRows = 512;
@@ -2905,10 +3157,16 @@ bool Model::pf_step(int layers) {
             trained_qsa3_->prefill(static_cast<int>(c),cd.pf_xn+size_t(sg.row0)*H,sg.m,sg.slot,static_cast<int>(sg.pos),trained_qsa_layer_[l]);
         } else if(qsa_covered_[slot_]>=0) {
           const int group=sparse_pf && full ? k::gqa_attn_fa_rows(attn_.shape_of(static_cast<int>(c),l),opt_.prefill_attn_rows):0;
-          pf_plan[c]=trained_qsa3_->prefill(static_cast<int>(c),cd.pf_xn,m,slot_,static_cast<int>(pos_),trained_qsa_layer_[l],group);
+          pf_plan[c]=trained_qsa3_->prefill(static_cast<int>(c),cd.pf_xn,m,slot_,static_cast<int>(pos_),trained_qsa_layer_[l],group,
+                                           pf_.rope_rows?0:-1);
         }
       }
     }
+    if (lh)  // layer l's input: the residual (layer l - 1's output) and its normed rows
+      for (size_t c = 0; c < C; ++c) {
+        lh_rows(c, l, "in.res", cards_[c]->pf_res);
+        if (lh == 1) lh_norm(c, l, false, full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l));
+      }
     stale = in_mode == PfNorm::owner;
     const PfNorm post_mode = mode_of(post_owner(l), stale);
     pend_seq_ = 0;
@@ -2975,6 +3233,30 @@ bool Model::pf_step(int layers) {
         if (c == 0) ae = e;
       }
       if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gqa.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both);
+      if (lh)
+        for (size_t c = 0; c < C; ++c) {
+          Card &cd = *cards_[c];
+          if (lh == 1) {
+            const int ci = static_cast<int>(c);
+            const k::GqaShape ash = attn_.shape_of(ci, l);
+            const size_t qn = static_cast<size_t>(attn_.w[c][l].qkv.n), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
+            lh_hash(ci, l, "attn.qkv", 1, cd.pf_gqa.y, M * qn * 4, qn * 4);
+            lh_hash(ci, l, "attn.q", 0, cd.pf_gqa.q, M * ok * 2, ok * 2);
+            lh_hash(ci, l, "attn.o", 0, cd.pf_gqa.attn, M * ok * 2, ok * 2);
+            if (split) lh_hash(ci, l, "attn.part", 1, cd.pf_gqa.partial, M * H * 4, static_cast<size_t>(H) * 4);
+            // the chunk's KV pages as written (K codes and scales, V, V scales) and their key bounds
+            const k::GqaCache kc = kv_view(cd.kv[l], slot_);
+            const int64_t lp0 = pos_ / k::kQsaPage;
+            const int np = multi ? 0 : static_cast<int>((pos_ + m + k::kQsaPage - 1) / k::kQsaPage - lp0);
+            lh_pages(ci, l, "kv.k", kc.k, k::gqa_page_kv_bytes(ash), kc.pages, lp0, np);
+            lh_pages(ci, l, "kv.ks", kc.ks, k::gqa_page_scale_floats(ash) * 4, kc.pages, lp0, np);
+            lh_pages(ci, l, "kv.v", kc.v, k::gqa_page_v_bytes(ash), kc.pages, lp0, np);
+            lh_pages(ci, l, "kv.vs", kc.vs, k::gqa_page_vscale_floats(ash) * 4, kc.pages, lp0, np);
+            lh_pages(ci, l, "kv.kmin", kc.kmin, k::gqa_page_bound_bytes(ash) / 2, kc.pages, lp0, np);
+            lh_pages(ci, l, "kv.kmax", kc.kmax, k::gqa_page_bound_bytes(ash) / 2, kc.pages, lp0, np);
+          }
+          lh_rows(c, l, "attn.out", cd.pf_mix);
+        }
       if (pr) {  // after both cards submitted: the reduce waits on the peer
         for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();
         const sycl::event ev[5] = {ae.qkv, ae.prep, ae.attn, ae.o, ae.reduce};
@@ -3056,6 +3338,24 @@ bool Model::pf_step(int layers) {
         if (c == 0) ge = e;
       }
       if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gdn.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both);
+      if (lh)
+        for (size_t c = 0; c < C; ++c) {
+          Card &cd = *cards_[c];
+          if (lh == 1) {
+            const int ci = static_cast<int>(c);
+            const auto gs = gdn_.shape_of(ci);
+            const size_t zn = static_cast<size_t>(gdn_.w[c][l].qkvz.n), vw = static_cast<size_t>(gs.val_w()), M = static_cast<size_t>(m);
+            lh_hash(ci, l, "gdn.qkvz", 1, cd.pf_gdn.yq, M * zn * 4, zn * 4);
+            lh_hash(ci, l, "gdn.y", 0, cd.pf_gdn.y, M * vw * 2, vw * 2);
+            if (split) lh_hash(ci, l, "gdn.part", 1, cd.pf_gdn.partial, M * H * 4, static_cast<size_t>(H) * 4);
+            if (!multi) {  // the slot's state and conv window after the chunk
+              const k::GdnState g = gdn_view(cd.gdn[l], slot_);
+              lh_hash(ci, l, "gdn.S", 1, g.S, k::gdn_S_elems(gs) * 4, 0);
+              lh_hash(ci, l, "gdn.win", 0, g.win[gp], k::gdn_win_elems(gs) * 2, 0);
+            }
+          }
+          lh_rows(c, l, "gdn.out", cd.pf_mix);
+        }
       if (pr) {
         for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();
         const sycl::event ev[3] = {ge.qkvz, ge.out, ge.reduce};
@@ -3078,6 +3378,11 @@ bool Model::pf_step(int layers) {
     }
     if (!pend_mid && post_mode != PfNorm::both) throw std::logic_error("qwen35 model: an owner's-rows norm without its pending sum");
     stale = post_mode == PfNorm::owner;
+    if (lh)  // the residual after the mixer and the MLP's normed input
+      for (size_t c = 0; c < C; ++c) {
+        lh_rows(c, l, "post.res", cards_[c]->pf_res);
+        if (lh == 1) lh_norm(c, l, true, !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m));
+      }
     // the next layer's input norm (this call) takes the MLP sum on the owner's rows when it runs there or restores
     const bool next_own = l + 1 < l1 && (stale || in_owner(l + 1));
     pend_seq_ = 0;
@@ -3128,6 +3433,13 @@ bool Model::pf_step(int layers) {
                                  static_cast<size_t>(rows[s]) * H * 2);
       }
     }
+    if (lh)
+      for (size_t c = 0; c < C; ++c) {
+        if (lh == 1 && split && !opt_.prefill_slices)
+          lh_hash(static_cast<int>(c), l, "mlp.part", 1, moe_l ? moe_->rows_part(static_cast<int>(c)) : mlp_->rows_part(static_cast<int>(c)),
+                  static_cast<size_t>(m) * H * 4, static_cast<size_t>(H) * 4);
+        lh_rows(c, l, "mlp.out", cards_[c]->pf_mlp);
+      }
     mark(pf_prof_.mlp);
   }
   pf_.l = l1;
@@ -3137,6 +3449,7 @@ bool Model::pf_step(int layers) {
       fab_.compute(c).wait_and_throw();
       if (cards_[c]->side) cards_[c]->side->wait_and_throw();
     }
+    lh_flush();
     pf_prof_.split += split_ms;
     return false;
   }
@@ -3150,7 +3463,12 @@ bool Model::pf_step(int layers) {
   std::vector<const bf16 *> add(C);
   for (int s = head_all ? 0 : (last ? S - 1 : S); s < S; ++s) {
     for (size_t c = 0; c < C; ++c) {
-      fab_.compute(c).memcpy(head_->card(static_cast<int>(c)).res, cards_[c]->pf_res + s * sl, static_cast<size_t>(rows[s]) * H * 2);
+      {  // a copy kernel, not a d2d q.memcpy: final_norm right behind it reads the destination, and on the B60
+         // (L0 v2) a d2d memcpy on an in-order queue was seen overtaken by the next kernel (trained qsa publish_tail)
+        auto *dst = reinterpret_cast<uint16_t *>(head_->card(static_cast<int>(c)).res);
+        const auto *src = reinterpret_cast<const uint16_t *>(cards_[c]->pf_res + s * sl);
+        fab_.compute(c).parallel_for(sycl::range<1>(static_cast<size_t>(rows[s]) * H), [=](sycl::id<1> i) { dst[i] = src[i]; });
+      }
       add[c] = cards_[c]->pf_mlp + s * sl;
     }
     head_->final_norm(rows[s], add);
@@ -3211,6 +3529,7 @@ bool Model::pf_step(int layers) {
     fab_.compute(c).wait_and_throw();  // pos / acc host arrays live until here
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
+  lh_flush();
   mark(pf_prof_.head);
   pf_prof_.split += split_ms;
   if (snap >= 0 && cfg_.flint) {  // arch flint: the ring windows at snap (the rings still hold them: ring_rows_ >= the chunk)
@@ -3368,8 +3687,12 @@ void Model::pf_tail_many(double split_ms) {
     auto &q = fab_.compute(c);
     for (int i = 0; i < K; ++i) {
       const size_t r = static_cast<size_t>(pf_.segs[static_cast<size_t>(i)].row0 + pf_.segs[static_cast<size_t>(i)].m - 1);
-      q.memcpy(head_->card(static_cast<int>(c)).res + static_cast<size_t>(i) * H, cd.pf_res + r * H, row);
-      q.memcpy(cd.pf_mix + static_cast<size_t>(i) * H, cd.pf_mlp + r * H, row);  // (pf_mix is free after the last layer)
+      // copy kernels, not d2d q.memcpy: final_norm right behind reads both (a d2d memcpy was seen overtaken on the B60)
+      auto *d0 = reinterpret_cast<uint16_t *>(head_->card(static_cast<int>(c)).res + static_cast<size_t>(i) * H);
+      const auto *s0 = reinterpret_cast<const uint16_t *>(cd.pf_res + r * H);
+      auto *d1 = reinterpret_cast<uint16_t *>(cd.pf_mix + static_cast<size_t>(i) * H);  // (pf_mix is free after the last layer)
+      const auto *s1 = reinterpret_cast<const uint16_t *>(cd.pf_mlp + r * H);
+      q.parallel_for(sycl::range<1>(static_cast<size_t>(H)), [=](sycl::id<1> j) { d0[j] = s0[j]; d1[j] = s1[j]; });
     }
     add[c] = cd.pf_mix;
   }
@@ -3419,6 +3742,7 @@ void Model::pf_tail_many(double split_ms) {
     fab_.compute(c).wait_and_throw();  // pos / acc host arrays live until here
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
+  lh_flush();
   pf_prof_.split += split_ms;
   for (int i = 0; i < K; ++i) {  // the GDN committed every row: the next step replays none
     const auto &sg = pf_.segs[static_cast<size_t>(i)];
@@ -3439,8 +3763,14 @@ bool Model::prefill_advance(int layers) { return pf_step(layers); }
 void Model::prefill_abort() {
   if (!pf_.active) return;
   if(trained_qsa3_) {
-    qsa_covered_[pf_.slot]=-1;qsa_invalidate_snapshots(pf_.slot);
-    for(const auto &sg:pf_.segs){qsa_covered_[sg.slot]=-1;qsa_invalidate_snapshots(sg.slot); }
+    // the call wrote from its first row on (keys of this chunk, the open group there): XEN_QSA_RESIDENT_KEEP keeps the
+    // proof of the snapshots at or below that position
+    const bool keep=qsa_resident_keep();
+    int64_t from=-1;  // pf_.slot's first written position (-1: unknown, every snapshot)
+    if(keep && pf_.segs.empty()) from=pf_.slot==slot_?pos_:seqs_[static_cast<size_t>(pf_.slot)].pos;  // (pos_ moves at the call's end)
+    if(keep) for(const auto &sg:pf_.segs) if(sg.slot==pf_.slot) from=sg.pos;
+    qsa_covered_[pf_.slot]=-1;qsa_invalidate_snapshots(pf_.slot,from);
+    for(const auto &sg:pf_.segs){qsa_covered_[sg.slot]=-1;qsa_invalidate_snapshots(sg.slot,keep?sg.pos:-1); }
   }
   pf_wait_pending();
   for (size_t c = 0; c < cards_.size(); ++c) {

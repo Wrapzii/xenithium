@@ -182,6 +182,17 @@ void mrope_cases(const std::string &dir) {
   for (int i = 0; i < half; ++i)
     bad_c += row[i] != table[static_cast<size_t>(thw[mr.pick(i)]) * 2 * half + i] || row[half + i] != table[static_cast<size_t>(thw[mr.pick(i)]) * 2 * half + half + i];
   CHECK(bad_c == 0, "mrope compose: %zu frequencies off", bad_c);
+  // axis_mask (the trained QSA selector's frequencies): pick's choice per frequency, each frequency on one axis. The
+  // reference's sections interleave all 32 frequencies; [16, 8, 8] also has t-only frequencies past 3 x 8.
+  for (const xenithium::model::Mrope &ms : {mr, xenithium::model::Mrope{{16, 8, 8}}}) {
+    const uint32_t masks[3] = {ms.axis_mask(0), ms.axis_mask(1), ms.axis_mask(2)};
+    size_t bad_m = 0;
+    for (int i = 0; i < xenithium::model::Mrope::kMaskFreqs; ++i)
+      for (int a = 0; a < 3; ++a) bad_m += ((masks[a] >> i & 1u) != 0) != (ms.pick(i) == a);
+    CHECK(bad_m == 0 && (masks[0] | masks[1] | masks[2]) == ~uint32_t(0) && !(masks[0] & masks[1]) && !(masks[0] & masks[2]) && !(masks[1] & masks[2]),
+          "mrope axis_mask [%d, %d, %d]: %zu bits differ from pick (t %08x h %08x w %08x)", ms.sec[0], ms.sec[1], ms.sec[2], bad_m, masks[0], masks[1],
+          masks[2]);
+  }
   std::printf("  mrope: %d rows (%zu images) == the reference's positions and frequency picks, delta %lld\n", n,
               images, static_cast<long long>(delta));
 }

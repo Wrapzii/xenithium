@@ -19,7 +19,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <thread>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -36,6 +35,17 @@
 namespace xenithium::arch::qwen38 {
 
 namespace k = xenithium::kernels;
+
+sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes, const std::vector<sycl::event> &deps) {
+  if (bytes % 4 == 0 && reinterpret_cast<uintptr_t>(dst) % 4 == 0 && reinterpret_cast<uintptr_t>(src) % 4 == 0) {
+    auto *d = static_cast<uint32_t *>(dst);
+    const auto *s = static_cast<const uint32_t *>(src);
+    return q.parallel_for(sycl::range<1>(bytes / 4), deps, [=](sycl::id<1> i) { d[i] = s[i]; });
+  }
+  auto *d = static_cast<uint8_t *>(dst);
+  const auto *s = static_cast<const uint8_t *>(src);
+  return q.parallel_for(sycl::range<1>(bytes), deps, [=](sycl::id<1> i) { d[i] = s[i]; });
+}
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, int)> &on_rows, int32_t next_after) {
@@ -195,7 +205,7 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
   if (pf_trace_->async) {
     const size_t bytes = static_cast<size_t>(rows) * width * 2;
     void *buf = sycl::malloc_device(bytes, fab_.compute(0));
-    fab_.compute(0).memcpy(buf, dev, bytes);
+    copy_kernel(fab_.compute(0), buf, dev, bytes);  // in order behind the layer that wrote it
     pf_trace_->names.push_back(name);
     pf_trace_->data.emplace_back(static_cast<size_t>(rows) * width);
     pf_trace_->widths.push_back(width);
@@ -1179,16 +1189,6 @@ void Model::pf_layers(int count) {
     pf_mark(3);
     pf_tr("L" + std::to_string(l) + ".moe.ym", cards_[0]->pf.ym, H);
   }
-  {  // race study: XEN_QWEN4_PF_END=wait | barrier after the last layer
-    static const char *end = std::getenv("XEN_QWEN4_PF_END");
-    if (end && R.l == L && !pf_recording_)
-      for (int c = 0; c < nc_; ++c) {
-        if (end[0] == 'w') fab_.compute(c).wait();
-        else if (end[0] == 's') std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the GPU catches up, no wait
-        else if (end[0] == 'c') fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->pf.xa, cards_[static_cast<size_t>(c)]->pf.ym, 4);
-        else fab_.compute(c).ext_oneapi_submit_barrier();
-      }
-  }
   pf_split_wait();  // the head, the drafter and decode steps between the parts read every row
   if ((pf_dprof() || pf_sprof()) && R.l == L) R.sub_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - R.t_sub0).count();
 }
@@ -1301,17 +1301,14 @@ bool Model::pf_record_graph(const PfGraphKey &key, int count) {
     for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].begin_recording(fab_.compute(c));
     pf_flag_set(e.flag_set);
     R.qsa_bound = key.qsa_bound;
-    pf_recording_ = true;
     try {
       pf_layers(count);
     } catch (...) {
-      pf_recording_ = false;
       for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
       restore();
       if (e.flag_set > 0) G.free_flag_sets.push_back(e.flag_set);
       throw;
     }
-    pf_recording_ = false;
     for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
     for (const k::HcState &st : R.cs) e.end_hc.push_back({st.cur, st.lcur, st.lora_ld});
     e.end_pair = pf_pair_parity_, e.end_kv = pf_kv_parity_, e.end_moe = pf_moe_parity_;
@@ -1362,12 +1359,6 @@ void Model::pf_replay_graph(const PfGraphKey &key) {
 
 void Model::pf_finish() {
   PfRun &R = *pf_run_;
-  // Qwen4: the call's layers done before its head. Without this wait the head's rows come out wrong and differ from
-  // run to run (pf ppl 18-14,000 vs 6.67 on the H2 prompt, worse after a decode on the slot); a device barrier here does
-  // not remove it. Outside the recorded layers, and the head waits per slice anyway (no measurable cost).
-  static const bool no_wait = std::getenv("XEN_QWEN4_PF_NOWAIT") != nullptr;  // the race study turns it off
-  if (cfg_.family == Config::Family::qwen4 && !no_wait)
-    for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
   slot_ = R.slot;  // the drafter's pass 1 names it (decode steps between the parts do not move it)
   const int H = cfg_.hidden, W = hs_.shape.width();
   const int m = R.m, slices = R.slices, row_base = R.row_base;
@@ -1420,8 +1411,8 @@ void Model::pf_finish() {
       hst.cur = v.cur ^ shift_cur[c];
       hst.lcur = v.lcur ^ shift_lcur[c];
       hst.lora_ld = v.lora_ld;
-      q.memcpy(hst.res[hst.cur], v.res[v.cur], static_cast<size_t>(k::kDecodeRows) * W * 2);
-      q.memcpy(hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
+      copy_kernel(q, hst.res[hst.cur], v.res[v.cur], static_cast<size_t>(k::kDecodeRows) * W * 2);  // final_mix reads both right behind
+      copy_kernel(q, hst.lora[hst.lcur], v.lora[v.lcur], static_cast<size_t>(k::kDecodeRows) * v.lora_ld * 4);
     }
     head_->final_mix(rows, per_card([&](int c) { return rows_at(cards_[static_cast<size_t>(c)]->pf.ym, s); }));
     head_->lm_pick(rows);
@@ -1695,13 +1686,15 @@ void Model::calib_put_state(std::vector<k::HcState> &cs, const CalibState &in, i
     Card &K = *cards_[static_cast<size_t>(c)];
     k::HcState &st = cs[static_cast<size_t>(c)];
     st.lora_ld = hs_.mlp[c][prev_layer].down.n;  // what that layer's MLP mixer leaves
-    q.memcpy(st.residual(), in.res.data(), static_cast<size_t>(m) * W * 2);
-    q.memcpy(K.pf.ym, in.ym.data(), static_cast<size_t>(m) * H * 2);
-    q.memcpy(calib_tmp_[c], in.inj.data(), static_cast<size_t>(m) * S * 4);
+    // the copies and the kernels on each other's events (the in-order queue alone did not order a copy and the next
+    // kernel on the B60, L0 v2)
+    const std::vector<sycl::event> up = {q.memcpy(st.residual(), in.res.data(), static_cast<size_t>(m) * W * 2),
+                                         q.memcpy(K.pf.ym, in.ym.data(), static_cast<size_t>(m) * H * 2),
+                                         q.memcpy(calib_tmp_[c], in.inj.data(), static_cast<size_t>(m) * S * 4)};
     float *lora = st.lora[st.lcur];
     const float *tmp = calib_tmp_[c];
     const int ld = st.lora_ld, col = hs_.shape.lowrank;
-    q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), up, [=](sycl::id<1> i) {
       lora[(i / S) * static_cast<size_t>(ld) + col + i % S] = tmp[i];
     });
     q.wait();
@@ -1719,11 +1712,11 @@ void Model::calib_get_state(const k::HcState &st, int m, CalibState &out) {
   const float *lora = st.lora[st.lcur];
   float *tmp = calib_tmp_[0];
   const int ld = st.lora_ld, col = hs_.shape.lowrank;
-  q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
+  const sycl::event gather = q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
     tmp[i] = lora[(i / S) * static_cast<size_t>(ld) + col + i % S];
   });
   q.memcpy(out.res.data(), st.residual(), out.res.size() * 2);
-  q.memcpy(out.inj.data(), tmp, out.inj.size() * 4);
+  q.memcpy(out.inj.data(), tmp, out.inj.size() * 4, gather);  // behind the gather explicitly (see calib_set_state)
   q.memcpy(out.ym.data(), cards_[0]->pf.ym, out.ym.size() * 2);
   q.wait();
 }
@@ -1740,12 +1733,12 @@ void Model::calib_capture_mix(int m, const k::HcState &st, const bf16 *xm) {
   const float *lora = st.lora[st.lcur];
   const int ld = st.lora_ld, col = hs_.shape.lowrank;
   float *tmp = calib_tmp_[0];
-  q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
+  const sycl::event gather = q.parallel_for(sycl::range<1>(static_cast<size_t>(m) * S), [=](sycl::id<1> i) {
     tmp[i] = lora[(i / Si) * static_cast<size_t>(ld) + col + i % Si];
   });
   q.memcpy(cp.xm.data(), xm, cp.xm.size() * 2);
   q.memcpy(cp.res.data(), st.residual(), cp.res.size() * 2);
-  q.memcpy(cp.inj.data(), tmp, cp.inj.size() * 4);
+  q.memcpy(cp.inj.data(), tmp, cp.inj.size() * 4, gather);  // behind the gather explicitly (see calib_set_state)
   q.wait();
 }
 

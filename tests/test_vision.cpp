@@ -141,13 +141,16 @@ void attention_cases(sycl::queue &q) {
   std::mt19937 rng(7);
   std::normal_distribution<float> nd(0.f, 1.f);
   const int heads = 16, hd = 72;
+  auto *scale = sycl::malloc_device<float>(1, q);
+  const float scale_v = 1.f / std::sqrt(static_cast<float>(hd));
+  q.memcpy(scale, &scale_v, sizeof scale_v).wait();
   for (const int seq : {308, 936, 1012, 4048}) {
     std::vector<uint16_t> qkv(static_cast<size_t>(seq) * 3 * heads * hd);
     for (auto &v : qkv) v = k::bf16_bits(nd(rng) * 1.5f);
     auto *dq = sycl::malloc_device<uint16_t>(qkv.size(), q);
     auto *dout = sycl::malloc_device<uint16_t>(static_cast<size_t>(seq) * heads * hd, q);
     q.memcpy(dq, qkv.data(), qkv.size() * 2).wait();
-    k::vit_attention(q, seq, heads, hd, reinterpret_cast<bf16 *>(dq), reinterpret_cast<bf16 *>(dout)).wait();
+    k::vit_attention(q, seq, heads, hd, reinterpret_cast<bf16 *>(dq), scale, reinterpret_cast<bf16 *>(dout)).wait();
     std::vector<uint16_t> o(static_cast<size_t>(seq) * heads * hd);
     q.memcpy(o.data(), dout, o.size() * 2).wait();
     double worst = 0, num = 0, den = 0;
@@ -176,7 +179,7 @@ void attention_cases(sycl::queue &q) {
         if (std::sqrt(rn / rd) > worst) worst = std::sqrt(rn / rd), worst_row = r;
       }
     }
-    k::vit_attention(q, seq, heads, hd, reinterpret_cast<bf16 *>(dq), reinterpret_cast<bf16 *>(dout)).wait();
+    k::vit_attention(q, seq, heads, hd, reinterpret_cast<bf16 *>(dq), scale, reinterpret_cast<bf16 *>(dout)).wait();
     std::vector<uint16_t> o2(o.size());
     q.memcpy(o2.data(), dout, o2.size() * 2).wait();
     CHECK(o2 == o, "vit_attention seq %d: not deterministic run to run", seq);
@@ -185,6 +188,7 @@ void attention_cases(sycl::queue &q) {
     CHECK(std::sqrt(num / den) < 0.01 && worst < 0.03, "vit_attention seq %d off a double attention (rel rms %.5f, worst %.5f)", seq, std::sqrt(num / den), worst);
     sycl::free(dq, q), sycl::free(dout, q);
   }
+  sycl::free(scale, q);
 }
 
 // vit_linear run to run on the tower's shapes at a few patch counts

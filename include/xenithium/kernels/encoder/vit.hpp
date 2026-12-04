@@ -18,7 +18,9 @@
 //                   (none between the bias and the activation / residual add); w is the
 //                   checkpoint's own [n][k] rows (read as a k x n column-major matrix: no repack, one stored copy)
 //   vit_attention:  one image's bidirectional attention, oneDNN Graph's fused SDPA: s = (q . k^T) x hd^-0.5 in fp32,
-//                   softmax -> bf16 p, o = p . v (bf16); q, k, v strided views of qkv, o [seq][heads][hd]
+//                   softmax -> bf16 p, o = p . v (bf16); q, k, v strided views of qkv, o [seq][heads][hd]; scale is
+//                   one fp32 on the device holding hd^-0.5, the caller's (oneDNN 3.9 takes host scalars only as s32,
+//                   and a buffer the per-queue cache owned would be freed by a static destructor after the runtime)
 #pragma once
 
 #include <cstddef>
@@ -40,6 +42,6 @@ enum class VitAct : int { none = 0, gelu_tanh = 1, gelu_erf = 2 };
 
 sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias, VitAct act,
                        const vit_bf16 *res, vit_bf16 *out, int ldo);
-sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, vit_bf16 *o);
+sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o);
 
 }  // namespace xenithium::kernels
