@@ -1,6 +1,9 @@
 // Host-only gate for QSA (precise floating point, like the code under test): YaRN correction
 // bounds, the rotary table, the int8 KV codes.
 #include <algorithm>
+#include <cstring>
+#include <functional>
+#include <iterator>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
@@ -190,10 +193,142 @@ void test_trained_plan_regressions() {
 
 }  // namespace
 
+// ---- 4-bit KV formats and the fp8 index-key cache (host studies, synthetic data) ----
+// Rows like a roped, normed key: N(0, 1) x (1 + w), a few outlier channels (x 6..10, fixed per head) and the 64 roped
+// dims at 2x. Relative error ||x - deq|| / ||x|| over many rows for: int8 per row (int8 K), int4 + bf16 scale per 32
+// (int8-v4's V), the same rotated per 32-dim block (int8-v4h's V, k4v4's K and V), NVFP4 (e2m1, e4m3 scale per 16; the
+// format the checkpoint's KV was trained for) plain and rotated.
+void test_kv4_study() {
+  std::mt19937 rng(41);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  constexpr int D = k::kQsaDim, N = 4000;
+  std::vector<float> w(D), amp(D, 1.f);
+  for (auto &v : w) v = 0.2f * nd(rng);
+  for (int i = 0; i < k::kQsaRot; ++i) amp[i] = 2.f;
+  for (int c : {5, 77, 140, 201}) amp[c] = 6.f + static_cast<float>(c % 5);
+  double e8 = 0, e4 = 0, e4h = 0, ef = 0, efh = 0, nx = 0;
+  bool k4_ok = true;
+  for (int r = 0; r < N; ++r) {
+    std::vector<float> x(D), deq(D), xr(D);
+    for (int i = 0; i < D; ++i) x[i] = bfr(nd(rng) * amp[i] * (1.f + w[i]));
+    auto err = [&](const std::vector<float> &a) {
+      double s = 0;
+      for (int i = 0; i < D; ++i) s += (static_cast<double>(a[i]) - x[i]) * (static_cast<double>(a[i]) - x[i]);
+      return s;
+    };
+    for (int i = 0; i < D; ++i) nx += static_cast<double>(x[i]) * x[i];
+    std::vector<int8_t> c(D);
+    uint16_t sc[k::kQsaV4Scales];
+    float s8;
+    k::qsa_ref_i8(x.data(), D, c.data(), &s8);
+    for (int i = 0; i < D; ++i) deq[i] = c[i] * s8;
+    e8 += err(deq);
+    k::qsa_ref_v4(x.data(), c.data(), sc);
+    for (int i = 0; i < D; ++i) deq[i] = c[i] * k::bf16_value(sc[i / k::kQsaV4Group]);
+    e4 += err(deq);
+    k::qsa_ref_k4(x.data(), c.data(), sc);  // rotated codes; back to the original basis for the error
+    for (int i = 0; i < D; ++i) deq[i] = c[i] * k::bf16_value(sc[i / k::kQsaV4Group]);
+    k::qsa_ref_vrot(deq.data(), D);
+    e4h += err(deq);
+    {  // qsa_ref_k4 == qsa_ref_v4 of qsa_ref_vrot's row
+      xr = x;
+      k::qsa_ref_vrot(xr.data(), D);
+      std::vector<int8_t> c2(D);
+      uint16_t s2[k::kQsaV4Scales];
+      k::qsa_ref_v4(xr.data(), c2.data(), s2);
+      std::vector<int8_t> c3(D);
+      uint16_t s3[k::kQsaV4Scales];
+      k::qsa_ref_k4(x.data(), c3.data(), s3);
+      k4_ok &= c2 == c3 && std::equal(s2, s2 + k::kQsaV4Scales, s3);
+    }
+    k::qsa_ref_nvfp4(x.data(), D, deq.data());
+    ef += err(deq);
+    k::qsa_ref_nvfp4(xr.data(), D, deq.data());
+    k::qsa_ref_vrot(deq.data(), D);
+    efh += err(deq);
+  }
+  auto rel = [&](double e) { return std::sqrt(e / nx); };
+  char b[480];
+  std::snprintf(b, sizeof b,
+                "4-bit KV study (%d rows of 256, outlier channels): relative error int8/row %.4f, int4/32 %.4f, int4/32 rotated (int8-v4h V, k4v4) %.4f, "
+                "NVFP4 %.4f, NVFP4 rotated %.4f; rotated int4 below plain int4 and qsa_ref_k4 == v4 of the rotated row",
+                N, rel(e8), rel(e4), rel(e4h), rel(ef), rel(efh));
+  expect(k4_ok && e4h < e4 && e8 < e4h, b);
+  // e4m3 rounding: exact on the format's values, ties to even, saturation, subnormals
+  bool f8 = k::qsa_ref_e4m3(448.f) == 448.f && k::qsa_ref_e4m3(1000.f) == 448.f && k::qsa_ref_e4m3(-1.0625f) == -1.f &&
+            k::qsa_ref_e4m3(1.1875f) == 1.25f && k::qsa_ref_e4m3(std::ldexp(1.f, -9)) == std::ldexp(1.f, -9) &&
+            k::qsa_ref_e4m3(std::ldexp(3.f, -11)) == std::ldexp(1.f, -9) && k::qsa_ref_e4m3(0.f) == 0.f && k::qsa_ref_e4m3(240.f) == 240.f &&
+            k::qsa_ref_e4m3(232.f) == 224.f;
+  expect(f8, "e4m3 rounding: 448 kept, 1000 -> 448, 1.0625 -> 1 and 1.1875 -> 1.25 (ties to even), 2^-9 kept, 1.5 x 2^-10 -> 2^-9, 232 -> 224");
+}
+
+// The fp8 index-key cache (e4m3 + an fp32 scale per compressed key: 132 B per key instead of 256): top-512 selections
+// over keys stored that way against bf16 keys, same queries. Two key sets: independent keys (spread scores) and keys
+// around one direction (many near ties). Every block selected by one side and not the other must sit within a small
+// relative margin of the bf16 512th score (a near tie), and the overlap is reported.
+void test_fp8_index_study() {
+  std::mt19937 rng(43);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  constexpr int Dk = k::kQsaIdxDim, NB = 16384, K = k::kQsaTopBlocks;
+  struct Res {
+    double overlap = 0, worst_margin = 0, key_err = 0;
+  };
+  auto run = [&](float spread) {
+    std::vector<float> base(Dk);
+    for (auto &v : base) v = nd(rng);
+    std::vector<float> kc(static_cast<size_t>(NB) * Dk), kq(kc.size());
+    double ss = 0, se = 0;
+    for (int b = 0; b < NB; ++b) {
+      float *x = &kc[static_cast<size_t>(b) * Dk];
+      for (int i = 0; i < Dk; ++i) x[i] = bfr(base[i] * (1.f - spread) + nd(rng) * spread * 1.5f);
+      k::qsa_ref_fp8_key(x, Dk, &kq[static_cast<size_t>(b) * Dk]);
+      for (int i = 0; i < Dk; ++i) ss += static_cast<double>(x[i]) * x[i], se += std::pow(static_cast<double>(x[i]) - kq[static_cast<size_t>(b) * Dk + i], 2);
+    }
+    Res res;
+    res.key_err = std::sqrt(se / ss);
+    const int Q = 16;
+    double ov = 0;
+    for (int qi = 0; qi < Q; ++qi) {
+      std::vector<float> iq(4 * Dk);
+      for (size_t i = 0; i < iq.size(); ++i) iq[i] = bfr(nd(rng) + 0.5f * base[i % Dk]);
+      std::vector<uint32_t> k16(NB), k8(NB);
+      std::vector<double> s16(NB);
+      for (int b = 0; b < NB; ++b) {
+        s16[b] = k::qsa_ref_score(iq.data(), &kc[static_cast<size_t>(b) * Dk]);
+        const float f16 = static_cast<float>(s16[b]), f8 = static_cast<float>(k::qsa_ref_score(iq.data(), &kq[static_cast<size_t>(b) * Dk]));
+        std::memcpy(&k16[b], &f16, 4);
+        std::memcpy(&k8[b], &f8, 4);
+      }
+      const auto a = k::qsa_ref_select(k16.data(), NB, K), c = k::qsa_ref_select(k8.data(), NB, K);
+      std::vector<double> sorted(s16);
+      std::nth_element(sorted.begin(), sorted.begin() + (K - 1), sorted.end(), std::greater<double>());
+      const double thr = sorted[K - 1];
+      std::vector<int> both;
+      std::set_intersection(a.begin(), a.end(), c.begin(), c.end(), std::back_inserter(both));
+      ov += static_cast<double>(both.size()) / K;
+      std::vector<int> diff;
+      std::set_symmetric_difference(a.begin(), a.end(), c.begin(), c.end(), std::back_inserter(diff));
+      for (int bb : diff) res.worst_margin = std::max(res.worst_margin, std::fabs(s16[bb] - thr) / std::max(std::fabs(thr), 1e-30));
+    }
+    res.overlap = ov / Q;
+    return res;
+  };
+  const Res r1 = run(1.f), r2 = run(0.15f);
+  char b[480];
+  std::snprintf(b, sizeof b,
+                "fp8 index keys (e4m3 + fp32 scale per key, 132 B vs 256): key error %.4f / %.4f; top-512 of 16,384 blocks vs bf16 keys: overlap %.4f (spread "
+                "keys), %.4f (near-tie keys); every differing block within %.4f / %.4f of the 512th score",
+                r1.key_err, r2.key_err, r1.overlap, r2.overlap, r1.worst_margin, r2.worst_margin);
+  // (a study for the fp8 index cache's decision: the selection moves only at near ties, so the bound is on the margin)
+  expect(r1.overlap >= 0.95 && r1.worst_margin <= 0.05 && r2.worst_margin <= 0.05, b);
+}
+
 int main() {
   test_host();
   test_trained_pages();
   test_trained_plan_regressions();
+  test_kv4_study();
+  test_fp8_index_study();
   if (g_failures) {
     std::printf("FAILED: %d failure(s)\n", g_failures);
     return 1;

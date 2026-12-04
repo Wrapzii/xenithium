@@ -82,4 +82,18 @@ void qsa_ref_attend(const float *q, int ntok, const float *K, const float *V, do
 // gated output of one head: bf16(bf16(o) bf16(sigmoid(gate))).
 void qsa_ref_gate(const double *o, const float *gate, float *out);
 
+// ---- 4-bit KV and fp8 index-key studies (host) ----------------------------------------------------
+// H32 / sqrt 32 per 32-dim block in place (vrot.hpp's vrot_ref, for host-only code: the same butterflies and bits).
+void qsa_ref_vrot(float *x, int n);
+// k4v4's row (K or V, 256 values): rotated per 32-dim block, then qsa_ref_v4's codes and bf16 scales of the rotated row.
+void qsa_ref_k4(const float *x, int8_t *codes, uint16_t *scales);
+// The nearest fp8 e4m3 (OCP "fn": bias 7, 3 mantissa bits, subnormals from 2^-9, largest 448) value, ties to even,
+// saturated at +-448.
+float qsa_ref_e4m3(float v);
+// An fp8 index key: s = amax / 448 (fp32; 0 for an all-zero key), deq[i] = s e4m3(x[i] / s) (IEEE division). Returns s.
+float qsa_ref_fp8_key(const float *x, int n, float *deq);
+// NVFP4 (for comparison only): per 16 values an e4m3 scale e4m3(amax / 6), values rounded to the nearest e2m1
+// (0, 0.5, 1, 1.5, 2, 3, 4, 6; ties to even) times it; deq = the dequantised row (no global scale: |x| within e4m3's range).
+void qsa_ref_nvfp4(const float *x, int n, float *deq);
+
 }  // namespace xenithium::kernels

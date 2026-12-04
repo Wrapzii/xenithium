@@ -176,6 +176,74 @@ void qsa_ref_attend(const float *q, int ntok, const float *K, const float *V, do
     for (int i = 0; i < kQsaDim; ++i) o[i] += s[t] / l * V[static_cast<size_t>(t) * kQsaDim + i];
 }
 
+void qsa_ref_vrot(float *x, int n) {
+  constexpr int B = 32;
+  constexpr float kNorm = 0.17677669529663687f;  // 1 / sqrt(32), vrot.hpp's kVRotNorm
+  for (int b = 0; b < n; b += B) {
+    float *v = x + b;
+    for (int hb = 1; hb < B; hb <<= 1)
+      for (int i = 0; i < B; ++i)
+        if (!(i & hb)) {
+          const float a = v[i], c = v[i + hb];
+          v[i] = a + c;
+          v[i + hb] = a - c;
+        }
+    for (int i = 0; i < B; ++i) v[i] *= kNorm;
+  }
+}
+
+void qsa_ref_k4(const float *x, int8_t *codes, uint16_t *scales) {
+  float r[kQsaDim];
+  std::copy(x, x + kQsaDim, r);
+  qsa_ref_vrot(r, kQsaDim);
+  qsa_ref_v4(r, codes, scales);
+}
+
+float qsa_ref_e4m3(float v) {
+  const float a = std::fabs(v);
+  if (!(a > 0.f)) return 0.f;
+  int e = 0;
+  std::frexp(a, &e);                       // a in [2^(e-1), 2^e)
+  const int ex = std::max(e - 1, -6);      // subnormals: the spacing of the smallest binade, 2^-9
+  const float step = std::ldexp(1.f, ex - 3);
+  const float q = std::min(std::nearbyint(a / step) * step, 448.f);
+  return std::copysign(q, v);
+}
+
+float qsa_ref_fp8_key(const float *x, int n, float *deq) {
+  float amax = 0.f;
+  for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
+  if (!(amax > 0.f)) {
+    std::fill(deq, deq + n, 0.f);
+    return 0.f;
+  }
+  const float s = amax / 448.f;
+  for (int i = 0; i < n; ++i) deq[i] = s * qsa_ref_e4m3(x[i] / s);
+  return s;
+}
+
+void qsa_ref_nvfp4(const float *x, int n, float *deq) {
+  static const float kGrid[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  for (int b = 0; b < n; b += 16) {
+    float amax = 0.f;
+    for (int i = 0; i < 16; ++i) amax = std::max(amax, std::fabs(x[b + i]));
+    const float s = qsa_ref_e4m3(amax / 6.f);
+    for (int i = 0; i < 16; ++i) {
+      if (!(s > 0.f)) {
+        deq[b + i] = 0.f;
+        continue;
+      }
+      const float a = std::fabs(x[b + i]) / s;
+      int best = 0;
+      for (int j = 1; j < 8; ++j) {
+        const float dj = std::fabs(a - kGrid[j]), db = std::fabs(a - kGrid[best]);
+        if (dj < db || (dj == db && (j & 1) == 0)) best = j;  // ties to the even code
+      }
+      deq[b + i] = std::copysign(kGrid[best] * s, x[b + i]);
+    }
+  }
+}
+
 void qsa_ref_gate(const double *o, const float *gate, float *out) {
   for (int i = 0; i < kQsaDim; ++i) {
     const float g = bfv(1.0 / (1.0 + std::exp(-static_cast<double>(gate[i]))));
