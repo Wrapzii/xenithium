@@ -49,11 +49,12 @@ const char *kv_name(k::QsaKv kv) {
   }
 }
 
-// bf16 steps between a device value and bf16(ref): |dev - r| over r's bf16 spacing (2^(e - 8) for |r| in [2^(e-1), 2^e))
-double bf16_steps(float dev, double ref) {
+// bf16 steps between a device value and bf16(ref): |dev - r| over the bf16 spacing at max(|r|, the row's rms) (2^(e - 8)
+// for a magnitude in [2^(e-1), 2^e)); the rms floor keeps values that cancel to near zero from counting tiny spacings
+double bf16_steps(float dev, double ref, double rms) {
   const float r = bfr(static_cast<float>(ref));
   int e = 0;
-  std::frexp(std::max(std::fabs(r), 1e-30f), &e);
+  std::frexp(std::max({static_cast<double>(std::fabs(r)), rms, 1e-30}), &e);
   return std::fabs(static_cast<double>(dev) - r) / std::ldexp(1.0, e - 8);
 }
 struct BoundCmp {
@@ -68,7 +69,7 @@ struct BoundCmp {
     const double rms = std::sqrt(ss / len);
     for (int i = 0; i < len; ++i) {
       ++n;
-      const double st = bf16_steps(dev[i], ref[i]);
+      const double st = bf16_steps(dev[i], ref[i], rms);
       steps = std::max(steps, st);
       over1 += st > 1.0;
       exact += dev[i] == static_cast<float>(ref[i]);
@@ -207,6 +208,14 @@ void test_select(xenithium::Fabric &f) {
 }
 
 // ---------------------------------------------------------------- the decode block
+// About N(0, 1.15) from integers only (a sum of four 12-bit uniforms times 2^-11): the same floats on any host build.
+float test_gauss(std::mt19937 &rng) {
+  int s = 0;
+  for (int j = 0; j < 4; ++j) s += static_cast<int>(rng() & 0xFFF) - 2048;
+  return static_cast<float>(s) * (1.f / 2048.f);
+}
+// 2^-round(log2(sqrt(n))): a weight scale near 1 / sqrt(n) that multiplies exactly
+float pow2_rsqrt(int n) { return std::ldexp(1.f, -static_cast<int>(std::lround(0.5 * std::log2(static_cast<double>(n))))); }
 struct Model {
   k::QsaShape s;  // cards = 1
   std::vector<float> qkv;  // [24 x (q 256 | gate 256) | k 2 x 256 | v 2 x 256][H]
@@ -218,19 +227,20 @@ Model make_model(int H, uint32_t seed, int q_heads = 24) {
   Model m;
   m.s = k::QsaShape{H, q_heads, 2, 1, 0, 1e-6f, k::QsaKv::i8};
   std::mt19937 rng(seed);
-  std::normal_distribution<float> nd(0.f, 1.f);
+  // test_gauss and power-of-two scales: the same values whatever the host compiler contracts or inlines (icpx's default
+  // fast floating point made std::normal_distribution's values differ between two builds of this file)
   auto fill = [&](std::vector<float> &v, size_t n, float sd) {
     v.resize(n);
-    for (auto &x : v) x = bfr(nd(rng) * sd);
+    for (auto &x : v) x = bfr(test_gauss(rng) * sd);
   };
-  const float sw = 1.f / std::sqrt(static_cast<float>(H));
+  const float sw = pow2_rsqrt(H);
   fill(m.qkv, static_cast<size_t>(m.s.qkv_n()) * H, sw);
   fill(m.idx, static_cast<size_t>(m.s.idx_n()) * H, sw);
-  fill(m.o, static_cast<size_t>(H) * m.s.o_k(), 1.f / std::sqrt(static_cast<float>(m.s.o_k())));
-  fill(m.qn, 256, 0.2f);
-  fill(m.kn, 256, 0.2f);
-  fill(m.iqn, 128, 0.2f);
-  fill(m.ikn, 128, 0.2f);
+  fill(m.o, static_cast<size_t>(H) * m.s.o_k(), pow2_rsqrt(m.s.o_k()));
+  fill(m.qn, 256, 0.1875f);
+  fill(m.kn, 256, 0.1875f);
+  fill(m.iqn, 128, 0.1875f);
+  fill(m.ikn, 128, 0.1875f);
   return m;
 }
 
@@ -417,9 +427,8 @@ std::vector<Step> make_plan(int target, uint32_t seed) {
 }
 std::vector<float> make_x(int H, uint32_t seed) {
   std::mt19937 rng(seed);
-  std::normal_distribution<float> nd(0.f, 1.f);
   std::vector<float> x(4ull * H);
-  for (auto &v : x) v = bfr(nd(rng));
+  for (auto &v : x) v = bfr(test_gauss(rng));
   return x;
 }
 
@@ -1019,7 +1028,7 @@ Model make_int_model(int H, uint32_t seed, int q_heads = 24) {
   for (auto &v : m.idx) v = static_cast<float>(c3(rng));
   auto fill = [&](std::vector<float> &v, size_t n) {
     v.resize(n);
-    for (auto &x : v) x = bfr(nd(rng) * 0.2f);
+    for (auto &x : v) x = bfr(test_gauss(rng) * 0.1875f);
   };
   fill(m.qn, 256);
   fill(m.kn, 256);
