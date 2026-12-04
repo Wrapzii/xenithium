@@ -285,12 +285,36 @@ void Model::load_mtp(const std::string &dir) {
   size_t stride = lay.stride;
   k::MoeBlobLayout tl;
   if (tp) tl = k::moe_tp_layout(H, cfg_.moe_inter, nc_, &stride);
+  if (cfg_.w_fp8) expert_card_layout(cfg_, nc_, tp, &stride);  // FP8: the target's FP8 TP blob (TP only)
   std::vector<std::vector<uint8_t>> host(static_cast<size_t>(nc_), std::vector<uint8_t>(static_cast<size_t>(per) * stride, 0));
   std::atomic<int64_t> inexact{0};
   std::mutex em;
   double err2 = 0, ref2 = 0;
   const int I = cfg_.moe_inter;
   const bool gptq = ck.find(mtp_expert_name(0, "gate_proj", "qweight")) != nullptr;  // a baked drafter
+  // The drafter's experts run on the target's expert kernels and blob layout, so their format must be the target's:
+  // keyed on the drafter checkpoint's own tensors (FP8: weight + weight_scale_inv), not on the target's config.
+  const bool drafter_fp8 = ck.find(mtp_expert_name(0, "gate_proj", "weight_scale_inv")) != nullptr;
+  if (drafter_fp8 != cfg_.w_fp8)
+    throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + (drafter_fp8 ? "FP8" : "int4") + ", the target's " +
+                             (cfg_.w_fp8 ? "FP8" : "int4") + ": the MTP layer runs on the target's expert kernels, so they must match "
+                             "(--mtp self, or a drafter baked like the target)");
+  if (cfg_.w_fp8) {  // FP8 experts (the Qwen4 FP8 checkpoint's MTP layer): each card's blob straight from the tensors
+    const std::string n0 = mtp_expert_name(0, "gate_proj", "weight");
+    const std::string prefix = n0.substr(0, n0.size() - std::string("0.gate_proj.weight").size());  // "...mlp.experts."
+    const k::Fp8ExpertLayout fl = k::fp8_expert_layout(H, cfg_.moe_inter, nc_);
+    parallel_for_n(E, opt_.threads, [&](int e) {
+      const auto ts = expert_tensors_fp8(ck, prefix, e);
+      check_expert_fp8(fl, ts);
+      std::vector<std::vector<uint8_t>> raw;
+      for (const auto *t : ts) raw.push_back(read_tensor(ck, *t));
+      k::Fp8ExpertSrc src;
+      src.gate = raw[0].data(), src.gate_s = reinterpret_cast<const float *>(raw[1].data());
+      src.up = raw[2].data(), src.up_s = reinterpret_cast<const float *>(raw[3].data());
+      src.down = raw[4].data(), src.down_s = reinterpret_cast<const float *>(raw[5].data());
+      for (int c = 0; c < nc_; ++c) k::fp8_pack_expert(fl, src, c, host[static_cast<size_t>(c)].data() + static_cast<size_t>(e) * stride);
+    });
+  } else
   parallel_for_n(E, opt_.threads, [&](int e) {
     W4Rows m[3];
     const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};

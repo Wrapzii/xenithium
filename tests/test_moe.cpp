@@ -1970,6 +1970,22 @@ int main() {
       a8p.s.rot = true;
       test_a8(f, a8p, "model dims, TP, rotated");
     }
+    {  // Qwen4-35B-A3B: hidden 2048, inter 512 (256 per card at TP2), 256 experts top-8, shared inter 512
+      const Model q4 = make_model(2048, 512, 512, 256, 8, 10, 13u);
+      test_one(f, q4, "qwen4 dims (h 2048, inter 512, 256 experts, top-8)");
+      test_wide(f, q4, "qwen4 dims");
+      if (two) test_cards(f, q4, "qwen4 dims");
+      Model tp = q4;
+      tp.s.tp = true;
+      if (two) {
+        test_cards(f, tp, "qwen4 dims, TP");
+        test_cpu(f, q4, "qwen4 dims, TP");
+      }
+      for (int M : {1, 37, 64}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
+      test_a8(f, tp, "qwen4 dims, TP");
+      tp.s.rot = true;
+      test_a8(f, tp, "qwen4 dims, TP, rotated");
+    }
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
       Model tp4 = make_model(2560, 640, 640, 512, 10, 12, 11u);

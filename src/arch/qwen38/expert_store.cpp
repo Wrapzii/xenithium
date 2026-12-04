@@ -65,13 +65,14 @@ void ExpertStore::start_reads(const model::Checkpoint &ck, const model::BulkOpti
   reader_ = std::make_unique<Reader>();
   const model::BulkOptions ropt = reader_->pool.options(read);
   const int E = experts_;
+  const bool fp8 = fp8_;
   reader_->seq = std::make_unique<model::SeqReader>(
       layers_, ahead,
-      [&ck, ropt, E](int l) {
+      [&ck, ropt, E, fp8](int l) {
         std::vector<const model::TensorInfo *> ts;
         ts.reserve(static_cast<size_t>(E) * 9);
         for (int e = 0; e < E; ++e)
-          for (const auto *t : expert_tensors(ck, l, e)) ts.push_back(t);
+          for (const auto *t : fp8 ? expert_tensors_fp8(ck, layer_experts_prefix(l), e) : expert_tensors(ck, l, e)) ts.push_back(t);
         return model::bulk_read(ck, ts, ropt);
       },
       std::function<void()>{}, std::move(gate));
@@ -100,6 +101,12 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp) : fab_(fabr
   per_card_ = tp_ ? experts_ : experts_ / cards_;
   stride_ = lay_.stride;
   if (tp_) tp_lay_ = kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards_, &stride_);
+  fp8_ = cfg.w_fp8;
+  if (fp8_) {
+    if (!tp_) throw std::runtime_error("expert store: FP8 experts need the expert TP layout (moe_tp)");
+    fp8_lay_ = kernels::fp8_expert_layout(cfg.hidden, cfg.moe_inter, cards_);
+    stride_ = fp8_lay_.stride;
+  }
   hot_.assign(static_cast<size_t>(cards_) * layers_, 0);
   dev_.assign(hot_.size(), nullptr);
   cold_.assign(hot_.size(), nullptr);
@@ -214,6 +221,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
 
   std::vector<int> inflight(static_cast<size_t>(cards_), -1);  // staging slot of the copy in flight
   if (!opt.native_dir.empty()) {
+    if (fp8_) throw std::runtime_error("expert store: prepacked native blobs are int4; FP8 experts pack from the checkpoint");
     if (!tp_ || cards_ != 2) throw std::runtime_error("expert store: native blobs are TP over 2 cards");
     stats_.native = true;
     reader_.reset();
@@ -246,6 +254,14 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
           uint8_t *dst = dst_of(owner(e));
           pack_expert(lay_, ck, buf, l, e, dst);
           if (opt.hash) hash_[k] = blob_hash(dst, S);
+          return;
+        }
+        if (fp8_) {  // FP8: each card's blob straight from the checkpoint tensors
+          for (int c = 0; c < cards_; ++c) {
+            uint8_t *dst = dst_of(c);
+            pack_expert_fp8(fp8_lay_, ck, buf, layer_experts_prefix(l), e, c, dst);
+            if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, S);
+          }
           return;
         }
         // TP: pack the full blob once, then cut each card's columns out of it. The packing is

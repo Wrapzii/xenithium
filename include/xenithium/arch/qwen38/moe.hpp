@@ -16,6 +16,9 @@
 namespace xenithium::arch::qwen38 {
 
 kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay);
+// The routed experts' blob on each card and its stride: the TP blob (int4: kernels::moe_tp_layout; FP8, Config::w_fp8:
+// kernels::fp8_expert_layout, TP only) or the EP owner's full int4 blob.
+kernels::MoeBlobLayout expert_card_layout(const Config &cfg, int cards, bool tp, size_t *stride = nullptr);
 
 struct MoeSet {
   kernels::MoeShape shape;                            // card = 0; use shape_of(c)

@@ -693,9 +693,9 @@ void test_validate(const std::string &root) {
   expect(chk("XEN_KV", "int8-v4", "qwen38").empty() && chk("XEN_KV", "int8-v4", "qwen35").empty() &&
              !chk("XEN_KV", "int8-v4", "flint").empty() && !chk("XEN_KV", "int8-v4", "llama").empty() && chk("XEN_KV", "int8", "qwen35").empty(),
          "KV int8-v4 (int8 K + int4 V, rounds 205 / 226): offered for qwen38 and the 27B, refused with a reason elsewhere");
-  expect(chk("XEN_KV", "int8-v4h", "qwen35").empty() && !chk("XEN_KV", "int8-v4h", "qwen38").empty() && !chk("XEN_KV", "int8-v4h", "flint").empty() &&
+  expect(chk("XEN_KV", "int8-v4h", "qwen35").empty() && chk("XEN_KV", "int8-v4h", "qwen38").empty() && !chk("XEN_KV", "int8-v4h", "flint").empty() &&
              !chk("XEN_KV", "int8-v4h", "llama").empty(),
-         "KV int8-v4h (int8-v4 with V rotated): offered for the 27B only, refused with a reason elsewhere");
+         "KV int8-v4h (int8-v4 with V rotated): offered for the 27B and qwen38, refused with a reason elsewhere");
   expect(chk("XEN_WIRE", "int8", "qwen35").empty() && chk("XEN_WIRE", "bf16", "flint").empty() && !chk("XEN_WIRE", "int8", "flint").empty() &&
              !chk("XEN_WIRE", "int8", "llama").empty() && !chk("XEN_WIRE", "int4", "qwen35").empty(),
          "wire int8 (qwen38-27b round 89): offered for the dense 27B, refused with a reason for llama / flint");

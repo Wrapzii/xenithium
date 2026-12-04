@@ -814,12 +814,16 @@ static bool gqa_weights_ok(const GqaShape &s, const GqaWeights &w) {
   return w.qkv.valid() && w.o.valid() && w.qkv.n >= s.qkv_n() && w.qkv.k == s.hidden && w.o.n == s.hidden && w.o.k == s.o_k();
 }
 
+// The KV dtypes the group-attention kernels take (QsaKv's later values are the QSA kernels' own layouts).
+static bool gqa_kv_ok(QsaKv kv) { return kv == QsaKv::i8 || kv == QsaKv::bf16 || kv == QsaKv::i8v4; }
+
 GqaEvents gqa_kv_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
                       const int32_t *pos4, int pos0, const GqaRowsScratch &sc) {
   if (m < 1 || pos0 < 0) throw std::invalid_argument("gqa_kv_rows: rows / position");
   if (!gqa_weights_ok(s, w)) throw std::invalid_argument("gqa_kv_rows: weight shapes do not match the shape");
   if (c.max_tokens % kPage || pos0 + m > c.max_tokens) throw std::invalid_argument("gqa_kv_rows: the rows run past the cache");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_kv_rows: int8 KV needs scale pools");
+  if (!gqa_kv_ok(s.kv)) throw std::invalid_argument("gqa_kv_rows: KV int8 | bf16 | int8-v4 (the dense 27B's int8-v4h is GqaShape::v_rot over int8-v4)");
   GqaEvents e;
   const int ldy = w.qkv_n();
   if (w.dense()) e.qkv = pf_dense(q, m, w.qkv_d, x, s.hidden, PfOut{sc.y, nullptr, ldy});
@@ -982,6 +986,7 @@ GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x,
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gqa_decode: a wire is needed exactly with two cards");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_decode: int8 KV needs scale pools");
   if (s.v_rot && (s.kv != QsaKv::i8v4 || s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_decode: the rotated V (int8-v4h) is int8-v4's, head_dim 256 with the gate");
+  if (!gqa_kv_ok(s.kv)) throw std::invalid_argument("gqa_decode: KV int8 | bf16 | int8-v4 (the dense 27B's int8-v4h is GqaShape::v_rot over int8-v4)");
   // seg_het layouts too (k segments of B rows, then one-row segments; seg_span / seg_row)
   if (!seg_rows_ok(rows, step.seg_rows, step.stride) || (step.seg_rows > 0 && step.stride < kSegRec))
     throw std::invalid_argument("gqa_decode: segments need records (stride >= kSegRec) and 1..rows rows each (or a seg_het layout)");
@@ -1268,6 +1273,7 @@ GqaEvents gqa_rows(sycl::queue &q, const GqaShape &s, int m, const bf16 *x, cons
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("gqa_rows: a wire is needed exactly with two cards");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("gqa_rows: int8 KV needs scale pools");
   if (s.v_rot && (s.kv != QsaKv::i8v4 || s.head_dim != kD || !s.gate)) throw std::invalid_argument("gqa_rows: the rotated V (int8-v4h) is int8-v4's, head_dim 256 with the gate");
+  if (!gqa_kv_ok(s.kv)) throw std::invalid_argument("gqa_rows: KV int8 | bf16 | int8-v4 (the dense 27B's int8-v4h is GqaShape::v_rot over int8-v4)");
   if (qsa_kv_v4(s.kv) && attn != kGqaAttnFa && attn != kGqaAttnBatch)  // the fa body and the decode-kernel batch path
     throw std::invalid_argument("gqa_rows: int8-v4 KV runs the fa body (attention 3) or the batch path (0)");
   const int ldy = w.qkv.n, hq = s.hq(), ok = s.o_k();

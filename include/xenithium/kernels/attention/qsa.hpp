@@ -16,9 +16,10 @@
 //   score(b)  = sum_h relu(iq_h . kc[b]) / sqrt(128) over the complete blocks b < (p + 1) / 4
 //   select    the top 512 blocks (ties: lowest block; all of them when there are <= 512),
 //             ascending, then the open block's tail tokens 4 nblk .. p: <= 2,051 tokens
-//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / 12); a card's work-group
-//             takes its q heads of one kv head: 12 (one or two cards), 6 (four cards: the kv head on
-//             two cards, each with 6 of its q heads; the same bits per head)
+//   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / G, G = q heads per kv head:
+//             12 for Flash-Next, 8 for Qwen4-35B-A3B's 16 q / 2 kv heads); a card's work-group takes its q heads of one
+//             kv head: G (one or two cards), 6 (Flash-Next on four cards: the kv head on two cards, each with 6 of its
+//             q heads; the same bits per head)
 //   out       bf16(bf16(attn) bf16(sigmoid(gate))) . Wo^T: per card a k slice -> fp32 partials,
 //             two-card sum (wire.hpp).
 //
@@ -34,6 +35,10 @@
 // bf16(amax / 7), code = rne(x (1 / s)) clamped to +-7 (IEEE divisions), two codes per byte (dim 2j in the low nibble,
 // 2j + 1 in the high one): a V row is 128 bytes + 16 bytes of scales (int8: 256 + 4). The codes widen to bf16 exactly;
 // each attention item's 16 dims share one scale per token, folded into its P (fp32) before P's hi / lo split.
+// int8-v4h: int8-v4 with the V row stored as H32 v / sqrt(32) per 32-dim block (vrot.hpp, vrot_ref's butterflies on
+// the bf16 value of v, fp32) before its int4 codes and scales. The attention is int8-v4's over the rotated rows (sums are
+// linear: o' = H o per block); the finish rotates o / l back (the same butterflies, then x 1 / sqrt 32) before bf16(.)
+// and the gate. Not with the split by tokens (its pair finish has no rotation).
 //
 // The KV split by tokens (QsaShape::split = tokens; four cards over two kv heads): the two cards that hold a kv head
 // (cards 2k and 2k + 1, kv_ways() 2) split its tokens instead of both storing all of them. The card with kv_side() s
@@ -85,12 +90,14 @@ namespace xenithium::kernels {
 
 using qsa_bf16 = sycl::ext::oneapi::bfloat16;
 
-enum class QsaKv : uint8_t { bf16, i8, i8v4 };  // i8v4: K int8, V int4
+// i8v4: K int8, V int4; i8v4h: int8-v4 with V rotated (vrot.hpp: H32 / sqrt 32 per 32-dim block before the int4 codes)
+enum class QsaKv : uint8_t { bf16, i8, i8v4, i8v4h };
 // How the cards that hold the same kv head store its KV (above): `heads` = each holds all of its tokens, `tokens` = they
 // split the tokens (two cards per kv head only).
 enum class QsaKvSplit : uint8_t { heads, tokens };
-inline bool qsa_kv_scaled(QsaKv kv) { return kv != QsaKv::bf16; }  // 8-bit (4-bit V) codes + scale pools
-inline bool qsa_kv_v4(QsaKv kv) { return kv == QsaKv::i8v4; }
+constexpr bool qsa_kv_scaled(QsaKv kv) { return kv != QsaKv::bf16; }  // 8-bit (4-bit V) codes + scale pools
+constexpr bool qsa_kv_v4(QsaKv kv) { return kv == QsaKv::i8v4 || kv == QsaKv::i8v4h; }  // V int4 + bf16 scales per 32 dims
+constexpr bool qsa_kv_vrot(QsaKv kv) { return kv == QsaKv::i8v4h; }  // V rotated per 32-dim block
 
 struct QsaShape {
   int hidden = 0, q_heads = 0, kv_heads = 0;  // the whole model

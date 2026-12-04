@@ -1324,6 +1324,7 @@ struct App::Impl {
     for (const auto &c : s.choices) opts.push_back({c, ""});
     if (s.key == "XEN_MTP") {
       opts.push_back({"", ""});
+      if (model.arch == "qwen38") opts.push_back({"self", ""});  // the MTP layer in the model's own checkpoint
       for (const auto &d : drafters_for(model.path)) opts.push_back({d, human_bytes(probe_model(d).bytes)});
     }
     if (s.key == "XEN_DRAFTER_MODEL") {
@@ -1481,6 +1482,7 @@ struct App::Impl {
     if (s->kind == Kind::Bool) opts = {"0", "1"};
     if (s->key == "XEN_MTP") {
       opts = {""};
+      if (model.arch == "qwen38") opts.push_back("self");
       for (const auto &x : drafters_for(model.path)) opts.push_back(x);
     }
     if (s->key == "XEN_DRAFTER_MODEL") {

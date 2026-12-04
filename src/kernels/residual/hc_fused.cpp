@@ -529,9 +529,12 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
                                  int inj_ld, int inj_col, const hc_bf16 *norm_w, hc_bf16 *xn) {
   if (s.hidden % (kNormParts * kNormChunk)) throw std::invalid_argument("hc_combine_norm_fast: hidden % 512");
   if (block && !inj) throw std::invalid_argument("hc_combine_norm_fast: a pending block needs its injection logits");
-  if (s.hidden == 2560)  // 320 values per item in registers
+  if (s.hidden == 2560)  // 320 values per item in registers (Flash-Next)
     return block ? norm_reg<true, 320>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                  : norm_reg<false, 320>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
+  if (s.hidden == 2048)  // 256 values per item in registers (Qwen4-35B-A3B)
+    return block ? norm_reg<true, 256>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
+                 : norm_reg<false, 256>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
   return block ? norm_fast<true>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                : norm_fast<false>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
 }

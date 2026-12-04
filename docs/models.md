@@ -66,11 +66,12 @@ gives `<dir>/config.json: cannot open`; a folder with no weights gives `<dir>: n
 ### The architecture is picked from `config.json`
 
 The `model_type` field of `config.json` selects the architecture module. Its value is what the checkpoint ships
-with, not the engine's name for the family, so two of the four differ from the architecture's name:
+with, not the engine's name for the family, so three of the five differ from the architecture's name:
 
 | Architecture | `model_type` in `config.json` |
 | --- | --- |
 | `qwen38` (Qwen3.8 Flash-Next) | `qwen4_exp` |
+| `qwen38` (Qwen4-35B-A3B, [details](qwen4-35b-a3b.md)) | `qwen4_moe` |
 | `qwen35` (Qwen3.8-27B) | `qwen3_5` |
 | `llama` (Nanbeige4.3-33B) | `llama` |
 | `flint` (Recursive Flint) | `flint` |

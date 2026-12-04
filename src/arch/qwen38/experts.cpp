@@ -57,6 +57,38 @@ std::vector<const model::TensorInfo *> expert_tensors(const model::Checkpoint &c
   return v;
 }
 
+std::string layer_experts_prefix(int layer) { return std::string(kPrefix) + "layers." + std::to_string(layer) + ".mlp.experts."; }
+
+std::vector<const model::TensorInfo *> expert_tensors_fp8(const model::Checkpoint &ck, const std::string &prefix, int expert) {
+  std::vector<const model::TensorInfo *> v;
+  const std::string p = prefix + std::to_string(expert) + ".";
+  for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
+    for (const char *part : {"weight", "weight_scale_inv"}) v.push_back(&ck.at(p + proj + part));
+  return v;
+}
+
+void check_expert_fp8(const k::Fp8ExpertLayout &lay, const std::vector<const model::TensorInfo *> &t) {
+  const int64_t H = lay.hidden, I = lay.inter, B = k::kFp8Block;
+  const std::vector<int64_t> shp[6] = {{I, H}, {I / B, H / B}, {I, H}, {I / B, H / B}, {H, I}, {H / B, I / B}};
+  if (t.size() != 6) throw std::runtime_error("qwen38 fp8 expert: want 6 tensors");
+  for (int i = 0; i < 6; ++i) {
+    const model::DType want = i % 2 ? model::DType::f32 : model::DType::f8_e4m3;
+    if (t[static_cast<size_t>(i)]->dtype != want || t[static_cast<size_t>(i)]->shape != shp[i])
+      throw std::runtime_error(t[static_cast<size_t>(i)]->name + ": want " + (i % 2 ? "F32 [out/128][in/128]" : "F8_E4M3 [out][in]") + " for the FP8 expert layout");
+  }
+}
+
+void pack_expert_fp8(const k::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix, int expert, int card,
+                     uint8_t *out) {
+  const auto t = expert_tensors_fp8(ck, prefix, expert);
+  check_expert_fp8(lay, t);
+  k::Fp8ExpertSrc src;
+  src.gate = buf.data(*t[0]), src.gate_s = buf.as<float>(*t[1]);
+  src.up = buf.data(*t[2]), src.up_s = buf.as<float>(*t[3]);
+  src.down = buf.data(*t[4]), src.down_s = buf.as<float>(*t[5]);
+  k::fp8_pack_expert(lay, src, card, out);
+}
+
 void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, int layer, int expert,
                  uint8_t *out) {
   const int H = lay.hidden, I = lay.inter;
