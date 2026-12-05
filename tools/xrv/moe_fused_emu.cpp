@@ -10,6 +10,9 @@
 //      float64 W4A16 reference (bf16 x, h): the first bounds the fp32 sums, the second is W4A8's own error (reported).
 //   3. the schedule at a 4,096-row chunk (Zipf and uniform routing): tiles, padded rows, the longest-first order, and
 //      a makespan model (estimates) for 32- / 64-row tiles, expert TP and EP2.
+//   4. EP2 (moe_rows' ep_place, the kMoeFusedEp form over the full blobs): per placement (static by id; static greedy +
+//      the 16 hottest on both cards, group()'s per-call greedy) each card's list, its y / h / hq / hs bits against the
+//      plain loop over 512 columns, every assignment on exactly one card, and p0 + p1 against float64 and TP2's.
 //
 // The packers are pack.cpp's (xenithium_pack); moe_tp_layout / moe_split_tp are copied from moe.cpp (SYCL TU).
 // xenithium-xrv-moe-fused-emu [--rows N (256)] [--zipf S A (1 20)] [--seed N] [--schedule-only]
@@ -32,8 +35,7 @@ using namespace xrvh;
 namespace {
 
 constexpr int kH = 2048, kI = 512, kE = 256, kK = 8, kCards = 2, kIL = kI / kCards, kG = kH / 128, kTI = kIL / 16, kTiles = kH / 16;
-constexpr int kNP = kIL / 32, kP1 = 4, kNS = 2, kPB = 256, kSUB = 2;  // 32-k pieces, first segment's pieces, h segments
-constexpr int kTStride = kSUB * kPB, kPStride = kTiles * kTStride;      // down: bytes per tile per 64-k blob piece, per piece
+constexpr int kPB = 256;  // bytes of one 32-k s4 B operand (16 columns)
 
 // ---- fp16 / bf16 ----
 uint16_t f2h(float f) {  // exact for the normal values used here (scales k / 2^14)
@@ -106,7 +108,8 @@ void split_tp(const Layout &fl, int card, const uint8_t *full, const Layout &tl,
 struct Expert {
   std::vector<uint32_t> qg, qu, qd;  // [k/8][n]
   std::vector<uint16_t> sg, su, sd;  // fp16 [k/128][n]
-  std::vector<uint8_t> blob[kCards];
+  std::vector<uint8_t> blob[kCards];  // the TP2 cuts
+  std::vector<uint8_t> full;          // the full layout (EP2's blob)
 };
 void gptq(Rng &g, int n, int kk, std::vector<uint32_t> &qw, std::vector<uint16_t> &sc) {
   qw.resize(static_cast<size_t>(kk / 8) * n);
@@ -243,103 +246,108 @@ std::vector<Tile> tiles_of(const std::vector<int> &cnt, const std::vector<int> &
 }
 
 // ---- outputs of one form on one card ----
+// il: the h columns the card computes per expert (TP2: 256 at k0 = card x 256; EP2: the whole 512 at k0 = 0).
 struct Out {
+  int il = 0;
   std::vector<uint16_t> y;  // bf16 [A][H] by list position
-  std::vector<int8_t> hq;   // [A][IL]
-  std::vector<float> hs;    // [A][NS]
-  std::vector<uint16_t> h;  // bf16 [A][IL]
+  std::vector<int8_t> hq;   // [A][il]
+  std::vector<float> hs;    // [A][il / 128]
+  std::vector<uint16_t> h;  // bf16 [A][il]
 };
-void out_init(Out &o, size_t A) {
+void out_init(Out &o, size_t A, int il) {
+  o.il = il;
   o.y.assign(A * kH, 0xffff);
-  o.hq.assign(A * kIL, 0);
-  o.hs.assign(A * kNS, -1.f);
-  o.h.assign(A * kIL, 0xffff);
+  o.hq.assign(A * il, 0);
+  o.hs.assign(A * (il / 128), -1.f);
+  o.h.assign(A * il, 0xffff);
 }
 
 // ---- the plain loop: blk8's operation order on the unpacked GPTQ ints; float64 references beside it ----
-// One expert's card-local weights unpacked: gate / up [k][IL], down [IL][H] as q - 8, scales as float.
+// One expert's columns [k0, k0 + il) unpacked: gate / up [k][il], down [il][H] as q - 8, scales as float.
 struct Unpacked {
   std::vector<int8_t> wg, wu, wd;
-  std::vector<float> sg, su, sd;  // [G][IL], [G][IL], [NS][H] (the card's down groups)
+  std::vector<float> sg, su, sd;  // [G][il], [G][il], [il / 128][H] (the columns' down groups)
 };
-Unpacked unpack(const Expert &X, int card) {
-  const int k0 = card * kIL;
+Unpacked unpack(const Expert &X, int k0, int il) {
+  const int ns = il / 128;
   Unpacked u;
-  u.wg.resize(static_cast<size_t>(kH) * kIL), u.wu.resize(u.wg.size()), u.wd.resize(static_cast<size_t>(kIL) * kH);
-  u.sg.resize(static_cast<size_t>(kG) * kIL), u.su.resize(u.sg.size()), u.sd.resize(static_cast<size_t>(kNS) * kH);
+  u.wg.resize(static_cast<size_t>(kH) * il), u.wu.resize(u.wg.size()), u.wd.resize(static_cast<size_t>(il) * kH);
+  u.sg.resize(static_cast<size_t>(kG) * il), u.su.resize(u.sg.size()), u.sd.resize(static_cast<size_t>(ns) * kH);
   for (int kk = 0; kk < kH; ++kk)
-    for (int i = 0; i < kIL; ++i) {
-      u.wg[static_cast<size_t>(kk) * kIL + i] = static_cast<int8_t>(qval(X.qg, kI, kk, k0 + i));
-      u.wu[static_cast<size_t>(kk) * kIL + i] = static_cast<int8_t>(qval(X.qu, kI, kk, k0 + i));
+    for (int i = 0; i < il; ++i) {
+      u.wg[static_cast<size_t>(kk) * il + i] = static_cast<int8_t>(qval(X.qg, kI, kk, k0 + i));
+      u.wu[static_cast<size_t>(kk) * il + i] = static_cast<int8_t>(qval(X.qu, kI, kk, k0 + i));
     }
   for (int g = 0; g < kG; ++g)
-    for (int i = 0; i < kIL; ++i) u.sg[static_cast<size_t>(g) * kIL + i] = sval(X.sg, kI, g * 128, k0 + i), u.su[static_cast<size_t>(g) * kIL + i] = sval(X.su, kI, g * 128, k0 + i);
-  for (int i = 0; i < kIL; ++i)
+    for (int i = 0; i < il; ++i) u.sg[static_cast<size_t>(g) * il + i] = sval(X.sg, kI, g * 128, k0 + i), u.su[static_cast<size_t>(g) * il + i] = sval(X.su, kI, g * 128, k0 + i);
+  for (int i = 0; i < il; ++i)
     for (int n = 0; n < kH; ++n) u.wd[static_cast<size_t>(i) * kH + n] = static_cast<int8_t>(qval(X.qd, kH, k0 + i, n));
-  for (int sgi = 0; sgi < kNS; ++sgi)
+  for (int sgi = 0; sgi < ns; ++sgi)
     for (int n = 0; n < kH; ++n) u.sd[static_cast<size_t>(sgi) * kH + n] = sval(X.sd, kH, k0 + sgi * 128, n);
   return u;
 }
-// plain: y / h / hq / hs per list position; r8 / r16: float64 card sums (W4A8 from the same int8 x and h; W4A16 from bf16 x)
-void plain(const Call &c, const std::vector<Expert> &ex, int card, Out &o, std::vector<double> &r8, std::vector<double> &r16) {
-  const int A = static_cast<int>(c.ids.size());
-  out_init(o, A);
+// plain: y / h / hq / hs per list position (the call's list: c.cnt / c.off / c.row / c.slot, slot -1 = not listed);
+// r8 / r16: float64 sums over the listed assignments (W4A8 from the same int8 x and h; W4A16 from bf16 x)
+void plain(const Call &c, const std::vector<Expert> &ex, int k0, int il, Out &o, std::vector<double> &r8, std::vector<double> &r16) {
+  const int A = static_cast<int>(c.ids.size()), ns = il / 128;
+  out_init(o, A, il);
   r8.assign(static_cast<size_t>(c.m) * kH, 0.0);
   r16.assign(r8.size(), 0.0);
-  std::vector<int> wpos(A);  // list position -> the assignment
-  for (int a = 0; a < A; ++a) wpos[c.slot[a]] = a;
+  std::vector<int> wpos(A, -1);  // list position -> the assignment
+  for (int a = 0; a < A; ++a)
+    if (c.slot[a] >= 0) wpos[c.slot[a]] = a;
   for (int e = 0; e < kE; ++e) {
     if (!c.cnt[e]) continue;
-    const Unpacked U = unpack(ex[e], card);
+    const Unpacked U = unpack(ex[e], k0, il);
     for (int p = c.off[e]; p < c.off[e] + c.cnt[e]; ++p) {
       const int tok = c.row[p], a = wpos[p];
       const double w = c.topw[a];
       const int8_t *xq = &c.xq[static_cast<size_t>(tok) * kH];
-      std::vector<float> h(kIL);
-      std::vector<double> h16(kIL);
-      for (int i = 0; i < kIL; ++i) {
+      std::vector<float> h(il);
+      std::vector<double> h16(il);
+      for (int i = 0; i < il; ++i) {
         float ag = 0, au = 0;
         double g64 = 0, u64 = 0;
         for (int g = 0; g < kG; ++g) {
           int32_t pg = 0, pu = 0;
           for (int kk = g * 128; kk < g * 128 + 128; ++kk) {
-            pg += xq[kk] * U.wg[static_cast<size_t>(kk) * kIL + i];
-            pu += xq[kk] * U.wu[static_cast<size_t>(kk) * kIL + i];
+            pg += xq[kk] * U.wg[static_cast<size_t>(kk) * il + i];
+            pu += xq[kk] * U.wu[static_cast<size_t>(kk) * il + i];
             const double xv = bf16_val(c.x[static_cast<size_t>(tok) * kH + kk]);
-            g64 += xv * U.wg[static_cast<size_t>(kk) * kIL + i] * U.sg[static_cast<size_t>(g) * kIL + i];
-            u64 += xv * U.wu[static_cast<size_t>(kk) * kIL + i] * U.su[static_cast<size_t>(g) * kIL + i];
+            g64 += xv * U.wg[static_cast<size_t>(kk) * il + i] * U.sg[static_cast<size_t>(g) * il + i];
+            u64 += xv * U.wu[static_cast<size_t>(kk) * il + i] * U.su[static_cast<size_t>(g) * il + i];
           }
           const float sa = c.xs[static_cast<size_t>(tok) * kG + g];
-          ag += static_cast<float>(pg) * (U.sg[static_cast<size_t>(g) * kIL + i] * sa);
-          au += static_cast<float>(pu) * (U.su[static_cast<size_t>(g) * kIL + i] * sa);
+          ag += static_cast<float>(pg) * (U.sg[static_cast<size_t>(g) * il + i] * sa);
+          au += static_cast<float>(pu) * (U.su[static_cast<size_t>(g) * il + i] * sa);
         }
         const float gb = bfv(ag), ub = bfv(au);
         h[i] = bfv(gb * sigm(gb) * ub);
-        o.h[static_cast<size_t>(p) * kIL + i] = bf16_bits(h[i]);
+        o.h[static_cast<size_t>(p) * il + i] = bf16_bits(h[i]);
         const double gb16 = bfr(g64), ub16 = bfr(u64);
         h16[i] = bfr(gb16 / (1 + std::exp(-gb16)) * ub16);
       }
-      for (int sg = 0; sg < kNS; ++sg) {  // card-local segments of 128 (P1 = 4 pieces of 32)
+      for (int sg = 0; sg < ns; ++sg) {  // segments of 128 (4 pieces of 32)
         float sm = 0;
         for (int i = sg * 128; i < sg * 128 + 128; ++i) sm = std::max(sm, std::fabs(h[i]));
         const float inv = sm > 0 ? 127.f / sm : 0.f, sv = sm > 0 ? sm / 127.f : 0.f;
         for (int i = sg * 128; i < sg * 128 + 128; ++i)
-          o.hq[static_cast<size_t>(p) * kIL + i] = static_cast<int8_t>(std::max(std::min(rnde(h[i] * inv), 127.f), -127.f));
-        o.hs[static_cast<size_t>(p) * kNS + sg] = sv;
+          o.hq[static_cast<size_t>(p) * il + i] = static_cast<int8_t>(std::max(std::min(rnde(h[i] * inv), 127.f), -127.f));
+        o.hs[static_cast<size_t>(p) * ns + sg] = sv;
       }
       for (int n = 0; n < kH; ++n) {
         float acc = 0;
         double y8 = 0, y16 = 0;
-        for (int sg = 0; sg < kNS; ++sg) {
+        for (int sg = 0; sg < ns; ++sg) {
           int32_t s = 0;
           for (int i = sg * 128; i < sg * 128 + 128; ++i) {
             const int wq = U.wd[static_cast<size_t>(i) * kH + n];
-            s += o.hq[static_cast<size_t>(p) * kIL + i] * wq;
+            s += o.hq[static_cast<size_t>(p) * il + i] * wq;
             y16 += h16[i] * wq * U.sd[static_cast<size_t>(sg) * kH + n];
           }
-          const float f = static_cast<float>(s), t = U.sd[static_cast<size_t>(sg) * kH + n] * o.hs[static_cast<size_t>(p) * kNS + sg];
+          const float f = static_cast<float>(s), t = U.sd[static_cast<size_t>(sg) * kH + n] * o.hs[static_cast<size_t>(p) * ns + sg];
           acc = sg == 0 ? f * t : acc + f * t;
-          y8 += static_cast<double>(s) * U.sd[static_cast<size_t>(sg) * kH + n] * o.hs[static_cast<size_t>(p) * kNS + sg];
+          y8 += static_cast<double>(s) * U.sd[static_cast<size_t>(sg) * kH + n] * o.hs[static_cast<size_t>(p) * ns + sg];
         }
         o.y[static_cast<size_t>(p) * kH + n] = bf16_bits(acc);
         r8[static_cast<size_t>(tok) * kH + n] += w * y8;
@@ -350,19 +358,22 @@ void plain(const Call &c, const std::vector<Expert> &ex, int card, Out &o, std::
 }
 
 // ---- the fused kernel's indexing (moe_rows_t8.cpp), one work-group per tile, kTI threads ----
+// NT: column tiles per expert blob (16: the TP cut; 32: EP2's whole expert), thread j owning tiles j + c x 16; SUB: 32-k
+// pieces per down blob piece (2: the TP cut's 64-k halves, 4: the full layout's 1 KB blocks).
 struct Form {
-  int RT, NCT, KG;
+  int RT, NCT, KG, NT, SUB;
   const char *name;
 };
-void fused(const Call &c, const std::vector<Expert> &ex, int card, const Form &f, const std::vector<Tile> &tl, const Layout &lay, Out &o) {
-  const int RT = f.RT, KG = f.KG, k0 = card * kIL;
-  const int kSlotT = RT * 128 + RT * 4, kHOff = 2 * KG * kSlotT, kSOff = kHOff + RT * kNP * 32, kSlm = kSOff + kNS * RT * 4;
-  out_init(o, c.ids.size());
+void fused(const Call &c, const std::vector<const uint8_t *> &blobs, int k0, const Form &f, const std::vector<Tile> &tl, const Layout &lay, Out &o) {
+  const int RT = f.RT, KG = f.KG, NT = f.NT, NC = NT / kTI, NP = NT / 2, NS = NT / 8, il = NT * 16, I = il;
+  const int kSlotT = RT * 128 + RT * 4, kHOff = 2 * KG * kSlotT, kSOff = kHOff + RT * NP * 32, kSlm = kSOff + NS * RT * 4;
+  const size_t tstride = static_cast<size_t>(f.SUB) * kPB, pstride = static_cast<size_t>(kTiles) * tstride;
+  out_init(o, c.ids.size(), il);
   std::vector<uint8_t> slm(kSlm);
   for (const Tile &T : tl) {
     const int e = T.e, p0 = T.p0, n = T.n, NRB = (n + 7) / 8, R = NRB * 8, kMine = (R + kTI - 1) / kTI;
     std::fill(slm.begin(), slm.end(), 0xcd);  // stale bytes: a read of a byte nobody wrote shows
-    const uint8_t *blob = ex[e].blob[card].data();
+    const uint8_t *blob = blobs[e];
     const uint8_t *codes = blob + lay.gu_codes;
     const uint16_t *scales = reinterpret_cast<const uint16_t *>(blob + lay.gu_scales);
     auto stage = [&](int g, int slot) {
@@ -376,89 +387,100 @@ void fused(const Call &c, const std::vector<Expert> &ex, int card, const Form &f
           std::memcpy(&slm[slot * kSlotT + RT * 128 + r * 4], &c.xs[static_cast<size_t>(rr) * kG + g], 4);
         }
     };
-    std::vector<std::vector<float>> ag(kTI, std::vector<float>(R * 16, 0.f)), au = ag;
+    std::vector<std::vector<float>> ag(kTI, std::vector<float>(static_cast<size_t>(NC) * R * 16, 0.f)), au = ag;  // [j][c][row][16]
     for (int gi = 0; gi < KG; ++gi) stage(gi, gi);
     for (int g = 0; g < kG; ++g) {
       if (g % KG == 0 && g + KG < kG)
         for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
       const int base = (((g / KG) & 1) * KG + g % KG) * kSlotT;
-      for (int j = 0; j < kTI; ++j) {
-        const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * kTI + j) * k::kW4BlockBytes, *bu = codes + (static_cast<size_t>(g) * 2 * kTI + kTI + j) * k::kW4BlockBytes;
-        float sg[16], su[16], sa[64];
-        for (int q = 0; q < 16; ++q) sg[q] = h2f(scales[static_cast<size_t>(g) * 2 * kIL + j * 16 + q]), su[q] = h2f(scales[static_cast<size_t>(g) * 2 * kIL + (kTI + j) * 16 + q]);
-        std::memcpy(sa, &slm[base + RT * 128], R * 4);
-        for (int rb = 0; rb < NRB; ++rb) {
-          const uint8_t *at = &slm[base + rb * 1024];
-          int32_t pg[128] = {}, pu[128] = {};
-          for (int jc = 0; jc < 4; ++jc) {
-            dpas(pg, bg + jc * kPB, at + jc * 256);
-            dpas(pu, bu + jc * kPB, at + jc * 256);
-          }
-          for (int rl = 0; rl < 8; ++rl) {
-            const int r = rb * 8 + rl;
-            for (int q = 0; q < 16; ++q) {
-              ag[j][r * 16 + q] += static_cast<float>(pg[rl * 16 + q]) * (sg[q] * sa[r]);
-              au[j][r * 16 + q] += static_cast<float>(pu[rl * 16 + q]) * (su[q] * sa[r]);
+      float sa[64];
+      std::memcpy(sa, &slm[base + RT * 128], R * 4);
+      for (int j = 0; j < kTI; ++j)
+        for (int cc = 0; cc < NC; ++cc) {
+          const int t = j + cc * kTI;
+          const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * NT + t) * k::kW4BlockBytes, *bu = codes + (static_cast<size_t>(g) * 2 * NT + NT + t) * k::kW4BlockBytes;
+          float sg[16], su[16];
+          for (int q = 0; q < 16; ++q) sg[q] = h2f(scales[static_cast<size_t>(g) * 2 * I + t * 16 + q]), su[q] = h2f(scales[static_cast<size_t>(g) * 2 * I + I + t * 16 + q]);
+          for (int rb = 0; rb < NRB; ++rb) {
+            const uint8_t *at = &slm[base + rb * 1024];
+            int32_t pg[128] = {}, pu[128] = {};
+            for (int jc = 0; jc < 4; ++jc) {
+              dpas(pg, bg + jc * kPB, at + jc * 256);
+              dpas(pu, bu + jc * kPB, at + jc * 256);
+            }
+            for (int rl = 0; rl < 8; ++rl) {
+              const int r = rb * 8 + rl;
+              for (int q = 0; q < 16; ++q) {
+                ag[j][(static_cast<size_t>(cc) * R + r) * 16 + q] += static_cast<float>(pg[rl * 16 + q]) * (sg[q] * sa[r]);
+                au[j][(static_cast<size_t>(cc) * R + r) * 16 + q] += static_cast<float>(pu[rl * 16 + q]) * (su[q] * sa[r]);
+              }
             }
           }
         }
-      }
     }
-    // epilogue: bf16 h, the rows' 16-column amax per thread to SLM (over the staging region: the loop ended on a barrier)
+    // epilogue: bf16 h, the rows' 16-column amax per tile T = c x 16 + j to SLM (over the staging region)
     for (int j = 0; j < kTI; ++j)
-      for (int r = 0; r < R; ++r) {
-        float am = 0;
-        for (int q = 0; q < 16; ++q) {
-          const float gb = bfv(ag[j][r * 16 + q]), ub = bfv(au[j][r * 16 + q]);
-          ag[j][r * 16 + q] = bfv(gb * sigm(gb) * ub);
-          am = std::max(am, std::fabs(ag[j][r * 16 + q]));
-        }
-        std::memcpy(&slm[(j * R + r) * 4], &am, 4);
-      }
-    for (int j = 0; j < kTI; ++j) {
-      const int seg = (k0 + j * 16) / 128 - k0 / 128;
-      const bool first = j == 0 || (k0 + (j - 1) * 16) / 128 - k0 / 128 != seg;
-      for (int r = 0; r < R; ++r) {
-        float sm = 0;
-        for (int t = 0; t < kTI; ++t)
-          if ((k0 + t * 16) / 128 - k0 / 128 == seg) {
-            float v;
-            std::memcpy(&v, &slm[(t * R + r) * 4], 4);
-            sm = std::max(sm, v);
+      for (int cc = 0; cc < NC; ++cc)
+        for (int r = 0; r < R; ++r) {
+          float am = 0;
+          for (int q = 0; q < 16; ++q) {
+            float &v = ag[j][(static_cast<size_t>(cc) * R + r) * 16 + q];
+            const float gb = bfv(v), ub = bfv(au[j][(static_cast<size_t>(cc) * R + r) * 16 + q]);
+            v = bfv(gb * sigm(gb) * ub);
+            am = std::max(am, std::fabs(v));
           }
-        const float inv = sm > 0 ? 127.f / sm : 0.f, sv = sm > 0 ? sm / 127.f : 0.f;
-        for (int q = 0; q < 16; ++q) {
-          const int8_t qv = static_cast<int8_t>(std::max(std::min(rnde(ag[j][r * 16 + q] * inv), 127.f), -127.f));
-          slm[kHOff + (((r / 8) * kNP + j / 2) * 8 + r % 8) * 32 + (j % 2) * 16 + q] = static_cast<uint8_t>(qv);
-          if (r < n) o.hq[static_cast<size_t>(p0 + r) * kIL + j * 16 + q] = qv, o.h[static_cast<size_t>(p0 + r) * kIL + j * 16 + q] = bf16_bits(ag[j][r * 16 + q]);
+          std::memcpy(&slm[((cc * kTI + j) * R + r) * 4], &am, 4);
         }
-        if (first) {
-          std::memcpy(&slm[kSOff + (seg * RT + r) * 4], &sv, 4);
-          if (r < n) o.hs[static_cast<size_t>(p0 + r) * kNS + seg] = sv;
+    std::vector<uint8_t> amax_copy(slm.begin(), slm.begin() + NT * R * 4);  // the kernel's barrier: reads before writes
+    for (int j = 0; j < kTI; ++j)
+      for (int cc = 0; cc < NC; ++cc) {
+        const int T = j + cc * kTI;
+        const int seg = (k0 + T * 16) / 128 - k0 / 128;
+        const bool first = T == 0 || (k0 + (T - 1) * 16) / 128 - k0 / 128 != seg;
+        for (int r = 0; r < R; ++r) {
+          float sm = 0;
+          for (int t = 0; t < NT; ++t)
+            if ((k0 + t * 16) / 128 - k0 / 128 == seg) {
+              float v;
+              std::memcpy(&v, &amax_copy[(t * R + r) * 4], 4);
+              sm = std::max(sm, v);
+            }
+          const float inv = sm > 0 ? 127.f / sm : 0.f, sv = sm > 0 ? sm / 127.f : 0.f;
+          for (int q = 0; q < 16; ++q) {
+            const float hv = ag[j][(static_cast<size_t>(cc) * R + r) * 16 + q];
+            const int8_t qv = static_cast<int8_t>(std::max(std::min(rnde(hv * inv), 127.f), -127.f));
+            slm[kHOff + (((r / 8) * NP + T / 2) * 8 + r % 8) * 32 + (T % 2) * 16 + q] = static_cast<uint8_t>(qv);
+            if (r < n) o.hq[static_cast<size_t>(p0 + r) * il + T * 16 + q] = qv, o.h[static_cast<size_t>(p0 + r) * il + T * 16 + q] = bf16_bits(hv);
+          }
+          if (first) {
+            std::memcpy(&slm[kSOff + (seg * RT + r) * 4], &sv, 4);
+            if (r < n) o.hs[static_cast<size_t>(p0 + r) * NS + seg] = sv;
+          }
         }
       }
-    }
-    // the amax reads finish before the h writes: the kernel's barrier; the SLM regions do not overlap (checked below)
     // down: thread j over output tile groups of NCT tiles
     const uint8_t *dcodes = blob + lay.dn_codes;
     const uint16_t *dscales = reinterpret_cast<const uint16_t *>(blob + lay.dn_scales);
     for (int j = 0; j < kTI; ++j)
       for (int pt = j; pt < kTiles / f.NCT; pt += kTI) {
         const int t0 = pt * f.NCT;
-        float sa[kNS * 64];
-        for (int sg = 0; sg < kNS; ++sg) std::memcpy(&sa[sg * R], &slm[kSOff + sg * RT * 4], R * 4);
+        float sa[4 * 64];
+        for (int sg = 0; sg < NS; ++sg) std::memcpy(&sa[sg * R], &slm[kSOff + sg * RT * 4], R * 4);
         std::vector<float> acc(static_cast<size_t>(f.NCT) * R * 16, 0.f);
-        for (int sg = 0; sg < kNS; ++sg) {
-          const int g0 = sg == 0 ? 0 : kP1 + (sg - 1) * 4, g1 = sg == 0 ? kP1 : std::min(kNP, kP1 + sg * 4);
+        for (int sg = 0; sg < NS; ++sg) {
+          const int g0 = sg * 4;
           for (int cc = 0; cc < f.NCT; ++cc) {
-            uint8_t b[kNP][256];
-            for (int g = g0; g < g1; ++g) to_s4(dcodes + static_cast<size_t>(g / kSUB) * kPStride + static_cast<size_t>(t0 + cc) * kTStride + static_cast<size_t>(g % kSUB) * kPB, b[g]);
+            uint8_t b[4][256];
+            for (int gi = 0; gi < 4; ++gi) {
+              const int g = g0 + gi;
+              to_s4(dcodes + static_cast<size_t>(g / f.SUB) * pstride + static_cast<size_t>(t0 + cc) * tstride + static_cast<size_t>(g % f.SUB) * kPB, b[gi]);
+            }
             float sc[16];
             for (int q = 0; q < 16; ++q) sc[q] = h2f(dscales[static_cast<size_t>(sg) * kH + (t0 + cc) * 16 + q]);
             for (int rb = 0; rb < NRB; ++rb) {
-              const uint8_t *at = &slm[kHOff + (rb * kNP + g0) * 256];
+              const uint8_t *at = &slm[kHOff + (rb * NP + g0) * 256];
               int32_t s[128] = {};
-              for (int g = g0; g < g1; ++g) dpas(s, b[g], at + (g - g0) * 256);
+              for (int gi = 0; gi < 4; ++gi) dpas(s, b[gi], at + gi * 256);
               for (int rl = 0; rl < 8; ++rl) {
                 const int r = rb * 8 + rl;
                 const float ra = sa[sg * R + r];
@@ -475,11 +497,10 @@ void fused(const Call &c, const std::vector<Expert> &ex, int card, const Form &f
           for (int r = 0; r < n; ++r)
             for (int q = 0; q < 16; ++q) o.y[static_cast<size_t>(p0 + r) * kH + (t0 + cc) * 16 + q] = bf16_bits(acc[(static_cast<size_t>(cc) * R + r) * 16 + q]);
       }
-    (void)kSlm;
   }
 }
 
-// ---- the card's expert sum (combine's order: ascending expert, acc = y w + acc) ----
+// ---- the card's expert sum (combine's order: ascending expert, acc = y w + acc; slot -1 = another card's) ----
 std::vector<float> card_sum(const Call &c, const Out &o) {
   std::vector<float> part(static_cast<size_t>(c.m) * kH, 0.f);
   for (int r = 0; r < c.m; ++r) {
@@ -488,11 +509,83 @@ std::vector<float> card_sum(const Call &c, const Out &o) {
     std::sort(js.begin(), js.end());
     for (int n = 0; n < kH; ++n) {
       float acc = 0;
-      for (auto [e, j] : js) acc = std::fma(bf16_val(o.y[static_cast<size_t>(c.slot[static_cast<size_t>(r) * kK + j]) * kH + n]), c.topw[static_cast<size_t>(r) * kK + j], acc);
+      for (auto [e, j] : js) {
+        const int p = c.slot[static_cast<size_t>(r) * kK + j];
+        if (p < 0) continue;
+        acc = std::fma(bf16_val(o.y[static_cast<size_t>(p) * kH + n]), c.topw[static_cast<size_t>(r) * kK + j], acc);
+      }
       part[static_cast<size_t>(r) * kH + n] = acc;
     }
   }
   return part;
+}
+
+// ---- EP2: the placement and group()'s per-card list ----
+// place[e]: 0 / 1 = the card holding expert e, 2 = both. group_ep mirrors group(): the static loads, the replicated
+// experts by rows descending (ties by id) onto the lighter card (ties: card 0), then the list of the card's experts only.
+std::vector<int> ep_mine(const std::vector<int> &cnt, const std::vector<int8_t> &place, int card) {
+  long l[2] = {0, 0};
+  std::vector<int> rep, mine(kE, 0);
+  for (int e = 0; e < kE; ++e) {
+    if (place[e] < 2) l[place[e]] += cnt[e], mine[e] = place[e] == card;
+    else rep.push_back(e);
+  }
+  std::vector<int> ord(rep.size());
+  for (size_t i = 0; i < rep.size(); ++i) {  // the device's rank: rows descending, ties by id
+    int rank = 0;
+    for (int x : rep) rank += cnt[x] > cnt[rep[i]] || (cnt[x] == cnt[rep[i]] && x < rep[i]);
+    ord[rank] = rep[i];
+  }
+  for (int e : ord) {
+    const int to = l[0] <= l[1] ? 0 : 1;
+    l[to] += cnt[e];
+    mine[e] = to == card;
+  }
+  return mine;
+}
+void group_ep(Call &c, const std::vector<int8_t> &place, int card, Rng &g) {
+  std::vector<int> all(kE, 0);
+  for (int id : c.ids) ++all[id];
+  const std::vector<int> mine = ep_mine(all, place, card);
+  c.cnt.assign(kE, 0);
+  for (int e = 0; e < kE; ++e) c.cnt[e] = mine[e] ? all[e] : 0;
+  c.off.assign(kE, 0);
+  for (int e = 1; e < kE; ++e) c.off[e] = c.off[e - 1] + c.cnt[e - 1];
+  std::vector<int> cur(kE, 0);
+  c.row.assign(c.ids.size(), 0);
+  c.slot.assign(c.ids.size(), -1);
+  std::vector<int> order(c.ids.size());
+  std::iota(order.begin(), order.end(), 0);
+  for (size_t i = order.size() - 1; i > 0; --i) std::swap(order[i], order[g.next() % (i + 1)]);
+  for (int a : order) {
+    const int e = c.ids[a];
+    if (!mine[e]) continue;
+    const int p = c.off[e] + cur[e]++;
+    c.row[p] = a / kK;
+    c.slot[a] = p;
+  }
+}
+// Static greedy from calibration counts (the placement tool's rule, moe_ep2_emu --place-out): the R hottest experts
+// replicated (2), the rest by rows descending onto the lighter card while it has room for half of them.
+std::vector<int8_t> place_greedy(const std::vector<long> &calib, int R) {
+  std::vector<int> ord(kE);
+  std::iota(ord.begin(), ord.end(), 0);
+  std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return calib[a] > calib[b]; });
+  std::vector<int8_t> place(kE, 0);
+  long l[2] = {0, 0};
+  int n[2] = {0, 0};
+  const int cap = (kE - R) / 2;
+  for (int i = 0; i < kE; ++i) {
+    const int e = ord[i];
+    if (i < R) {
+      place[e] = 2;
+      continue;
+    }
+    const int to = n[1] >= cap ? 0 : n[0] >= cap ? 1 : l[0] <= l[1] ? 0 : 1;
+    place[e] = static_cast<int8_t>(to);
+    l[to] += calib[e], ++n[to];
+  }
+  return place;
 }
 
 // ---- the schedule at a 4,096-row chunk (estimates from a model, labelled) ----
@@ -578,12 +671,14 @@ int main(int argc, char **argv) {
   schedule(seed);
   if (sched_only) return 0;
   // SLM layouts of the forms (the kernel's constants): the regions must not overlap and must fit 64 KB
-  const Form forms[] = {{32, 2, 2, "32 rows x (16 gate + 16 up) / 2 down tiles, KG 2"},
-                        {64, 1, 1, "64 rows x (16 + 16) / 1 down tile, KG 1"},
-                        {64, 2, 1, "64 rows x (16 + 16) / 2 down tiles, KG 1"}};
+  const Form forms[] = {{32, 2, 2, 16, 2, "32 rows x (16 gate + 16 up) / 2 down tiles, KG 2"},
+                        {64, 1, 1, 16, 2, "64 rows x (16 + 16) / 1 down tile, KG 1"},
+                        {64, 2, 1, 16, 2, "64 rows x (16 + 16) / 2 down tiles, KG 1"}};
+  const Form ep_form{32, 2, 2, 32, 4, "EP2 32 rows x (32 gate + 32 up) / 2 down tiles, KG 2, full layout"};
   int fails = 0;
-  for (const Form &f : forms) {
-    const int kSlotT = f.RT * 128 + f.RT * 4, hoff = 2 * f.KG * kSlotT, soff = hoff + f.RT * kNP * 32, end = soff + kNS * f.RT * 4, amax = kTI * f.RT * 4;
+  for (const Form &f : {forms[0], forms[1], forms[2], ep_form}) {
+    const int np = f.NT / 2, ns = f.NT / 8;
+    const int kSlotT = f.RT * 128 + f.RT * 4, hoff = 2 * f.KG * kSlotT, soff = hoff + f.RT * np * 32, end = soff + ns * f.RT * 4, amax = f.NT * f.RT * 4;
     const bool ok = amax <= hoff && end <= 65536;
     std::printf("form %s: SLM staging [0, %d), amax [0, %d) after the loop, h [%d, %d), h scales [%d, %d): %s\n", f.name, hoff, amax, hoff, soff, soff, end,
                 ok ? "ok" : "OVERLAP / TOO BIG");
@@ -613,6 +708,7 @@ int main(int argc, char **argv) {
       X.blob[card].assign(tstride, 0);
       split_tp(fl, card, full.data(), tl, X.blob[card].data());
     }
+    X.full = std::move(full);
   }
   // the call: Zipf routing over `rows` rows, x N(0, 1) with a few outliers, weights softmax-like
   Call c;
@@ -634,23 +730,29 @@ int main(int argc, char **argv) {
     std::sort(sc.rbegin(), sc.rend());
     std::printf("call: %d rows, rows per expert max %d, median %d, min %d (Zipf S %g A %g), in-expert list order shuffled\n", rows, sc[0], sc[kE / 2], sc[kE - 1], zs, za);
   }
+  std::vector<float> tp_sum(static_cast<size_t>(rows) * kH, 0.f);  // p0 + p1 under TP2 (the split sum's order)
+  std::vector<double> ref8(tp_sum.size(), 0.0), ref16(tp_sum.size(), 0.0);  // float64 over both cards
   for (int card = 0; card < kCards; ++card) {
     Out ref;
     std::vector<double> r8, r16;
-    plain(c, ex, card, ref, r8, r16);
+    plain(c, ex, card * kIL, kIL, ref, r8, r16);
+    for (size_t i = 0; i < r8.size(); ++i) ref8[i] += r8[i], ref16[i] += r16[i];
     auto rel = [&](const std::vector<float> &a, const std::vector<double> &b) {
       double se = 0, sr = 0;
       for (size_t i = 0; i < a.size(); ++i) se += (a[i] - b[i]) * (a[i] - b[i]), sr += b[i] * b[i];
       return std::sqrt(se / std::max(sr, 1e-300));
     };
     const std::vector<float> pref = card_sum(c, ref);
+    for (size_t i = 0; i < pref.size(); ++i) tp_sum[i] = card == 0 ? pref[i] : tp_sum[i] + pref[i];
     std::printf("card %d plain loop (blk8's order): expert sum vs float64 W4A8 rel rms %.3e, vs float64 W4A16 rel rms %.3e (W4A8's own error)\n", card,
                 rel(pref, r8), rel(pref, r16));
     fails += rel(pref, r8) > 1e-2;  // y is bf16 per expert in both forms: the W4A8 float64 sum has no bf16 y, so ~3e-3
     for (const Form &f : forms) {
       const std::vector<Tile> tl_f = tiles_of(c.cnt, c.off, f.RT, true);
       Out o;
-      fused(c, ex, card, f, tl_f, tl, o);
+      std::vector<const uint8_t *> bl(kE);
+      for (int e = 0; e < kE; ++e) bl[e] = ex[e].blob[card].data();
+      fused(c, bl, card * kIL, f, tl_f, tl, o);
       size_t dy = 0, dq = 0, ds = 0, dh = 0;
       for (size_t i = 0; i < o.y.size(); ++i) dy += o.y[i] != ref.y[i];
       for (size_t i = 0; i < o.hq.size(); ++i) dq += o.hq[i] != ref.hq[i];
@@ -661,6 +763,61 @@ int main(int argc, char **argv) {
                   dh, dq, ds, ok ? "ok" : "FAIL");
       fails += !ok;
     }
+  }
+  // ---- EP2: whole experts per card from the full blobs, the placement, the two partials ----
+  auto rel = [&](const std::vector<float> &a, const std::vector<double> &b) {
+    double se = 0, sr = 0;
+    for (size_t i = 0; i < a.size(); ++i) se += (a[i] - b[i]) * (a[i] - b[i]), sr += b[i] * b[i];
+    return std::sqrt(se / std::max(sr, 1e-300));
+  };
+  std::printf("TP2 p0 + p1 vs float64 W4A8 rel rms %.3e, vs float64 W4A16 %.3e\n", rel(tp_sum, ref8), rel(tp_sum, ref16));
+  std::vector<long> calib(kE, 0);
+  for (int id : c.ids) ++calib[id];
+  std::vector<int8_t> by_id(kE);
+  for (int e = 0; e < kE; ++e) by_id[e] = static_cast<int8_t>(e / (kE / 2));
+  struct Pl {
+    const char *name;
+    std::vector<int8_t> place;
+  };
+  const Pl places[] = {{"static by id", by_id}, {"static greedy + the 16 hottest on both", place_greedy(calib, 16)}};
+  std::vector<const uint8_t *> fb(kE);
+  for (int e = 0; e < kE; ++e) fb[e] = ex[e].full.data();
+  for (const Pl &pl : places) {
+    std::vector<float> ep_sum(tp_sum.size(), 0.f);
+    std::vector<int> owners(c.ids.size(), 0);
+    long rows_on[2] = {0, 0};
+    for (int card = 0; card < kCards; ++card) {
+      Call cc = c;
+      Rng gg(seed + 31 + card);
+      group_ep(cc, pl.place, card, gg);
+      for (size_t a = 0; a < cc.slot.size(); ++a) owners[a] += cc.slot[a] >= 0, rows_on[card] += cc.slot[a] >= 0;
+      Out ref;
+      std::vector<double> r8, r16;
+      plain(cc, ex, 0, kI, ref, r8, r16);
+      const std::vector<Tile> tl_f = tiles_of(cc.cnt, cc.off, ep_form.RT, false);
+      Out o;
+      fused(cc, fb, 0, ep_form, tl_f, fl, o);
+      size_t dy = 0, dq = 0, ds = 0, dh = 0;
+      for (size_t i = 0; i < o.y.size(); ++i) dy += o.y[i] != ref.y[i];
+      for (size_t i = 0; i < o.hq.size(); ++i) dq += o.hq[i] != ref.hq[i];
+      for (size_t i = 0; i < o.hs.size(); ++i) ds += u_of(o.hs[i]) != u_of(ref.hs[i]);
+      for (size_t i = 0; i < o.h.size(); ++i) dh += o.h[i] != ref.h[i];
+      const bool ok = dy == 0 && dq == 0 && ds == 0 && dh == 0;
+      std::printf("  EP2 %s, card %d: %s, %zu tiles by expert: y %zu / %zu, h %zu, hq %zu, hs %zu bits differ from the plain loop: %s\n", pl.name, card, ep_form.name,
+                  tl_f.size(), dy, o.y.size(), dh, dq, ds, ok ? "ok" : "FAIL");
+      fails += !ok;
+      const std::vector<float> part = card_sum(cc, o);
+      for (size_t i = 0; i < part.size(); ++i) ep_sum[i] = card == 0 ? part[i] : ep_sum[i] + part[i];
+    }
+    const bool once = std::all_of(owners.begin(), owners.end(), [](int v) { return v == 1; });
+    std::printf("  EP2 %s: every assignment on exactly one card: %s; assignments per card %ld / %ld (max / mean %.3f)\n", pl.name, once ? "ok" : "FAIL", rows_on[0],
+                rows_on[1], 2.0 * std::max(rows_on[0], rows_on[1]) / std::max(1L, rows_on[0] + rows_on[1]));
+    fails += !once;
+    double d_tp = 0, r_tp = 0;
+    for (size_t i = 0; i < ep_sum.size(); ++i) d_tp += (ep_sum[i] - tp_sum[i]) * (ep_sum[i] - tp_sum[i]), r_tp += static_cast<double>(tp_sum[i]) * tp_sum[i];
+    const double e8 = rel(ep_sum, ref8), e16 = rel(ep_sum, ref16);
+    std::printf("  EP2 %s: p0 + p1 vs float64 W4A8 rel rms %.3e, vs float64 W4A16 %.3e, vs TP2's p0 + p1 %.3e\n", pl.name, e8, e16, std::sqrt(d_tp / std::max(r_tp, 1e-300)));
+    fails += e8 > 1e-2;
   }
   std::printf("%s\n", fails ? "FAIL" : "ok");
   return fails ? 1 : 0;

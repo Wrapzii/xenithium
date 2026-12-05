@@ -88,6 +88,15 @@ struct MoeRowsScratch {
   int32_t *stage_list = nullptr;
   int stage_cap = 0, stage_min_segs = 2, stage_min_rows = 64;
   size_t stage_stride = 0;
+  // EP2 prefill (MoeShape:tp off, W4A8, split mode, two cards): the layer's expert placement [experts]: 0 / 1 = the card
+  // that holds the expert, 2 = both cards (a replicated hot expert). group() gives each replicated expert to one card per
+  // call, most rows first onto the card with fewer assigned rows (ties: card 0), from the rows per expert - the same on
+  // both cards, so both decide alike. With it MoeWeights:blobs is an [experts] table (this card's copies; the others
+  // unread), group() lists this card's assignments only (the others' slot is -1, which the combine and the split sum
+  // skip) and the fused W4A8 kernel runs whole 512-column experts in the full layout (kMoeFusedEp). A row's partial then
+  // sums the card's experts only; the two partials meet in the split sum as under TP. A placement of 0 / 1 only keeps a
+  // row's bits independent of the call; a replicated expert's card depends on the call's rows.
+  const int8_t *ep_place = nullptr;
 };
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries
@@ -183,6 +192,11 @@ sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, 
 // layer at a 4,096-row chunk in tools/xrv/moe_combine_emu.cpp's L2 model). moe_rows_fused_form: 0 (off), 1, 2 or 3;
 // both read their variable on every call.
 bool moe_rows_fused8_shape(const MoeShape &s);
+// EP2 (MoeRowsScratch:ep_place): the fused kernel over whole 512-column experts in the full layout (moe_rows_fused8's
+// form kMoeFusedEp: 32-row tiles, each thread two gate and two up tiles, four 128-k h segments, the down's 32-k pieces in
+// the full layout's 1 KB blocks).
+inline constexpr int kMoeFusedEp = 4;
+bool moe_rows_fused8_ep_shape(const MoeShape &s);
 int moe_rows_fused_form();
 bool moe_rows_fused_lpt();
 int moe_rows_fused_rows(int form);

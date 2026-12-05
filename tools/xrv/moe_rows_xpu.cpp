@@ -22,8 +22,16 @@
 // (moe_rows_t8.cpp, XEN_MOE_PF_FUSED) in each form (64l: 64 with XEN_MOE_PF_LPT=1, tiles longest first): timed the same way (one launch: gate_up + down on one line), and its
 // expert sum must equal the block pair's bit for bit on every row.
 //
-// xenithium-xrv-moe-rows [--rows 4096] [--path w4a16|a8|both] [--blocks 1|0] [--fused LIST] [--zipf S A | --uniform] [--seed N]
-//                        [--warmup N] [--repeat N] [--check-rows N] [--device N]
+// --ep LIST (needs the block lists; e.g. id,greedy,hot16; default none): EP2 for prefill (MoeRowsScratch:ep_place), whole
+// 512-column experts from their full blobs on the fused kernel (kMoeFusedEp), both cards' calls on this device in turn.
+// Placements: id (experts 0-127 on card 0), greedy (static, by rows per expert of a calibration chunk: a second draw of
+// rows with the same popularity), hot16 (greedy + the 16 hottest on both cards, given to a card per call by group()).
+// Per placement: each card's launch times, the assignments per card (each on exactly one card: checked), p0 + p1 against
+// a float64 reference of whole experts (bf16 g, u, h and y over 512 columns; W4A8 reported, no bound) and against TP2's
+// fused p0 + p1 (form 32, both cards run here too), and the chunk's time max(card 0, card 1) against TP2's.
+//
+// xenithium-xrv-moe-rows [--rows 4096] [--path w4a16|a8|both] [--blocks 1|0] [--fused LIST] [--ep LIST] [--zipf S A | --uniform]
+//                        [--seed N] [--warmup N] [--repeat N] [--check-rows N] [--device N]
 // xenithium-xrv-moe-rows --route [--seed N] [--device N]      the decode route launch, 8 rows with ties, vs the host
 #include <algorithm>
 #include <chrono>
@@ -119,7 +127,7 @@ double ev_ms(const sycl::event &e) {
 
 struct Args {
   int rows = 4096, blocks = 1, warmup = 2, repeat = 10, check = 32, device = 0;
-  std::string path = "both", fused = "32,64,64w,64l";
+  std::string path = "both", fused = "32,64,64w,64l", ep = "none";
   double zs = 1.0, za = 20;
   bool uniform = false, route = false;
   uint64_t seed = 7;
@@ -193,6 +201,208 @@ int run_route(sycl::queue &q, const Args &a) {
   return bad ? 1 : 0;
 }
 
+// ---- EP2 (--ep) ----
+std::vector<int8_t> place_greedy(const std::vector<long> &calib, int R) {  // moe_fused_emu's / moe_ep2_emu --place-out's rule
+  std::vector<int> ord(kE);
+  std::iota(ord.begin(), ord.end(), 0);
+  std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return calib[x] > calib[y]; });
+  std::vector<int8_t> place(kE, 0);
+  long l[2] = {0, 0};
+  int n[2] = {0, 0};
+  const int cap = (kE - R) / 2;
+  for (int i = 0; i < kE; ++i) {
+    const int e = ord[i];
+    if (i < R) {
+      place[e] = 2;
+      continue;
+    }
+    const int to = n[1] >= cap ? 0 : n[0] >= cap ? 1 : l[0] <= l[1] ? 0 : 1;
+    place[e] = static_cast<int8_t>(to);
+    l[to] += calib[e], ++n[to];
+  }
+  return place;
+}
+int run_ep(sycl::queue &q, const Args &a, int M, const std::vector<double> &lw, const std::vector<uint16_t> &xb, const bf *x, bf *out, const k::MoeWeights &w,
+           k::MoeRowsScratch rs, const k::MoeRowsWire &wire, const k::MoeBlobLayout &flay, size_t fstride, const k::MoeBlobLayout &tlay, size_t tstride,
+           const uint8_t *tp0) {
+  auto dev = [&](size_t bytes) {
+    void *p = sycl::malloc_device(std::max<size_t>(bytes, 64), q);
+    if (!p) fail("device allocation of " + std::to_string(bytes) + " bytes");
+    return p;
+  };
+  // the full blobs (EP2) and card 1's TP cut (TP2's other card, for p0 + p1)
+  uint8_t *full = static_cast<uint8_t *>(dev(fstride * kE)), *tp1 = static_cast<uint8_t *>(dev(tstride * kE));
+  {
+    std::vector<uint8_t> cut(tstride);
+    for (int e = 0; e < kE; ++e) {
+      const std::vector<uint8_t> fb = full_blob(expert(a.seed, e), flay, fstride);
+      q.memcpy(full + static_cast<size_t>(e) * fstride, fb.data(), fstride).wait();
+      std::fill(cut.begin(), cut.end(), 0);
+      k::moe_split_tp(flay, kH, kI, kCards, 1, fb.data(), tlay, cut.data());
+      q.memcpy(tp1 + static_cast<size_t>(e) * tstride, cut.data(), tstride).wait();
+    }
+  }
+  const uint8_t **dtab = static_cast<const uint8_t **>(dev(kE * sizeof(void *)));
+  int8_t *dplace = static_cast<int8_t *>(dev(kE));
+  auto set_tab = [&](const std::vector<const uint8_t *> &t) { q.memcpy(dtab, t.data(), kE * sizeof(void *)).wait(); };
+  // one card's call, timed: median ms of (fused, total); its part and slots
+  struct Run {
+    double fused = 0, total = 0, group = 0, combine = 0;
+    std::vector<float> part;
+    std::vector<int32_t> slot;
+  };
+  auto run = [&](const k::MoeShape &sh, const k::MoeWeights &wc, const k::MoeRowsScratch &sc) {
+    std::vector<double> tf, tt, tg, tc;
+    for (int it = 0; it < a.warmup + a.repeat; ++it) {
+      const k::MoeEvents e = k::moe_rows(q, sh, M, x, wc, sc, &wire, 0, out, true);
+      q.wait_and_throw();
+      if (it < a.warmup) continue;
+      tf.push_back(ev_ms(e.gate_up)), tg.push_back(ev_ms(e.route)), tc.push_back(ev_ms(e.combine));
+      try {
+        tt.push_back((e.combine.get_profiling_info<sycl::info::event_profiling::command_end>() - e.router.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-6);
+      } catch (...) {
+      }
+    }
+    Run r;
+    r.fused = pct(tf, 0.5), r.total = pct(tt, 0.5), r.group = pct(tg, 0.5), r.combine = pct(tc, 0.5);
+    r.part.resize(static_cast<size_t>(M) * kH);
+    r.slot.resize(static_cast<size_t>(M) * kK);
+    q.memcpy(r.part.data(), sc.part, r.part.size() * 4).wait();
+    q.memcpy(r.slot.data(), sc.slot, r.slot.size() * 4).wait();
+    return r;
+  };
+  // TP2 on both cards (fused form 32), the baseline
+  if (setenv("XEN_MOE_PF_FUSED", "32", 1) || setenv("XEN_MOE_PF_LPT", "0", 1)) fail("setenv");
+  Run tp[2];
+  for (int c = 0; c < kCards; ++c) {
+    k::MoeShape sh{kH, kI, kE, kK, kSI, kCards, c};
+    sh.tp = true;
+    std::vector<const uint8_t *> t(kE);
+    for (int e = 0; e < kE; ++e) t[e] = (c == 0 ? tp0 : tp1) + static_cast<size_t>(e) * tstride;
+    set_tab(t);
+    k::MoeWeights wc = w;
+    wc.blobs = dtab;
+    wc.blob = tlay;
+    tp[c] = run(sh, wc, rs);
+  }
+  std::vector<float> tp_sum(tp[0].part.size());
+  for (size_t i = 0; i < tp_sum.size(); ++i) tp_sum[i] = tp[0].part[i] + tp[1].part[i];
+  const double tp_ms = std::max(tp[0].total, tp[1].total);
+  std::printf("== EP2 for prefill (--ep): TP2 baseline (fused form 32): card 0 fused %.3f ms, total %.3f ms; card 1 fused %.3f, total %.3f; chunk %.3f ms\n", tp[0].fused,
+              tp[0].total, tp[1].fused, tp[1].total, tp_ms);
+  // the routing (as the device made it) and a calibration chunk of the same popularity
+  std::vector<int32_t> ids(static_cast<size_t>(M) * kK);
+  std::vector<float> topw(ids.size());
+  q.memcpy(ids.data(), rs.ids, ids.size() * 4).wait();
+  q.memcpy(topw.data(), rs.topw, topw.size() * 4).wait();
+  std::vector<long> calib(kE, 0);
+  {
+    Rng gc(a.seed + 4242);
+    std::vector<std::pair<double, int>> key(kE);
+    for (int r = 0; r < M; ++r) {
+      for (int e = 0; e < kE; ++e) key[e] = {lw[e] - std::log(-std::log(gc.uni())), e};
+      std::partial_sort(key.begin(), key.begin() + kK, key.end(), std::greater<>());
+      for (int j = 0; j < kK; ++j) ++calib[key[j].second];
+    }
+  }
+  int fails = 0;
+  std::map<int, Gptq> cache;
+  auto ex = [&](int e) -> const Gptq & {
+    auto it = cache.find(e);
+    if (it == cache.end()) it = cache.emplace(e, expert(a.seed, e)).first;
+    return it->second;
+  };
+  // the float64 reference of whole experts on sampled rows (the device's routing: ids and weights)
+  std::vector<int> rows_chk;
+  for (int ci = 0; ci < a.check; ++ci) rows_chk.push_back(static_cast<int>((static_cast<long long>(ci) * (M - 1)) / std::max(1, a.check - 1)));
+  std::vector<std::vector<double>> ref(rows_chk.size(), std::vector<double>(kH, 0.0));
+  for (size_t ri = 0; ri < rows_chk.size(); ++ri) {
+    const int r = rows_chk[ri];
+    const uint16_t *xr = &xb[static_cast<size_t>(r) * kH];
+    for (int j = 0; j < kK; ++j) {
+      const int e = ids[static_cast<size_t>(r) * kK + j];
+      const double wt = topw[static_cast<size_t>(r) * kK + j];
+      const Gptq &G = ex(e);
+      std::vector<double> h(kI);
+      for (int i = 0; i < kI; ++i) {
+        double gg = 0, uu = 0;
+        for (int c = 0; c < kH; ++c) {
+          const double xv = bf16_val(xr[c]);
+          gg += xv * deq(G.qg, G.sg, kI, c, i);
+          uu += xv * deq(G.qu, G.su, kI, c, i);
+        }
+        const double gb = bfr(gg), ub = bfr(uu);
+        h[i] = bfr(gb / (1.0 + std::exp(-gb)) * ub);
+      }
+      for (int n = 0; n < kH; ++n) {
+        double y = 0;
+        for (int i = 0; i < kI; ++i) y += h[i] * deq(G.qd, G.sd, kH, i, n);
+        ref[ri][n] += wt * bfr(y);
+      }
+    }
+  }
+  auto rel_ref = [&](const std::vector<float> &sum) {
+    double se = 0, sr = 0;
+    for (size_t ri = 0; ri < rows_chk.size(); ++ri)
+      for (int n = 0; n < kH; ++n) {
+        const double d = sum[static_cast<size_t>(rows_chk[ri]) * kH + n] - ref[ri][n];
+        se += d * d, sr += ref[ri][n] * ref[ri][n];
+      }
+    return std::sqrt(se / std::max(sr, 1e-300));
+  };
+  std::printf("  TP2 p0 + p1 vs float64 (whole experts, %zu rows): rel rms %.3e\n", rows_chk.size(), rel_ref(tp_sum));
+  for (size_t at = 0; at < a.ep.size();) {
+    const size_t cpos = a.ep.find(',', at);
+    const std::string pl = a.ep.substr(at, cpos == std::string::npos ? std::string::npos : cpos - at);
+    at = cpos == std::string::npos ? a.ep.size() : cpos + 1;
+    std::vector<int8_t> place(kE);
+    if (pl == "id") {
+      for (int e = 0; e < kE; ++e) place[e] = static_cast<int8_t>(e / (kE / 2));
+    } else if (pl == "greedy" || pl.rfind("hot", 0) == 0) {
+      place = place_greedy(calib, pl == "greedy" ? 0 : std::atoi(pl.c_str() + 3));
+    } else {
+      fail("--ep: id, greedy or hotN, not " + pl);
+    }
+    q.memcpy(dplace, place.data(), kE).wait();
+    Run ep[2];
+    for (int c = 0; c < kCards; ++c) {
+      k::MoeShape sh{kH, kI, kE, kK, kSI, kCards, c};
+      sh.tp = false;
+      std::vector<const uint8_t *> t(kE, nullptr);
+      for (int e = 0; e < kE; ++e)
+        if (place[e] == c || place[e] == 2) t[e] = full + static_cast<size_t>(e) * fstride;
+      set_tab(t);
+      k::MoeWeights wc = w;
+      wc.blobs = dtab;
+      wc.blob = flay;
+      k::MoeRowsScratch sc = rs;
+      sc.ep_place = dplace;
+      ep[c] = run(sh, wc, sc);
+    }
+    long on[2] = {0, 0};
+    size_t bad = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const bool a0 = ep[0].slot[i] >= 0, a1 = ep[1].slot[i] >= 0;
+      on[0] += a0, on[1] += a1, bad += a0 == a1;
+    }
+    std::vector<float> sum(tp_sum.size());
+    double dd = 0, nn = 0;
+    for (size_t i = 0; i < sum.size(); ++i) {
+      sum[i] = ep[0].part[i] + ep[1].part[i];
+      dd += double(sum[i] - tp_sum[i]) * (sum[i] - tp_sum[i]), nn += double(tp_sum[i]) * tp_sum[i];
+    }
+    const double ms = std::max(ep[0].total, ep[1].total);
+    std::printf("  EP2 %-7s card 0: fused %.3f ms, group %.3f, combine %.3f, total %.3f | card 1: fused %.3f, group %.3f, combine %.3f, total %.3f\n", pl.c_str(), ep[0].fused,
+                ep[0].group, ep[0].combine, ep[0].total, ep[1].fused, ep[1].group, ep[1].combine, ep[1].total);
+    std::printf("  EP2 %-7s assignments per card %ld / %ld (max / mean %.3f), %zu on none or both cards %s; p0 + p1 vs float64 rel rms %.3e (W4A8, reported), vs TP2's %.3e;"
+                " chunk %.3f ms vs TP2 %.3f ms (%+.1f %%)\n",
+                pl.c_str(), on[0], on[1], 2.0 * std::max(on[0], on[1]) / std::max(1L, on[0] + on[1]), bad, bad ? "FAIL" : "ok", rel_ref(sum),
+                std::sqrt(dd / std::max(nn, 1e-300)), ms, tp_ms, 100.0 * (ms - tp_ms) / tp_ms);
+    fails += bad != 0;
+  }
+  return fails;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -207,6 +417,7 @@ int main(int argc, char **argv) {
     else if (f == "--path") a.path = next();
     else if (f == "--blocks") a.blocks = std::atoi(next().c_str());
     else if (f == "--fused") a.fused = next();
+    else if (f == "--ep") a.ep = next();
     else if (f == "--zipf") a.zs = std::atof(next().c_str()), a.za = std::atof(next().c_str());
     else if (f == "--uniform") a.uniform = true;
     else if (f == "--seed") a.seed = std::strtoull(next().c_str(), nullptr, 10);
@@ -505,6 +716,10 @@ int main(int argc, char **argv) {
       std::printf("  W4A8 vs W4A16 on the device, every row: rel rms %.3e\n", std::sqrt(dd / std::max(nn, 1e-300)));
     }
     fails += !ok;
+  }
+  if (a.ep != "none") {
+    if (!a.blocks) fail("--ep needs the block lists");
+    fails += run_ep(q, a, M, lw, xb, x, out, w, rs, wire, flay, fstride, tlay, tstride, blobs);
   }
   std::printf("%s\n", fails ? "FAIL" : "ok");
   return fails ? 1 : 0;

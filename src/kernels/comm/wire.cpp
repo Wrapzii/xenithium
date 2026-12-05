@@ -580,12 +580,14 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
           esimd::simd<float, kCols> acc[kP];
 #pragma unroll
           for (int p = 0; p < kP; ++p) acc[p] = 0.f;
-          for (int j = 0; j < K; ++j)
+          for (int j = 0; j < K; ++j) {
+            if (pi[j] < 0) continue;  // (EP2) the other card's expert
 #pragma unroll
             for (int p = 0; p < kP; ++p) {
               const esimd::simd<float, kCols> v = esimd::block_load<bf16, kCols>(y + static_cast<size_t>(pi[j]) * n + col + p * kCols);
               acc[p] = v * wi[j] + acc[p];
             }
+          }
 #pragma unroll
           for (int p = 0; p < kP; ++p) {
             const size_t off = base + p * kCols;
