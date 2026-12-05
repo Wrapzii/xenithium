@@ -562,15 +562,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.sel = static_cast<int32_t *>(dev(rr * k::kQsaTopBlocks * 4));
         r.sel_n = static_cast<int32_t *>(dev(rr * 4));
         r.score = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_)) / k::kQsaRows * B * 4));
-        // XEN_QSA_PF_BATCH: rows per prefill attention launch (a multiple of 64; default 64): partials for that many rows
-        // (~0.29 MB a row per kv head on the card)
+        // XEN_QSA_PF_BATCH: rows per prefill attention launch (a multiple of 64; default 64): partials for that many rows at
+        // the 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head), and for 64 rows at the decode's tiling
+        // (XEN_QSA_PF_TILES=1, 33 slots)
         size_t pb = B;
         if (const char *e = util::env_value("XEN_QSA_PF_BATCH")) {
           const long v = std::atol(e);
           if (v < static_cast<long>(B) || v % static_cast<long>(B)) throw std::invalid_argument("XEN_QSA_PF_BATCH: a multiple of 64 rows");
           pb = std::min(static_cast<size_t>(v), (rows + B - 1) / B * B);
         }
-        r.part = static_cast<float *>(dev(k::qsa_part_floats(qs_.shape_of(c)) / k::kQsaRows * pb * 4));
+        r.part = static_cast<float *>(dev(std::max(k::qsa_part_floats_tiles(qs_.shape_of(c), static_cast<int>(pb), k::kQsaPfTiles),
+                                                   k::qsa_part_floats_tiles(qs_.shape_of(c), static_cast<int>(B), 1)) * 4));
         r.part_rows = static_cast<int>(pb);
         if (qsh.kv_ways() > 1) {  // the split's merge states and mailbox for a call's rows (lanes by row offset)
           const int RR = static_cast<int>(rr);

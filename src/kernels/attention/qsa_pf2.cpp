@@ -59,6 +59,7 @@ constexpr int kGrp = 32;                             // dims per DPAS K step / V
 constexpr int kNGrp = kD / kGrp;                     // 8
 constexpr int kTPW = kQsaPfTiles;                    // tiles per work-group (the prefill's partial per 8 tiles)
 constexpr int kTG = (kQsaTiles + kTPW - 1) / kTPW;   // tile groups per (row, kv head)
+static_assert(kTG == qsa_part_slots(kTPW), "the partials' slots: one per tile group");
 constexpr int kPartStride = kD + 16;                 // qsa.cpp's: o[256] | max, sum
 constexpr int kDQ = 4;                               // items per work-group
 constexpr int kDims = kD / kDQ;                      // 64 dims of o per item
@@ -468,7 +469,7 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
         // ---- the partials: this item's dims of every head's o; heads 2 dq, 2 dq + 1's max and sum ----
 #pragma unroll
         for (int h = 0; h < kG; ++h) {
-          float *ph = part + ((static_cast<size_t>(r * hkv + kvh) * kQsaTiles + tg) * kG + h) * kPartStride;
+          float *ph = part + ((static_cast<size_t>(r * hkv + kvh) * kTG + tg) * kG + h) * kPartStride;  // (qsa_part_slots(kTPW) a row)
 #pragma unroll
           for (int nt = 0; nt < kNT; ++nt) esimd::block_store<float, 16>(ph + d0 + nt * 16, o.template select<16, 1>((nt * kG + h) * 16).read());
           if (h / 2 == dq) {

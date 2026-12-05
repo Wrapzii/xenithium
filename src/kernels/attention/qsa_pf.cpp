@@ -268,7 +268,7 @@ sycl::event attn_pf(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c
         // ---- the partials: this item's dims of every head's o; item 0 the heads' max and sum ----
 #pragma unroll
         for (int h = 0; h < kG; ++h) {
-          float *ph = part + ((static_cast<size_t>(r * hkv + kvh) * kQsaTiles + tg) * kG + h) * kPartStride;
+          float *ph = part + ((static_cast<size_t>(r * hkv + kvh) * kTG + tg) * kG + h) * kPartStride;  // (qsa_part_slots(kTPW) a row)
 #pragma unroll
           for (int nt = 0; nt < kNT; ++nt) esimd::block_store<float, 16>(ph + d0 + nt * 16, o.template select<16, 1>((nt * kG + h) * 16));
           if (dq == 0) {

@@ -1123,7 +1123,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
           }
         } else {
           if (i < G) {
-            float *pm = part + ((static_cast<size_t>(r * hkv + kvh) * kT + tg) * G + i) * kPartStride + kD;
+            float *pm = part + ((static_cast<size_t>(r * hkv + kvh) * kTG + tg) * G + i) * kPartStride + kD;
             esimd::simd<float, 2> ml;
             ml[0] = Mrun;
             ml[1] = Lrun;
@@ -1131,7 +1131,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
           }
 #pragma unroll
           for (int h = 0; h < G; ++h)
-            esimd::block_store<float, 16>(part + ((static_cast<size_t>(r * hkv + kvh) * kT + tg) * G + h) * kPartStride + i * 16, o_of(h));
+            esimd::block_store<float, 16>(part + ((static_cast<size_t>(r * hkv + kvh) * kTG + tg) * G + h) * kPartStride + i * 16, o_of(h));
         }
       });
 }
@@ -1146,7 +1146,7 @@ sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const Se
   const int hq = s.hq(), hkv = s.hkv(), G = s.lgrp();  // this card's q heads per kv head (6 at TP4)
   const float *part = sc.part, *y = sc.y;
   const int32_t *sel_n = sc.sel_n, *rec = sw.rec;
-  const int rstride = sw.stride, seg_rows = sw.seg_rows;
+  const int rstride = sw.stride, seg_rows = sw.seg_rows, slots = qsa_part_slots(tpw);
   bf16 *out = sc.attn;
   return q.submit([&](sycl::handler &hd) {
   sycl::local_accessor<float, 1> rb(sycl::range<1>(VROT ? kD : 1), hd);  // VROT: the rotation's stages past the sub-group
@@ -1160,7 +1160,7 @@ sycl::event merge(sycl::queue &q, const QsaShape &s, int rows, int ldy, const Se
     const int nblk = (p + 1) / kQsaCompress;
     const int ntok = (nblk <= kQsaTopBlocks ? nblk : sel_n[r]) * kQsaCompress + (p + 1 - nblk * kQsaCompress);
     const int nt = ((ntok + kTile - 1) / kTile + tpw - 1) / tpw;  // partials: one per tpw tiles
-    const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kT * G + hh) * kPartStride;
+    const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * slots * G + hh) * kPartStride;  // (the writers' tile groups)
     const size_t ts = static_cast<size_t>(G) * kPartStride;
     // loads first (8 tiles per round, dead slots re-read the last tile with weight 0): the
     // sum order is fixed, the loads overlap.
@@ -1474,6 +1474,9 @@ size_t qsa_score_words(int max_tokens, int rows) {
   return static_cast<size_t>(rows) * blocks;
 }
 size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * kT * s.attn_grp() * kPartStride; }
+size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
+  return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
+}
 
 QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                      const QsaStep &step, const QsaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
