@@ -566,6 +566,8 @@ int main(int argc, char **argv) {
   }
   int fails = 0;
   std::vector<float> part_w4, part_a8;
+  std::vector<uint16_t> y_a8;    // the block pair's per-assignment bf16 y, by list position
+  std::vector<int32_t> slot_a8;  // and the positions [row][k]
   for (const std::string &p : paths) {
     const bool a8 = p != "w4a16";
     const std::string form = p.size() > 3 ? p.substr(3) : "0";
@@ -643,6 +645,55 @@ int main(int argc, char **argv) {
       for (size_t i = 0; i < part.size() && i < part_a8.size(); ++i) diff += std::memcmp(&part[i], &part_a8[i], 4) != 0;
       std::printf("  fused vs the block pair: %zu / %zu expert-sum floats differ %s\n", diff, part.size(), part_a8.empty() ? "(no block-pair run)" : diff ? "FAIL" : "ok (bit-identical)");
       fails += diff != 0 || part_a8.empty();
+      if (diff && part_a8.size() == part.size() && !y_a8.empty()) {
+        // where: the expert sum's differing floats in ulps (sign-magnitude distance), the rows they sit in; then each
+        // assignment's bf16 y against the pair's: how many assignments differ, in how many columns, by how many bf16 ulps
+        auto ord = [](uint32_t u) { return (u & 0x80000000u) ? static_cast<int64_t>(0x80000000u) - static_cast<int64_t>(u & 0x7FFFFFFFu) : static_cast<int64_t>(u) + 0x80000000LL; };
+        size_t h1 = 0, h2 = 0, h16 = 0, hbig = 0;
+        int64_t umax = 0;
+        std::vector<char> rowd(static_cast<size_t>(M), 0);
+        for (size_t i = 0; i < part.size(); ++i) {
+          uint32_t u0, u1;
+          std::memcpy(&u0, &part_a8[i], 4);
+          std::memcpy(&u1, &part[i], 4);
+          if (u0 == u1) continue;
+          const int64_t d = std::llabs(ord(u0) - ord(u1));
+          umax = std::max(umax, d);
+          (d == 1 ? h1 : d <= 3 ? h2 : d <= 15 ? h16 : hbig)++;
+          rowd[i / kH] = 1;
+        }
+        std::printf("    expert sum: ulps 1: %zu, 2-3: %zu, 4-15: %zu, >= 16: %zu (max %lld), in %zu of %d rows\n", h1, h2, h16, hbig, static_cast<long long>(umax),
+                    static_cast<size_t>(std::count(rowd.begin(), rowd.end(), 1)), M);
+        std::vector<uint16_t> yf(y_a8.size());
+        std::vector<int32_t> sf(slot_a8.size());
+        q.memcpy(yf.data(), rs.y, yf.size() * 2).wait();
+        q.memcpy(sf.data(), rs.slot, sf.size() * 4).wait();
+        size_t ad = 0, cols = 0, b1 = 0, bmax = 0, same_slot = 0;
+        for (size_t a2 = 0; a2 < sf.size(); ++a2) {
+          const int32_t p0 = slot_a8[a2], p1 = sf[a2];
+          if (p0 < 0 || p1 < 0) continue;
+          same_slot += p0 == p1;
+          size_t c = 0;
+          for (int j = 0; j < kH; ++j) {
+            const uint16_t v0 = y_a8[static_cast<size_t>(p0) * kH + j], v1 = yf[static_cast<size_t>(p1) * kH + j];
+            if (v0 == v1) continue;
+            ++c;
+            const size_t d = static_cast<size_t>(std::llabs(ord(static_cast<uint32_t>(v0) << 16) - ord(static_cast<uint32_t>(v1) << 16)) >> 16);
+            b1 += d == 1;
+            bmax = std::max(bmax, d);
+          }
+          ad += c != 0;
+          cols += c;
+        }
+        std::printf("    per assignment y (bf16): %zu of %zu assignments differ, %.1f columns each (of %d), %zu of the %zu floats by 1 bf16 ulp (max %zu); "
+                    "%zu assignments at the same list position\n", ad, sf.size(), ad ? static_cast<double>(cols) / ad : 0.0, kH, b1, cols, bmax, same_slot);
+      }
+    }
+    if (p == "a8") {
+      y_a8.resize(static_cast<size_t>(M) * kK * kH);
+      slot_a8.resize(static_cast<size_t>(M) * kK);
+      q.memcpy(y_a8.data(), rs.y, y_a8.size() * 2).wait();
+      q.memcpy(slot_a8.data(), rs.slot, slot_a8.size() * 4).wait();
     }
     std::map<int, Gptq> cache;
     auto ex = [&](int e) -> const Gptq & {
