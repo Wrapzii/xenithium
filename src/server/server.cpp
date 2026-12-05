@@ -405,6 +405,7 @@ struct Server::Impl final : core::EventSink {
   };
 
   Config cfg;
+  Value default_effort;  // cfg.default_reasoning_effort as the JSON string a request would send
   core::Engine& engine;
   const text::Tokenizer& tok;
   const text::ChatFormat* chat_fmt;
@@ -442,7 +443,7 @@ struct Server::Impl final : core::EventSink {
   char listen_tag = 0, wake_tag = 0;
 
   Impl(Config c, core::Engine& e, const text::Tokenizer& t, const text::ChatFormat* f)
-      : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
+      : cfg(std::move(c)), default_effort(Value::string(cfg.default_reasoning_effort)), engine(e), tok(t), chat_fmt(f) {
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})  // special in Qwen4's vocabulary
@@ -1388,6 +1389,10 @@ struct Server::Impl final : core::EventSink {
         opt.reasoning_effort = top;
         if (!et) et = (top->is_string() && (top->str == "none" || top->str == "off")) ? &kFalse : &kTrue;
       }
+      // the launch's default effort (--reasoning-effort) where the request sends none and does not turn thinking off
+      if ((!opt.reasoning_effort || opt.reasoning_effort->is_null()) && !cfg.default_reasoning_effort.empty() &&
+          text::flag_of(et) != text::Flag::no && text::flag_of(et) != text::Flag::other)
+        opt.reasoning_effort = &default_effort;
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;

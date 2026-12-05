@@ -47,6 +47,8 @@
 //   --prefill-chunk calls) --sample-threads N [4]
 // --temperature X --top-p X --top-k N --min-p X --presence-penalty X --repetition-penalty X [the checkpoint's
 //   generation_config.json]: the sampling of requests that send no value of their own
+// --reasoning-effort xhigh|high|medium|low|minimal|off|none [the chat template's: Qwen4 high] the reasoning_effort of a
+//   chat request that sends none and does not set enable_thinking false (a request's own effort wins)
 // --prefill-moe auto|w4a8|w4a16|w4a16-fast [auto] the prefill experts' activations: int8 or bf16 (w4a16-fast: bf16 with
 //   the int4 widen's offset outside the DPAS operand, not the same bits); auto = w4a8 on four cards (the faster form
 //   there), w4a16 on one or two (where the W4A8 kernels are slower)
@@ -360,6 +362,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--video-max-pixels", "N", i64(o.video_max_pixels)},
       {"--video-fps", "F", f64(o.video_fps)},
       // sampling defaults
+      {"--reasoning-effort", "xhigh|high|medium|low|minimal|off|none", str(o.reasoning_effort)},
       {"--temperature", "X", str(o.temperature)},
       {"--top-p", "X", str(o.top_p)},
       {"--top-k", "N", str(o.top_k)},
@@ -446,6 +449,8 @@ int validate(const serve::Options &o) {
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");
   if (o.conf_rows != 0 && o.conf_rows != 1) return bad("--conf-rows takes 0 or 1");
   if (o.graphs_ahead_max < 0) return bad("--graphs-ahead-max takes 0 (every bucket) or a context in tokens");
+  if (!o.reasoning_effort.empty() && !one_of(o.reasoning_effort, {"xhigh", "high", "medium", "low", "minimal", "off", "none"}))
+    return bad("--reasoning-effort takes xhigh, high, medium, low, minimal, off or none");
   if (o.graph_gib < 0 && o.graph_gib != -1.0) return bad("--graph-gib takes auto or a size in GiB >= 0");
   if (o.prefill_short < 0 || o.prefill_short > 32) return bad("--prefill-short takes 0 (off) .. 32 rows");
   if (o.prefill_gemm_rows < 128 || o.prefill_gemm_rows > 4096) return bad("--prefill-gemm-rows takes 128 .. 4096 rows per call");

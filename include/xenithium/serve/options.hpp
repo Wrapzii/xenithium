@@ -171,6 +171,9 @@ struct Options {
   // generation_config.json (the engine's defaults for what that file leaves out: temperature 1, top_p 1, top_k off,
   // min_p 0, penalties off). A request's own value always wins.
   std::string temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty;
+  // --reasoning-effort: a chat request's reasoning_effort when it sends none and does not turn thinking off; empty = the
+  // chat template's own default (Qwen4: high)
+  std::string reasoning_effort;
 
   // ---- serving loop ----
   bool warmup = true;

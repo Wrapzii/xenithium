@@ -310,6 +310,9 @@ int server_main(int argc, char **argv) {
   scfg.idle_timeout_s = o.idle_timeout_s;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
+  scfg.default_reasoning_effort = o.reasoning_effort;  // --reasoning-effort
+  if (!o.reasoning_effort.empty())
+    std::fprintf(stderr, "server: chat requests that send no reasoning_effort (and do not turn thinking off) take '%s' (--reasoning-effort)\n", o.reasoning_effort.c_str());
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)
