@@ -1,0 +1,31 @@
+{
+  "schema": "org.xenithium.xrv.fixture",
+  "schema_version": 2,
+  "fixture_id": "qsa-move-offchain-synthetic",
+  "kernel": {"id": "qsa.kv_move", "version": 1, "implementation": "xenithium::kernels::qsa_kv_move"},
+  "operation": {"layers": 2, "pool_pages": 6, "slot": 0, "kv": "int8-v4h", "q_heads": 16, "kv_heads": 2, "cards": 2, "local_kv_heads": 1, "p0": 130, "r0": 0, "path": "0,4,5,6", "accept_words": {"kSegAccept": 4, "path_word_hex": "6541", "tree_path_moves": true}, "expected_sha256": {"k.l0": "11a0bbc0ab0f730522f3514697e822b582c91ee8c602466bf283d13b7b5cd4c3", "v.l0": "3dc2a3d676197a6f3053764ede088c76a10153b495088e5483e132d175927b93", "ks.l0": "90f8d226c6a188ae764510190f5ec5726c29927ab9b941ffdc385fb7b3fc8af0", "vs.l0": "081e73d1c7379bda97cf4d119331e46fb97d25aafcb8a7d4cb3acb3142f57886", "kc.l0": "cf6c90930858b69ea4cac6eb4ff0536fa287da6a1859515a4948272c1ae6df7f", "ring.l0": "cbe0a520bda86f13134fe7e4520485012d6bd991215e9f503d53533ac068fc0e", "k.l1": "189bfb68447e1db61cd9f676aa501c557758cd51bdde79c7bceeed7d886734b0", "v.l1": "b5f6001377d3c3dbd814942c87c787bf83f15c34c53f5f2398b52f1672d0689a", "ks.l1": "d599c87417b232c50f23810462cc19647760e5f9ac7a9aaf0fdba5b46c03d759", "vs.l1": "cc3a5cd0af9b4f27d668870983a07f3c02b75af70c313623cce563343ee60c49", "kc.l1": "354f8e06f4d7648bdef16464526e3aad3e80966faedaeafce6debbdc0753bb02", "ring.l1": "4e89f810729997f8fa6cf755d2adef60da5d2b1136ac27410fe63610c8e05ba1"}},
+  "tp": {"rank": 0, "size": 2},
+  "masks": [],
+  "mutable_state": ["k, v, ks, vs, kc, ring of each layer: moved in place (expected_sha256)"],
+  "model_fingerprint": {"model": "none (synthetic)", "shape": "Qwen4-35B-A3B QSA, one TP2 card: 1 kv head, int8-v4h"},
+  "runtime_fingerprint": {"generator": "tools/xrv/qsa_move_ref.cpp make"},
+  "reference": {"independent": true, "source": "qsa.hpp's qsa_kv_move semantics restated (qsa_move_ref.cpp move), path order", "tolerance": "exact"},
+  "provenance": {"origin": "synthetic", "seed": 71},
+  "tensors": {
+    "page_table": {"file": "page_table.i32le", "dtype": "int32", "shape": [6], "byte_order": "little", "size_bytes": 24, "sha256": "27f259eb3a08373340ed8c7b8659ef8119733671e32a19fa66faf45876a30c66"},
+    "k.l0": {"file": "k.l0.bin", "dtype": "uint8", "shape": [98304], "byte_order": "little", "size_bytes": 98304, "sha256": "e0024816c35f63e70fa2f93b0a9dab4f74c7cad66c9ea1dc6bd075fc3193d76b"},
+    "v.l0": {"file": "v.l0.bin", "dtype": "uint8", "shape": [49152], "byte_order": "little", "size_bytes": 49152, "sha256": "278c5b2a5663834a6dd22d672d6badaeb28f52fb45de9cb0d315cc2ab40b1c1a"},
+    "ks.l0": {"file": "ks.l0.bin", "dtype": "uint8", "shape": [1536], "byte_order": "little", "size_bytes": 1536, "sha256": "ffa51343f62701807b0e9082c3adb2f15860f3a9ff0cefee9cb76cb589d08943"},
+    "vs.l0": {"file": "vs.l0.bin", "dtype": "uint8", "shape": [6144], "byte_order": "little", "size_bytes": 6144, "sha256": "9d74c54826405e01744425f9a7655470796e07884417b86085aed4475c2d2682"},
+    "kc.l0": {"file": "kc.l0.bin", "dtype": "uint8", "shape": [24576], "byte_order": "little", "size_bytes": 24576, "sha256": "56a7f0fdf30eb02c5d5062b2b0a2f1fda28c00691cfad81f694345183641f46b"},
+    "ring.l0": {"file": "ring.l0.bin", "dtype": "uint8", "shape": [4096], "byte_order": "little", "size_bytes": 4096, "sha256": "1486868f28e5c1b4e0cd42c920b1a0eef748d712e1afeaee06e1f0595154190d"},
+    "tkc.l0": {"file": "tkc.l0.bin", "dtype": "uint8", "shape": [16384], "byte_order": "little", "size_bytes": 16384, "sha256": "3da0a72419f8b413adb090ed1cf6337dbcc6f1e0d108cb36e7d3a1e36416027a"},
+    "k.l1": {"file": "k.l1.bin", "dtype": "uint8", "shape": [98304], "byte_order": "little", "size_bytes": 98304, "sha256": "b2d2b9529a85d68fff49650745514871cdb3acfe7fb7c07f7ed1a6c29df29e61"},
+    "v.l1": {"file": "v.l1.bin", "dtype": "uint8", "shape": [49152], "byte_order": "little", "size_bytes": 49152, "sha256": "4a61a00150457057e5c4989f80e1228ab233b121ee2f349dddb29f484501addf"},
+    "ks.l1": {"file": "ks.l1.bin", "dtype": "uint8", "shape": [1536], "byte_order": "little", "size_bytes": 1536, "sha256": "4998177668758718cf8ebeb7d8ee34dcf86c24a81431d6f9e460ad3d211a6103"},
+    "vs.l1": {"file": "vs.l1.bin", "dtype": "uint8", "shape": [6144], "byte_order": "little", "size_bytes": 6144, "sha256": "506419524f7a039c88da2061e0fab9480e8bbe8b5aa49a99a08d9f9aaa25358a"},
+    "kc.l1": {"file": "kc.l1.bin", "dtype": "uint8", "shape": [24576], "byte_order": "little", "size_bytes": 24576, "sha256": "7a3ce0ff174826b4055befe58715aa857a3afa662c1a26d7d5bc071090b5ef23"},
+    "ring.l1": {"file": "ring.l1.bin", "dtype": "uint8", "shape": [4096], "byte_order": "little", "size_bytes": 4096, "sha256": "25e50c8ab47b0df5ebd8a91e07e8c48c935ba1a4334d8d487b824438c7a8af8a"},
+    "tkc.l1": {"file": "tkc.l1.bin", "dtype": "uint8", "shape": [16384], "byte_order": "little", "size_bytes": 16384, "sha256": "20f5e6f1e8cfb51f1edabb2ba6ed7194d3d2b0fe323be01ce8395d5704242c76"}
+  }
+}

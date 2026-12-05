@@ -245,7 +245,16 @@ size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2);  // the b
 struct PairSplitAdd {
   const float *p = nullptr;      // [m][n] (this card's copy)
   const float *scale = nullptr;  // [m]
+  // Two cards, fp32 wire: the MoE's own-row combine fused into the sum (moe_rows MoeRowsWire::own_from_y). The owner's
+  // rows are then not read from the partial (moe_rows never wrote them): own = the row's experts in ascending id,
+  // acc = y x w + acc in fp32 from 0 (moe_rows' combine, the same bits), then (own + peer), then the shared term.
+  // y [list rows][n] bf16, ids / slot / topw [m][topk] at the call's row 0; topk <= kPairSplitOwnYTopk.
+  const sycl::ext::oneapi::bfloat16 *y = nullptr;
+  const int32_t *ids = nullptr, *slot = nullptr;
+  const float *topw = nullptr;
+  int topk = 0;
 };
+inline constexpr int kPairSplitOwnYTopk = 16;
 struct PairSplitEvents {
   sycl::event sum[kWireCardsMax], done[kWireCardsMax];  // done: out complete on that card (its later kernels are ordered after)
   sycl::event copy[kWireCardsMax], recv[kWireCardsMax], back[kWireCardsMax];  // per card: its partial copy, its wait for the peer's, its rows' copy back

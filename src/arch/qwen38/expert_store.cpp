@@ -93,6 +93,39 @@ uint64_t blob_hash(const uint8_t *p, size_t n) {
   return h;
 }
 
+EpPlace ep_place_load(const std::string &path, int layers, int experts) {
+  EpPlace p;
+  p.layers = layers, p.experts = experts;
+  const size_t LE = static_cast<size_t>(layers) * experts;
+  p.place.assign(LE, 0);
+  for (size_t k = 0; k < LE; ++k) p.place[k] = static_cast<int8_t>(static_cast<int>(k % experts) / (experts / 2));
+  if (path.empty()) return p;
+  std::FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) throw std::runtime_error("EP2 placement: cannot read " + path);
+  uint32_t magic = 0;
+  int32_t hdr[2] = {0, 0};
+  p.perm.assign(LE, 0);
+  bool ok = std::fread(&magic, 4, 1, f) == 1 && std::fread(hdr, 4, 2, f) == 2 && magic == 0x31504558u && hdr[0] == layers && hdr[1] == experts;
+  for (int l = 0; l < layers && ok; ++l)
+    ok = std::fread(p.perm.data() + static_cast<size_t>(l) * experts, 2, static_cast<size_t>(experts), f) == static_cast<size_t>(experts) &&
+         std::fread(p.place.data() + static_cast<size_t>(l) * experts, 1, static_cast<size_t>(experts), f) == static_cast<size_t>(experts);
+  ok = ok && std::fgetc(f) == EOF;
+  std::fclose(f);
+  if (!ok) throw std::runtime_error("EP2 placement " + path + ": not an XEP1 file of " + std::to_string(layers) + " layers x " + std::to_string(experts) + " experts");
+  for (int l = 0; l < layers; ++l) {
+    std::vector<int> seen(static_cast<size_t>(experts), 0);
+    int rep[2] = {0, 0};
+    for (int e = 0; e < experts; ++e) {
+      const int src = p.src(l, e), pl = p.at(l, e), card = e / (experts / 2);
+      if (src < 0 || src >= experts || seen[static_cast<size_t>(src)]++ || (pl != card && pl != 2))
+        throw std::runtime_error("EP2 placement " + path + ": layer " + std::to_string(l) + " is not a permutation with each id on its card or 2");
+      rep[card] += pl == 2;
+    }
+    if (rep[0] != rep[1]) throw std::runtime_error("EP2 placement " + path + ": layer " + std::to_string(l) + " replicates unevenly over the cards");
+  }
+  return p;
+}
+
 ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp) : fab_(fabric), cfg_(cfg), lay_(ExpertLayout::of(cfg)), tp_(tp) {
   cards_ = static_cast<int>(fab_.size());
   layers_ = cfg.layers;
@@ -184,16 +217,41 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   // ---- placement (policy: see header) ----
   const int64_t want = opt.hot_per_card < 0 ? static_cast<int64_t>(per_card_) * layers_
                                             : std::min<int64_t>(opt.hot_per_card, static_cast<int64_t>(per_card_) * layers_);
-  place(want, opt.rank);
+  ep_ = !tp_ && opt.ep && opt.ep->on() ? opt.ep : nullptr;
+  if (ep_ && (ep_->layers != layers_ || ep_->experts != experts_ || cards_ != 2)) throw std::runtime_error("expert store: the EP2 placement's shape");
+  std::vector<double> rank_ep;  // the routing counts by the placement's ids
+  const std::vector<double> *rank = opt.rank;
+  if (ep_ && rank) {
+    rank_ep.resize(rank->size());
+    for (int l = 0; l < layers_; ++l)
+      for (int e = 0; e < experts_; ++e) rank_ep[static_cast<size_t>(l) * experts_ + e] = (*rank)[static_cast<size_t>(l) * experts_ + ep_->src(l, e)];
+    rank = &rank_ep;
+  }
+  place(want, rank);
   int max_hot = 0;
   for (const int h : hot_) max_hot = std::max(max_hot, h);
+  // EP2 replicas: after the card's hot blobs in its layer allocation (so in its staging too); they need every expert hot
+  rep_n_.assign(hot_.size(), 0);
+  rep_slot_.assign(static_cast<size_t>(layers_) * experts_, -1);
+  rep_.clear();
+  int max_rep = 0;
+  if (ep_) {
+    rep_.assign(static_cast<size_t>(cards_) * layers_ * experts_, nullptr);
+    for (int l = 0; l < layers_; ++l)
+      for (int e = 0; e < experts_; ++e)
+        if (ep_->at(l, e) == 2) rep_slot_[static_cast<size_t>(l) * experts_ + e] = rep_n_[idx(1 - owner(e), l)]++;
+    for (const int r : rep_n_) max_rep = std::max(max_rep, r);
+    if (max_rep > 0 && want < static_cast<int64_t>(per_card_) * layers_)
+      throw std::runtime_error("expert store: the EP2 replicas need every expert in VRAM (raise --hot or drop the replicas)");
+  }
+  max_hot += max_rep;
 
   const auto t_alloc = clock_t_::now();
   // ---- memory: hot per (card, layer) in VRAM, cold in pinned host, 2 staging slots per card ----
   for (int c = 0; c < cards_; ++c)
     for (int l = 0; l < layers_; ++l) {
-      const int h = hot_[idx(c, l)], cold = per_card_ - h;
-      if (h) dev_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc(c, static_cast<size_t>(h) * S));
+      const int h = hot_[idx(c, l)], cold = per_card_ - h, nrep = rep_n_[idx(c, l)];
+      if (h + nrep) dev_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc(c, static_cast<size_t>(h + nrep) * S));
       if (cold) {
         cold_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc_host(static_cast<size_t>(cold) * S));
         stats_.pinned_bytes += static_cast<uint64_t>(cold) * S;
@@ -216,6 +274,13 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
         const size_t k = static_cast<size_t>(l) * experts_ + e;
         loc_[loc_idx(c, l, e)] = (is_hot_[k] ? dev_ : cold_)[idx(c, l)] + static_cast<size_t>(slot_[k]) * S;
       }
+  if (ep_)
+    for (int l = 0; l < layers_; ++l)
+      for (int e = 0; e < experts_; ++e)
+        if (const int rs = rep_slot_[static_cast<size_t>(l) * experts_ + e]; rs >= 0) {
+          const int c = 1 - owner(e);
+          rep_[loc_idx(c, l, e)] = dev_[idx(c, l)] + static_cast<size_t>(hot_[idx(c, l)] + rs) * S;
+        }
   if (opt.hash) hash_.assign(static_cast<size_t>(layers_) * experts_ * (tp_ ? cards_ : 1), 0);
 
 
@@ -250,10 +315,14 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
       parallel_for(experts_, opt.pack_threads, [&](int e) {
         const size_t k = static_cast<size_t>(l) * experts_ + e;
         auto dst_of = [&](int c) { return (is_hot_[k] ? stage[static_cast<size_t>(c) * 2 + s] : cold_[idx(c, l)]) + static_cast<size_t>(slot_[k]) * S; };
-        if (!tp_) {
+        if (!tp_) {  // (EP2: id e is checkpoint expert src; a replica is copied into the other card's staging after its hot blobs)
           uint8_t *dst = dst_of(owner(e));
-          pack_expert(lay_, ck, buf, l, e, dst);
+          pack_expert(lay_, ck, buf, l, ep_ ? ep_->src(l, e) : e, dst);
           if (opt.hash) hash_[k] = blob_hash(dst, S);
+          if (const int rs = rep_slot_[k]; rs >= 0) {
+            const int o = 1 - owner(e);
+            std::memcpy(stage[static_cast<size_t>(o) * 2 + s] + static_cast<size_t>(hot_[idx(o, l)] + rs) * S, dst, S);
+          }
           return;
         }
         if (fp8_) {  // FP8: each card's blob straight from the checkpoint tensors
@@ -284,7 +353,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
 
       t0 = clock_t_::now();
       for (int c = 0; c < cards_; ++c) {
-        const int h = hot_[idx(c, l)];
+        const int h = hot_[idx(c, l)] + rep_n_[idx(c, l)];  // (EP2 replicas after the hot blobs)
         if (!h) continue;
         // copy_batch first waits for this card's previous batch (the other staging slot).
         fab_.copy(c).copy_batch(chunked(dev_[idx(c, l)], stage[static_cast<size_t>(c) * 2 + s], static_cast<size_t>(h) * S), false);

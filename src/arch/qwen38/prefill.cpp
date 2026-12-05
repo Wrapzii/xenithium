@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -176,11 +178,22 @@ bool pf_prof() { return pf_prof_env() != nullptr && !pf_mode("2") && !pf_mode("3
 bool pf_dprof() { return pf_mode("2"); }
 bool pf_sprof() { return pf_mode("3"); }
 bool pf_eprof() { return pf_prof() || pf_dprof(); }  // the modes that collect events and barriers
-// In the event modes on profiling queues, card 0's GDN / QSA launches go into the call's stage traces
-// (PfRun::gdn_trace / qsa_trace), printed per chunk by pf_finish
+// In the event modes on profiling queues, one card's GDN / QSA launches go into the call's stage traces
+// (PfRun::gdn_trace / qsa_trace), printed per chunk by pf_finish: card 0, or XEN_PF_PROFILE_CARD's
+bool pf_qsa_par() {  // XEN_PF_QSA_PAR: the cards' QSA launches submitted from one host thread per card (layer loop)
+  static const bool on = util::env_flag("XEN_PF_QSA_PAR");
+  return on;
+}
+int pf_trace_card() {
+  static const int c = [] {
+    const char *e = std::getenv("XEN_PF_PROFILE_CARD");
+    return e && *e ? std::atoi(e) : 0;
+  }();
+  return c;
+}
 template <class Trace>
 Trace *stage_trace(const Fabric &fab, int c, Trace &trace) {
-  return pf_eprof() && fab.profiling() && c == 0 ? &trace : nullptr;
+  return pf_eprof() && fab.profiling() && c == pf_trace_card() ? &trace : nullptr;
 }
 constexpr int kPfStampWords = 32768;  // per card per call (mode 3)
 constexpr int kPfSpanShared = 3;      // PfRun::SplitSpan::kind of a shared rows' wait (0 - 2: the GDN / QSA / MoE sums)
@@ -371,7 +384,8 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
 // term (MoeRowsScratch sy x sg).
 template <class PartOf, class OutOf>
 // sent: the cards' copies already sent (pair_split_send by the producer: their events).
-void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent) {
+// own_y (MoE, two cards, with sent): the own rows' combine from y inside the sum (PairSplitAdd::y; moe_rows own_from_y).
+void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent, bool own_y) {
   const int m = pf_run_->m;
   if (nc_ < 2) throw std::logic_error("qwen38 model: the split sum needs two or four cards");
   sycl::queue *q[kMaxCards], *side[kMaxCards];
@@ -388,6 +402,10 @@ void Model::pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const
     sp[c] = K.pf.split;
     if (add) sp[c].bf16 = false;  // the MoE sums stay fp32 (its short calls' wire has no bf16 form: equal bits per call size)
     ad[c] = k::PairSplitAdd{K.pf.moe.sy, K.pf.moe.sg};
+    if (own_y) {
+      if (!sent || nc_ != 2 || !add) throw std::logic_error("qwen38 model: the own-row MoE sum needs two cards and the producers' sends");
+      ad[c].y = K.pf.moe.y, ad[c].ids = K.pf.moe.ids, ad[c].slot = K.pf.moe.slot, ad[c].topw = K.pf.moe.topw, ad[c].topk = cfg_.topk;
+    }
   }
   sycl::event prev[kMaxCards];
   if (pf_eprof())
@@ -1066,6 +1084,9 @@ void Model::pf_layers(int count) {
   // pf_split_sum finishes. TP1 has no two-card sum (no split, no sends); TP4 splits as TP2 (each card owns a quarter of
   // the rows; the thresholds are TP2's).
   const bool split = nc_ > 1 && m >= kPfSplitMinRows, send_ok = nc_ > 1 && m >= k::kPairSplitSendMinRows;
+  // XEN_MOE_PF_OWNSUM: two cards with sends: the MoE's own-row combine runs inside the split sum (the partial's own rows
+  // are never written or read; the same bits)
+  const bool own_sum = split && send_ok && nc_ == 2 && k::moe_rows_own_sum();
   const int l_end = std::min(L, R.l + count);
   // the layer-ahead fetch: nothing is fetched across the parts of a split call (the lending may change between them),
   // so a part starts with its first layer's fetch
@@ -1141,8 +1162,12 @@ void Model::pf_layers(int count) {
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
     } else {
-      // QSA over the chunk: projections + two-card sum, prep, then 64-row batches of the middle
-      for (int c = 0; c < nc_; ++c) {
+      // QSA over the chunk: projections + two-card sum, prep, then 64-row batches of the middle. A card's qsa_rows enqueues
+      // ~4 launches per 64-row batch (~256 a layer at 4,096 rows), so submitted card after card, card 1's work reaches its
+      // queue only after the host has enqueued all of card 0's and card 0 waits for it at the sum. XEN_PF_QSA_PAR=1: each
+      // card's qsa_rows from its own host thread (card 0 on this one), the cards' queues filled side by side; each queue
+      // gets the same launches in the same order (the same bits).
+      auto qsa_card = [&](int c) {
         Card &K = *cards_[static_cast<size_t>(c)];
         k::PairRowsWire pw = K.pf.pw;
         pw.split = split;
@@ -1155,6 +1180,26 @@ void Model::pf_layers(int count) {
         qrs.pair_parity = pf_kv_parity_;
         sent[c] = k::qsa_rows(fab_.compute(c), qs_.shape_of(c), m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, pos0, K.qsc,
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
+      };
+      if (nc_ > 1 && pf_qsa_par()) {
+        std::vector<std::future<void>> fs;
+        for (int c = 1; c < nc_; ++c) fs.push_back(std::async(std::launch::async, qsa_card, c));
+        std::exception_ptr err;
+        try {
+          qsa_card(0);
+        } catch (...) {
+          err = std::current_exception();
+        }
+        for (auto &f : fs) {
+          try {
+            f.get();
+          } catch (...) {
+            if (!err) err = std::current_exception();
+          }
+        }
+        if (err) std::rethrow_exception(err);
+      } else {
+        for (int c = 0; c < nc_; ++c) qsa_card(c);
       }
       if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
@@ -1178,12 +1223,18 @@ void Model::pf_layers(int count) {
       if (pf_run_->pend_seq) pf_split_wait();
       calib_capture_mix(m, cs[0], cards_[0]->pf.xm);
     }
-    if (ms_.shape.tp) {
+    if (ms_.shape.tp || (pf_ep_ && split)) {  // (EP2 prefill: the split sum's calls; shorter ones run the decode slices)
       for (int c = 0; c < nc_; ++c) {
         Card &K = *cards_[static_cast<size_t>(c)];
         k::MoeWeights w = ms_.w[c][l];
         w.blobs = K.tab + static_cast<size_t>(l) * per;
         if (K.cold) w.cold = K.cold + static_cast<size_t>(l) * per;  // cold-expert staging
+        k::MoeRowsScratch msc = K.pf.moe;
+        if (pf_ep_) {  // EP2: whole experts by global id, this layer's placement (every expert in VRAM)
+          w.blobs = K.ep_tab + static_cast<size_t>(l) * cfg_.experts;
+          w.cold = nullptr;
+          msc.ep_place = K.ep_place + static_cast<size_t>(l) * cfg_.experts;
+        }
         if (R.fetch) {  // the layer's fetched blobs (what was not fetched: its cold flag, for the in-call staging)
           const int b = l % kPfFetchBufs;
           fab_.compute(c).ext_oneapi_submit_barrier({R.fetched[c][b]});
@@ -1197,12 +1248,13 @@ void Model::pf_layers(int count) {
         if (send_ok) {
           send[c] = {&*K.pf.side, &msp, k::pair_split_next_seq(pf_split_seq_)};
           mw.send = &send[c];
+          mw.own_from_y = own_sum;  // the own rows' combine inside pf_split_sum's sum (XEN_MOE_PF_OWNSUM)
         }
-        const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
+        const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, msc, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
       }
-      if (split) pf_split_sum([&](Card &K) { return K.pf.moe.part; }, [&](Card &K) { return K.pf.ym; }, true, 2, send_ok ? sent : nullptr);
+      if (split) pf_split_sum([&](Card &K) { return K.pf.moe.part; }, [&](Card &K) { return K.pf.ym; }, true, 2, send_ok ? sent : nullptr, own_sum);
       if (R.fetch) pf_fetch_some(l + 1 < l_end ? pf_fetch_gap(l + 1, 1) : 0, -1, fetch_last);
       pf_moe_parity_ ^= 1;
       // the routing (card 0's; both cards route the same rows identically)
@@ -1648,9 +1700,10 @@ void Model::pf_finish() {
   if (prof)
     std::printf("prefill chunk %d rows at %lld: hc %.1f, ple %.1f, qsa %.1f, gdn %.1f, moe %.1f, head %.1f, drafter %.1f ms\n", m, static_cast<long long>(pos0), R.ph[0], R.ph[1],
                 R.ph[2], R.ph[5], R.ph[3], R.ph[4], R.ph[6]);
-  if (!R.qsa_trace.ev[0].empty() || !R.gdn_trace.ev[0].empty()) {  // card 0's GDN / QSA kernel ms by stage
-    fab_.compute(0).wait();
-    std::string line = "prefill chunk " + std::to_string(m) + " rows at " + std::to_string(pos0) + ", card 0 kernel ms by stage: QSA";
+  if (!R.qsa_trace.ev[0].empty() || !R.gdn_trace.ev[0].empty()) {  // the traced card's GDN / QSA kernel ms by stage
+    const int tc = pf_trace_card();
+    fab_.compute(tc).wait();
+    std::string line = "prefill chunk " + std::to_string(m) + " rows at " + std::to_string(pos0) + ", card " + std::to_string(tc) + " kernel ms by stage: QSA";
     char b[64];
     for (int st = 0; st < static_cast<int>(k::QsaStage::kCount); ++st) {
       std::snprintf(b, sizeof b, " %s %.2f,", k::qsa_stage_name(static_cast<k::QsaStage>(st)), R.qsa_trace.ms(st));

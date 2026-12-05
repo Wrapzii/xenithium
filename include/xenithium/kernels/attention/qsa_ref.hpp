@@ -34,6 +34,9 @@ inline constexpr int kQsaTile = 64;         // attention tokens per work-group
 inline constexpr int kQsaV4Group = 32;  // int8-v4: V dims per scale
 inline constexpr int kQsaV4Scales = kQsaDim / kQsaV4Group;  // bf16 V scales per (token, kv head)
 inline constexpr int kQsaTiles = (kQsaMaxSel + kQsaTile - 1) / kQsaTile;  // 33
+// Partial slots per (row, kv head) at a tiling of tpw tiles per work-group (one partial per tile group): 33 for the
+// decode's tiling, 5 for the prefill's 8 tiles. The attention instances and the merge index the partials with it.
+inline constexpr int qsa_part_slots(int tpw) { return (kQsaTiles + tpw - 1) / tpw; }
 // The KV split by tokens (qsa.hpp): a card attends to its half of a row's selection, two tokens of each block and up to
 // two of the open block; the prefill walks all of that half's tiles in one work-group per row.
 inline constexpr int kQsaSplitSel = (kQsaTopBlocks + 1) * (kQsaCompress / 2);                  // 1,026 tokens

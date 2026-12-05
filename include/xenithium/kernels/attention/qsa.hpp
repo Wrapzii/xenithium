@@ -247,6 +247,9 @@ using QsaTrace = StageTrace<static_cast<int>(QsaStage::kCount)>;
 // Scratch sizes for a cache capacity (tokens), for `rows` rows.
 size_t qsa_score_words(int max_tokens, int rows = kQsaRows);
 size_t qsa_part_floats(const QsaShape &s, int rows = kQsaRows);
+// The partials of `rows` rows at a tiling of tpw tiles per work-group (qsa_part_slots(tpw) per row and kv head):
+// qsa_part_floats at tpw 1; the prefill's 8-tile tiling needs 5 / 33 of that.
+size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw);
 
 struct QsaStep {
   const int32_t *pos = nullptr;  // device word: position of row 0; or segment records (rows.hpp)
@@ -325,7 +328,11 @@ struct QsaRowsScratch {
   int32_t *sel_n = nullptr;  // [rows_max + 4]
   // per batch (reused):
   uint32_t *score = nullptr;     // [kQsaRowsBatch][qsa_score_words(cap) / 4]
-  float *part = nullptr;         // qsa_part_floats(s) / 4 x kQsaRowsBatch
+  float *part = nullptr;         // >= qsa_part_floats_tiles(s, part_rows, kQsaPfTiles) and qsa_part_floats(s, kQsaRowsBatch)
+  // The rows `part` holds (a multiple of kQsaRowsBatch): the prefill attention's batch at the 8-tile tiling without the
+  // split (score / select stay per kQsaRowsBatch rows). A launch of 64 rows fills about one wave of the device's
+  // threads, so its time is the longest work-group's chain; more rows per launch amortise that tail. The same bits.
+  int part_rows = kQsaRowsBatch;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
   QsaTrace *trace = nullptr;     // prefill profiling: every launch's event by stage (stage_trace.hpp); null = none
   // The indexer by owner rows. With `between` set and sel_hi > sel_lo,

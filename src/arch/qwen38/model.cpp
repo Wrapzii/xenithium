@@ -107,6 +107,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  // EP2: the placement (identity without a file) and the EP2 prefill
+  if (!opt.moe_ep_place.empty() && opt.moe_tp) throw std::invalid_argument("qwen38 model: an EP2 placement (moe_ep_place) needs EP2 experts (moe_tp off)");
+  if (opt.prefill_moe_ep && (opt.moe_tp || nc_ != 2 || !opt.prefill_moe_a8 || opt.calib))
+    throw std::invalid_argument("qwen38 model: the EP2 prefill needs EP2 experts (moe_tp off) on two cards and the W4A8 prefill MoE");
+  if (!opt.moe_tp && nc_ == 2) ep_ = ep_place_load(opt.moe_ep_place, cfg_.layers, cfg_.experts);
+  pf_ep_ = opt.prefill_moe_ep;
   cap_ = std::max<int64_t>(64, (opt.context + 63) / 64 * 64);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
@@ -205,8 +211,24 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), Head::kRows);  // before any VRAM fit
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
+  if (ep_.on() && !ep_.perm.empty()) {  // EP2's permutation: router row id = checkpoint row perm[id] (the shared gate row stays)
+    std::vector<int> src(static_cast<size_t>(cfg_.experts));
+    for (int c = 0; c < nc_; ++c)
+      for (int l = 0; l < cfg_.layers; ++l) {
+        const k::DenseWeights &r = ms_.w[c][static_cast<size_t>(l)].router;
+        if (r.kind != k::DenseKind::bf16) throw std::runtime_error("qwen38 model: the EP2 permutation needs a bf16 router");
+        const size_t n = k::dense_packed_elems(r.n, r.k);
+        std::vector<uint16_t> in(n), out(n);
+        auto &q = fab.compute(c);
+        q.memcpy(in.data(), r.w, n * 2).wait();
+        for (int e = 0; e < cfg_.experts; ++e) src[static_cast<size_t>(e)] = ep_.src(l, e);
+        k::dense_permute_rows_bf16(in.data(), r.n, r.k, src.data(), cfg_.experts, out.data());
+        q.memcpy(const_cast<void *>(r.w), out.data(), n * 2).wait();
+      }
+  }
   ms_.shape.down_bf16 = opt.moe_down_bf16;
   ms_.shape.rot = cfg_.w_rotate || opt.moe_rotate;  // experts baked in a block-Hadamard basis
+  if (pf_ep_ && (ms_.shape.rot || cfg_.w_fp8)) throw std::invalid_argument("qwen38 model: the EP2 prefill runs int4 experts in the plain basis");
   ms_.shape.w4_bias = opt.prefill_moe_bias;  // read only by the prefill W4A16 block gate_up
   // decode W4A8 (the prefill path's numerics; tp only); by default as the checkpoint was tuned
   ms_.shape.a8 = (opt.decode_moe_a8 < 0 ? cfg_.act_bits == 8 : opt.decode_moe_a8 != 0) && opt.moe_tp;
@@ -417,7 +439,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         K.pf.ple.a8 = K.pf.a8;
         K.pf.moe.da8 = K.pf.a8;
       }
-      if (ms_.shape.tp) {
+      if (ms_.shape.tp || pf_ep_) {  // (EP2 prefill: moe_rows over whole experts)
         const auto msh = ms_.shape_of(c);
         const int R = static_cast<int>(rows);
         const auto z = k::moe_rows_sizes(msh, R, ms_.w[c][0].router.n);
@@ -541,7 +563,18 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         r.sel = static_cast<int32_t *>(dev(rr * k::kQsaTopBlocks * 4));
         r.sel_n = static_cast<int32_t *>(dev(rr * 4));
         r.score = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_)) / k::kQsaRows * B * 4));
-        r.part = static_cast<float *>(dev(k::qsa_part_floats(qs_.shape_of(c)) / k::kQsaRows * B * 4));
+        // XEN_QSA_PF_BATCH: rows per prefill attention launch (a multiple of 64; default 64): partials for that many rows at
+        // the 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head), and for 64 rows at the decode's tiling
+        // (XEN_QSA_PF_TILES=1, 33 slots)
+        size_t pb = B;
+        if (const char *e = util::env_value("XEN_QSA_PF_BATCH")) {
+          const long v = std::atol(e);
+          if (v < static_cast<long>(B) || v % static_cast<long>(B)) throw std::invalid_argument("XEN_QSA_PF_BATCH: a multiple of 64 rows");
+          pb = std::min(static_cast<size_t>(v), (rows + B - 1) / B * B);
+        }
+        r.part = static_cast<float *>(dev(std::max(k::qsa_part_floats_tiles(qs_.shape_of(c), static_cast<int>(pb), k::kQsaPfTiles),
+                                                   k::qsa_part_floats_tiles(qs_.shape_of(c), static_cast<int>(B), 1)) * 4));
+        r.part_rows = static_cast<int>(pb);
         if (qsh.kv_ways() > 1) {  // the split's merge states and mailbox for a call's rows (lanes by row offset)
           const int RR = static_cast<int>(rr);
           r.pend = static_cast<float *>(dev(k::qsa_pair_floats(RR, qsh.hq()) * 4));
@@ -783,6 +816,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // A baked model's prepacked TP blobs (native_blob_dir), when they match
   // this load (TP over 2 cards); otherwise the GPTQ tensors are read and packed.
   if (opt.moe_tp && nc_ == 2) so.native_dir = native_blob_dir(dir).value_or("");  // TP2's halves only
+  if (ep_.on()) so.ep = &ep_;
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
@@ -806,7 +840,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (known) {
       ls_.free_after_dense_gib = free_now / 1073741824.0;
       room = free_now - (opt.reserve_gib + ls_.onednn_gib) * 1073741824.0;
-      fit = std::clamp<int64_t>(static_cast<int64_t>(room / static_cast<double>(stride)), 0, per_total);
+      int64_t reps = 0;  // EP2 replicas per card (VRAM beside the card's own experts)
+      if (ep_.on())
+        for (size_t k2 = 0; k2 < ep_.place.size(); ++k2) reps += ep_.place[k2] == 2;
+      reps /= 2;
+      fit = std::clamp<int64_t>(static_cast<int64_t>(room / static_cast<double>(stride)) - reps, 0, per_total);
     }
     // Some experts stay cold: the prefill's cold-expert stage, the live exchange's spare blobs and the prefill's
     // layer-ahead fetch buffers, out of the hot experts (allocated now, so the count below sees them). The exchange and
@@ -901,6 +939,29 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.tab = static_cast<const uint8_t **>(fab.alloc(c, t.size() * 8));
     K.mem.push_back(K.tab);
     fab.compute(c).memcpy(K.tab, t.data(), t.size() * 8).wait();
+    if (pf_ep_) {  // EP2 prefill: [layer][experts] the card's own blobs (each in VRAM) and its replicas; the placement
+      const int E = cfg_.experts;
+      std::vector<const uint8_t *> et(static_cast<size_t>(L) * E, nullptr);
+      std::vector<int8_t> ep(static_cast<size_t>(L) * E);
+      for (int l = 0; l < L; ++l)
+        for (int e = 0; e < E; ++e) {
+          const size_t k2 = static_cast<size_t>(l) * E + e;
+          ep[k2] = static_cast<int8_t>(ep_.at(l, e));
+          if (experts_->owner(e) == c) {
+            bool hot = false;
+            et[k2] = experts_->blob(l, e, &hot);
+            if (!hot) throw std::runtime_error("qwen38 model: the EP2 prefill needs every expert in VRAM (raise --hot)");
+          } else {
+            et[k2] = experts_->replica(l, e, c);  // (null: the other card's alone; group() never gives it here)
+          }
+        }
+      K.ep_tab = static_cast<const uint8_t **>(fab.alloc(c, et.size() * 8));
+      K.mem.push_back(K.ep_tab);
+      K.ep_place = static_cast<int8_t *>(fab.alloc(c, ep.size()));
+      K.mem.push_back(K.ep_place);
+      fab.compute(c).memcpy(K.ep_tab, et.data(), et.size() * 8).wait();
+      fab.compute(c).memcpy(K.ep_place, ep.data(), ep.size()).wait();
+    }
     if (K.pf.moe.stage_cap > 0 || opt.moe_cpu.mode != "off" || pf_fetch_cap_ > 0) {  // cold flags for the prefill staging, the fetch and the CPU path
       std::vector<uint8_t> cf(static_cast<size_t>(L) * per, 0);
       for (int l = 0; l < L; ++l)

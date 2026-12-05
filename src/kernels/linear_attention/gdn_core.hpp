@@ -24,7 +24,7 @@ constexpr int kOutKSplit = 8;  // out_proj [hidden][val_w]: its k split
 // on uncompressed memory).
 inline constexpr auto kStateStore = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::uncached>};
 
-template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE>
+template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE, bool NOSAVE>
 class GdnCoreK;
 
 template <int N>
@@ -82,7 +82,7 @@ inline esimd::simd<float, VR> conv4(esimd::simd<float, VR * kGdnTaps> wt, const 
   return esimd::simd<float, VR>(__builtin_elementwise_fma(w3.data(), u.data(), r.data()));
 }
 
-template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE = false>
+template <int VR, bool SWISH, int NR, int NP, int ABI, int KM, bool TREE = false, bool NOSAVE = false>
 sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                  bf16 *core_out) {
   constexpr int kItems = kD / VR;
@@ -91,7 +91,10 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   constexpr int kStageF = 2 * kM * 3 * kD, kConvF = kTMax * 3 * kD, kOF = kM * kD, kAbF = kItems * 2 * kM;
   // TREE: + one saved state of the head (aux bit 48: a tree's only saved row) after the rest. Not
   // in the 16-row instance (its stage and conv rows fill the shared local memory: every saved state goes to tree_S)
-  constexpr bool kSaveSlm = TREE && KM <= 8;
+  // NOSAVE (gdn_core8.cpp's core_launch8_tree_nosave, XEN_GDN_TREE_NOSAVE=1): the saved state goes to tree_S as the 16-row
+  // instance's does: the 64 KB would hold the 8-row tree core to one work-group per Xe core (the 27B production's xq.19: 8-row trees
+  // 73 -> 47 us a call at one user)
+  constexpr bool kSaveSlm = TREE && KM <= 8 && !NOSAVE;
   constexpr int kSaveF = kSaveSlm ? kD * kD : 0;
   constexpr int kSlm = (kStageF + kConvF + kOF + kAbF + kSaveF) * static_cast<int>(sizeof(float));
   constexpr int kConvBase = kStageF, kOBase = kStageF + kConvF, kAbBase = kStageF + kConvF + kOF, kSaveBase = kAbBase + kAbF;  // floats
@@ -113,7 +116,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   const int seg_code = st.seg_rows;  // seg_het = unequal segments (records give each one's rows)
   const bf16 *conv = w.conv, *alog = w.a_log, *dtb = w.dt_bias, *nw = w.norm, *wa = w.a, *wb = w.b;
   float *treeS = st.tree_S;
-  return q.parallel_for<GdnCoreK<VR, SWISH, NR, NP, ABI, KM, TREE>>(
+  return q.parallel_for<GdnCoreK<VR, SWISH, NR, NP, ABI, KM, TREE, NOSAVE>>(
       sycl::nd_range<2>({static_cast<size_t>(nseg), static_cast<size_t>(vh) * kItems}, {1, kItems}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
         // a (segment, value head) grid: the ids come from the launch, not from a division by the run-time head count in every item
@@ -448,13 +451,13 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
 }
 
 // The core's compile-time shape for this call: NR / NP 1 or kM, ABI = hidden / 512 when it is 8 or 10.
-template <bool SWISH, int NR, int NP, int KM, bool TREE = false>
+template <bool SWISH, int NR, int NP, int KM, bool TREE = false, bool NOSAVE = false>
 sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                      bf16 *core_out) {
   constexpr int kPerIter = (kD / kVR) * 16;  // a / b elements per iteration of the work-group
-  if (s.hidden == 10 * kPerIter) return core<kVR, SWISH, NR, NP, 10, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
-  if (s.hidden == 8 * kPerIter) return core<kVR, SWISH, NR, NP, 8, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
-  return core<kVR, SWISH, NR, NP, 0, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
+  if (s.hidden == 10 * kPerIter) return core<kVR, SWISH, NR, NP, 10, KM, TREE, NOSAVE>(q, s, rows, x, w, st, parity, ystep, core_out);
+  if (s.hidden == 8 * kPerIter) return core<kVR, SWISH, NR, NP, 8, KM, TREE, NOSAVE>(q, s, rows, x, w, st, parity, ystep, core_out);
+  return core<kVR, SWISH, NR, NP, 0, KM, TREE, NOSAVE>(q, s, rows, x, w, st, parity, ystep, core_out);
 }
 template <bool SWISH, int KM>
 sycl::event core_launch_km(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
@@ -475,6 +478,10 @@ sycl::event core_launch8(sycl::queue &q, const GdnShape &s, int rows, const bf16
 template <bool SWISH>
 sycl::event core_launch8_tree(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity,
                               const float *ystep, bf16 *core_out);
+// The same without the saved state's SLM (the saved state in tree_S; gdn_core8.cpp)
+template <bool SWISH>
+sycl::event core_launch8_tree_nosave(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity,
+                                     const float *ystep, bf16 *core_out);
 // The 16-row tree instance (segments or replays past 8 rows: a 16-row tree, the step after one;
 // records, a 16-row log; chains run its chain loop; gdn_core16.cpp)
 template <bool SWISH>

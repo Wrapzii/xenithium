@@ -1,9 +1,11 @@
 // Xenithium · Gated DeltaNet decode block.
 #include "xenithium/kernels/linear_attention/gdn.hpp"
+#include "xenithium/kernels/linear_attention/gdn_xrv.hpp"
 #include "linear_attention/gdn_core.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -24,6 +26,9 @@ sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 
   const int sr = st.seg ? seg_size(rows, st.seg_rows) : rows;
   // segments or replays past 8 rows (a 16-row tree, the step after one)
   if (sr > kGdnMaxRows || st.accept_max > kGdnMaxRows) return core_launch16_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
+  // XEN_GDN_TREE_NOSAVE=1: the 8-row tree core without the saved state's 64 KB of SLM (two work-groups per Xe core; the state goes to tree_S)
+  static const bool nosave = [] { const char *e = std::getenv("XEN_GDN_TREE_NOSAVE"); return e && e[0] && e[0] != '0'; }();
+  if (st.tree && nosave) return core_launch8_tree_nosave<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
   if (st.tree) return core_launch8_tree<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
   if (sr > kGdnRows || st.accept_max > kGdnRows) return core_launch8<SWISH>(q, s, rows, x, w, st, parity, ystep, core_out);
   return core_launch_km<SWISH, kGdnRows>(q, s, rows, x, w, st, parity, ystep, core_out);
@@ -75,6 +80,17 @@ GdnEvents gdn_decode(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
+
+namespace xrv {
+sycl::event gdn_core(sycl::queue &q, const GdnShape &s, int rows, const gdn_bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
+                     gdn_bf16 *core_out) {
+  if (!st.seg || !ystep || !core_out || !x || rows < 1 || rows > kMaxRows || w.qkvz.n < s.qkvz_n() || !w.a || !w.b || !w.conv || !w.a_log || !w.dt_bias ||
+      !w.norm || s.k_dim != kD || s.v_dim != kD || s.cards != 1 || s.v_heads % s.k_heads || !seg_rows_ok(rows, st.seg_rows, kSegRec) ||
+      seg_size(rows, st.seg_rows) > st.log_rows || st.accept_max > st.log_rows || (st.tree && !st.tree_S))
+    throw std::invalid_argument("xrv gdn_core: records, projections, the core's weights, one card, segments within the log");
+  return s.swish ? core_launch<true>(q, s, rows, x, w, st, parity & 1, ystep, core_out) : core_launch<false>(q, s, rows, x, w, st, parity & 1, ystep, core_out);
+}
+}  // namespace xrv
 
 // ---- host reference ------------------------------------------------------------------------------
 namespace {

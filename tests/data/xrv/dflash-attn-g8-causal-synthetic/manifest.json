@@ -1,0 +1,22 @@
+{
+  "schema": "org.xenithium.xrv.fixture",
+  "schema_version": 2,
+  "fixture_id": "dflash-attn-g8-causal-synthetic",
+  "kernel": {"id": "dflash.attention.g8", "version": 1, "implementation": "xenithium::kernels::df_attn (causal)"},
+  "operation": {"rows": 8, "seg_rows": 8, "start": 3000, "q_heads": 8, "kv_heads": 1, "window": 2048, "ring": 2080, "causal": true, "slot": 0},
+  "tp": {"rank": 0, "size": 2},
+  "masks": [],
+  "mutable_state": [],
+  "model_fingerprint": {"model": "none (synthetic)", "shape": "RadixArk/Qwen4-35B-A3B-Dflash2: 16 q / 2 kv heads of 128, block 8, window 2048, causal, selector rank 256, top 16"},
+  "runtime_fingerprint": {"generator": "tools/xrv/dflash_ref.cpp"},
+  "reference": {"independent": true, "source": "float64 softmax attention over the ring's window keys (clipped at 0, position p at p % ring) and block keys 0..j, bf16(o / l)", "tolerance": {"scaled_error_max": 0.015625, "bf16_mismatch_fraction_max": 0.01}},
+  "provenance": {"origin": "synthetic", "seed": 61},
+  "tensors": {
+    "query": {"file": "query.u16le", "dtype": "uint16", "shape": [8, 8, 128], "byte_order": "little", "size_bytes": 16384, "sha256": "7e6b72f0c5ff2a8840b8529d479356fd1eab6232a37a597df5589eaa5afd3a20"},
+    "block_keys": {"file": "block_keys.u16le", "dtype": "uint16", "shape": [8, 1, 128], "byte_order": "little", "size_bytes": 2048, "sha256": "461fb9a8d801cd6df45f726a6811f1c3f17ee2984bc7d1a834b625ba0a3ba854"},
+    "block_values": {"file": "block_values.u16le", "dtype": "uint16", "shape": [8, 1, 128], "byte_order": "little", "size_bytes": 2048, "sha256": "56f16cd7380d012bfa50377eeca87665933a6f0a0f7b7004524fb49d9102d2ef"},
+    "ring_keys": {"file": "ring_keys.u16le", "dtype": "uint16", "shape": [2080, 1, 128], "byte_order": "little", "size_bytes": 532480, "sha256": "9f37193f8fb94a7462ac81d755075f108bf2aa777df119031207a56784fe65f6"},
+    "ring_values": {"file": "ring_values.u16le", "dtype": "uint16", "shape": [2080, 1, 128], "byte_order": "little", "size_bytes": 532480, "sha256": "35f44bee8a1157e59ea49b061a44c28a796734177ad0d0aa149a52b728d877a3"},
+    "expected_output": {"file": "expected_output.u16le", "dtype": "uint16", "shape": [8, 8, 128], "byte_order": "little", "size_bytes": 16384, "sha256": "94e3547b69c506b4b0e64bed3b95eb17c41fd9c4df7e21ec509abf5cd8fb4a8e"}
+  }
+}
