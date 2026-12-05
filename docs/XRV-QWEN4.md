@@ -406,6 +406,27 @@ Form 3 (XEN_QSA_PF_XMX=3, built) takes the integer P V row and skips the packed-
 - Risk: the u8 x s4 operand layout. B dword (k / 8) 16 + n holds 8 consecutive k, as qsa_pf.cpp's k4v4 scores assume.
   That layout has only indirect GPU evidence; test_qsa and the replays at =3 settle it.
 
+### Forms 2 and 3: register pressure and schedule (the disassembly, measured)
+
+`ocloc disasm` of the AOT device images (bmg, both forms at 128 GRF, before the switches below):
+- both kernels use 640 B of scratch per thread; 167 scratch messages each (7 stores, 160 fills), all inside the step
+  loop's scores phase (A);
+- phase A is ~1,570 instructions per 16-token step, ~1,080 of them movs, for 24 DPAS; phase C is ~920 (pf2: 648 movs,
+  no DPAS; pf3: 475 movs, 12 DPAS, the nibble transpose's shifts / bfn / sel);
+- the source: A loads each token's 32-dword half row (16 x 128 B, 32 GRF) and builds every B operand by a strided copy
+  per dword row (16 movs per row, 8 rows per dim group). The half rows, the three accumulators (24 GRF), the output
+  (32 GRF) and the q operands do not fit 128 GRF, so the half rows spill.
+
+Two switches (A / B, read per call; both keep the bits):
+- XEN_QSA_PF_KG=1: the B operand per dim group by one LSC gather (16 lanes = the item's tokens, 8 dwords each). The
+  load's element-major order is the operand's [dword row][token]: no half rows, no copy, 8 GRF per group.
+- XEN_QSA_PF_PREF=0 / 1 / 2: none, K and V to L1 (the default), K to L1 and V to L2 only (V is read once per step, so
+  L1 may be better spent on K).
+
+`xb9` builds them and prints each instance's GRF, scratch and step-loop counts from its disassembly. `xw6` runs
+test_qsa at KG=1 and the replays per form x (KG, PREF), each byte-compared with the default's output. Gain: not
+measured (estimate: phase A's movs fall from ~1,080 to ~100 per step; the time depends on the gather's latency).
+
 What the GPU has to show (the window scripts):
 - test_qsa at XEN_QSA_PF_XMX=0 / 1 / 2 / 3;
 - XRV replays of both fixtures and two 2,048-row timing fixtures, at full selection and at chunk 0, each per form;
