@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
   auto dev = [&](size_t n, const void *src) {
     void *p = sycl::malloc_device(std::max<size_t>(n, 64), q);
     if (!p) fail("device allocation");
-    q.memcpy(p, src, n);
+    q.memcpy(p, src, n).wait();  // (the sources are loop-scoped host vectors: an async copy read them after they were freed)
     return p;
   };
   const auto pt = read_tensor(dir, man, "page_table", static_cast<size_t>(P) * 4);
