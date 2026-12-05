@@ -240,13 +240,13 @@ back per layer?
   - `--moe-tp 0` is a static EP2: whole-expert blobs (`expert_card_layout(..., tp = false)`, the full layout: gate|up in
     the s4 order as [128-k group][64 tiles: 32 gate, 32 up][1 KB], down in the nibble order as [k / 128][128 tiles][1 KB]).
   - Prefill there runs the decode kernels on 4-row slices.
-- **The fused kernel at 512 columns (design, not written).** Same structure as the TP kernel, with these changes:
-  - 32 gate|up tile pairs per tile, 2 per thread at 16 threads, so 32 rows (the accumulators of 32 rows x 32 columns x 2
-    are 128 GRF; 64 rows would not fit);
-  - h in four 128-k segments;
-  - down's 32-k piece g at codes + (g / 4) x 128 KB + t x 1 KB + (g % 4) x 256 (the full layout's blocks) instead of
-    the TP cut's 64-k pieces;
-  - SLM about 33 KB at 32 rows.
+- **The fused kernel at 512 columns (written: `moe_rows_fused8` form `kMoeFusedEp`).** The TP kernel's body,
+  templated on the column tiles (NT 16 / 32) and the down pieces per blob piece (SUB 2 / 4):
+  - 32-row tiles; each of the 16 threads owns gate|up tiles j and j + 16 (the accumulators of 32 rows x 32 columns x 2
+    are 128 GRF, as the TP kernel's 64-row form);
+  - h in four 128-k segments (the amax over each segment's 8 tiles);
+  - down's 32-k piece g at codes + (g / 4) x 128 KB + t x 1 KB + (g % 4) x 256 (the full layout's 1 KB blocks);
+  - SLM 33,792 bytes.
 - **The row exchange:** unchanged. Each card still produces an fp32 partial for every row (the sum over its experts),
   and `pair_split_finish` (with the fused own-row sum above) sums the two cards' partials. Same bytes as today.
 - **Numerics:** each assignment's y becomes one bf16 of the whole down sum instead of two half-sums summed in fp32. That
@@ -280,7 +280,39 @@ back per layer?
   - a per-layer owner map in `group()` (ids -> card) for the hot-R placement.
 - **Verdict:** worth building after the fused TP kernel and the KL bar, and only if EP decode is not slower or the 7.7 GB
   can be spared. Static-greedy placement from route counts gets within 2 % of dynamic in this model; hot-16 replication
-  gets within 0.3 %.
+  gets within 0.3 %. (The VRAM column counts R / 2 replicas per card: the hot experts' primaries split over the cards.)
+
+### EP2 prefill: the implementation (flags; GPU unverified)
+
+Everything is off by default and sits behind `--moe-tp 0`:
+- **`moe_rows` EP mode** (`MoeRowsScratch::ep_place`, the layer's [experts] placement: 0 / 1 = the card, 2 = both):
+  - `group()` lists the card's assignments only; the other card's slots read -1, which the combine and the own-row sum
+    skip.
+  - A replicated expert goes to one card per call: rows descending (ties by id) onto the card with fewer assigned rows
+    (ties: card 0), from the rows per expert. Both cards see the same counts, so they decide alike.
+  - The blob table is [experts] by id; the fused kernel runs form `kMoeFusedEp`; split mode, two cards, W4A8 only.
+- **Placement** (`EpPlace`, `ModelOptions::moe_ep_place`, probe `--moe-ep-place F`): per layer a permutation, so card c
+  still holds ids [128 c, 128 c + 128) and decode's EP route and blob table work unchanged.
+  - The loader packs checkpoint expert perm[id] as id; the router's rows are permuted the same way at load
+    (`dense_permute_rows_bf16`).
+  - Replicas sit after the card's hot blobs in its layer allocation and need every expert in VRAM.
+  - `xenithium-xrv-moe-ep2-emu --trace F --place-out P --place-hot 16` writes the file from a route trace: the 16
+    hottest replicated (primaries 8 per card), the rest static greedy by rows.
+  - Ties between equal router logits now pick the lower new id.
+- **The EP2 prefill** (`ModelOptions::prefill_moe_ep`, probe `--pf-moe-ep 1`, with `--moe-tp 0 --pf-moe-a8 1`): calls
+  with the split sum (24+ rows) run `moe_rows` over whole experts (`Card::ep_tab` / `ep_place` per layer). Shorter
+  calls run the decode slices as before.
+- **Invariance:** a row's bits do not depend on the call under a static placement (0 / 1 only). With replicas, a
+  replicated expert's card depends on the call's rows, so the order of the two partials' terms changes with the call.
+- **CPU proof (measured, `xenithium-xrv-moe-fused-emu`, 128 rows, Zipf S 1 A 20):**
+  - Both cards, static by id and static greedy + hot 16: y, h, hq and hs bit-identical to the plain loop in blk8's
+    order over 512 columns.
+  - Every assignment on exactly one card (513 / 511 with hot 16; 484 / 540 by id).
+  - p0 + p1 against float64 W4A8: rel rms 1.60e-3 (TP2: 1.59e-3); against TP2's p0 + p1: 2.25e-3, the bf16 y of one
+    whole sum instead of two halves.
+  - A planted error (the TP cut's down pieces on the full layout) flips 460k of 1M y values.
+- **GPU check:** `xw5`.
+
 
 ## The XMX prefill kernel's failure: root cause
 
