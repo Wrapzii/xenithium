@@ -92,6 +92,9 @@ Totals of the FP8 checkpoint, by tensor category:
 
 ## Serving
 
+The fastest launch we have (the DFlash 2 drafter with `--drafter-feat-tap 1`, the XMX prefill switches) is in
+[qwen4-run.md](qwen4-run.md).
+
 Presets: `models/presets/qwen4-35b-a3b.env` (the int4 checkpoint at `~/models/qwen4-35b-a3b-w4a16`) and
 `qwen4-35b-a3b.tp2.env` (two cards).
 
