@@ -32,6 +32,7 @@ class Qwen3Parser final : public text::OutputParser {
   void finish(std::vector<text::Delta> &out) override {
     out_ = &out;
     if (thinking_) lex1_.finish([&](Lit k, std::string_view t) { pass1(k, t); });
+    if (probing_) end_probe();
     lex2_.finish([&](Lit k, std::string_view t) { pass2(k, t); });
     flush_hold();
     if (s2_ != kContent) end_call();  // a call cut off by the end of generation still counts
@@ -55,22 +56,44 @@ class Qwen3Parser final : public text::OutputParser {
   enum S2 : uint8_t { kContent, kPreamble, kName, kArgs, kBetween };
 
   // Pass 1: reasoning runs to </think>, or to <tool_call> (an implicit end; the tag stays in
-  // the content). <think> inside reasoning and every later </think> are dropped, as are special
-  // tokens; tool markup is plain text here.
+  // the content), or to `<function=NAME>` for one of the request's tools. <think> inside reasoning and every later
+  // </think> are dropped, as are special tokens; other tool markup is plain text here.
   void pass1(Lit k, std::string_view t) {
     if (k == kSpecial) return;
     if (s1_ == kReasoning) {
       if (k == kThinkStart) return;
+      // A call can also arrive inside the thinking block, as `<function=NAME>` with no `</think>` and no
+      // `<tool_call>`. When NAME is one of the request's tools that is an implicit end of reasoning too; the
+      // prefix and name are held until the `>` shows which. With no tools, or another name, it stays reasoning text.
+      if (probing_) {
+        if (k == kText && probe_.size() < 128) return void(probe_ += t);
+        if (k == kCloseAngle && known_name(std::string_view(probe_).substr(10))) {
+          s1_ = kAfter;
+          probing_ = false;
+          pass2_text(probe_ + std::string(t));
+          return;
+        }
+        end_probe();
+      }
+      if (k == kFuncPrefix && !names_.empty()) return void(probing_ = true), void(probe_ = t);
       if (k == kThinkEnd || k == kToolStart) {
         s1_ = kAfter;
         if (k == kToolStart) pass2_text(t);
         return;
       }
-      if (!out_->empty() && out_->back().kind == text::Delta::reasoning) out_->back().text += t;
-      else out_->push_back({text::Delta::reasoning, std::string(t), 0});
+      reasoning_text(t);
       return;
     }
     if (k != kThinkEnd) pass2_text(t);
+  }
+
+  void reasoning_text(std::string_view t) {
+    if (!out_->empty() && out_->back().kind == text::Delta::reasoning) out_->back().text += t;
+    else out_->push_back({text::Delta::reasoning, std::string(t), 0});
+  }
+  void end_probe() {  // not a call to a request tool: the held text is reasoning
+    probing_ = false;
+    reasoning_text(probe_);
   }
 
   void pass2_text(std::string_view t) {
@@ -315,9 +338,9 @@ class Qwen3Parser final : public text::OutputParser {
   std::string name_, args_, pre_;  // the open call (pre_: its preamble, a JSON call's body)
   std::vector<std::string> names_;  // the request's tool names
   std::string hold_;  // content held while it may be a prefix-less call's `=NAME>` line
-  bool gt_ = false, line_start_ = true, in_param_ = false;
+  bool gt_ = false, line_start_ = true, in_param_ = false, probing_ = false;  // probing_: pass 1 holds `<function=NAME` in probe_
   bool open_ = false, tool_seen_ = false, named_ = false, called_ = false, emitted_ = false;
-  std::string held_, after_;
+  std::string held_, after_, probe_;
   int calls_ = 0;
 };
 

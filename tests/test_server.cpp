@@ -96,8 +96,9 @@ const char *kAdded[] = {"<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<
                         "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|video_pad|>"};  // the image and video placeholders
 constexpr int kVocab = 256 + 11;
 
-std::string write_tokenizer_dir() {
-  const auto dir = std::filesystem::temp_directory_path() / ("xen-test-server-" + std::to_string(::getpid()));
+// think_special: <think>, </think>, <tool_call> and </tool_call> are special tokens, as in a qwen4 checkpoint.
+std::string write_tokenizer_dir(bool think_special = false) {
+  const auto dir = std::filesystem::temp_directory_path() / ("xen-test-server-" + std::to_string(::getpid()) + (think_special ? "-special" : ""));
   std::filesystem::create_directories(dir);
   std::string v = "{";
   for (int b = 0; b < 256; ++b) {
@@ -112,7 +113,7 @@ std::string write_tokenizer_dir() {
     added += "{\"id\":" + std::to_string(256 + i) + ",\"content\":";
     json::write_string(kAdded[i], added);
     added += std::string(",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":") +
-             (i < 2 || i >= 6 ? "true" : "false") + "}";
+             (i < 2 || i >= 6 || think_special ? "true" : "false") + "}";
   }
   added += "]";
   const std::string re =
@@ -3565,6 +3566,101 @@ void test_responses_tools(const std::string &tokdir) {
          "server: /v1/responses stream: function_call item added, argument deltas, arguments done, completed");
 }
 
+// A checkpoint whose think / tool_call tags are special tokens: the chat split still happens (the detokenizer keeps the parser's
+// markup), a call inside the thinking block is returned when the request has tools and stays reasoning when it has none, and
+// reasoning_effort "off" renders the empty think block and answers in content.
+void test_chat_special_markup() {
+  const std::string tokdir = write_tokenizer_dir(true);
+  text::Tokenizer tok;
+  std::string err;
+  const bool loaded = tok.load(tokdir, err);
+  std::filesystem::remove_all(tokdir);
+  if (!loaded) return;
+  const std::string tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
+                            "\"properties\":{\"city\":{\"type\":\"string\"}}}}}]";
+  const std::string msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
+  auto serve = [&](const char *format, const std::string &script, const std::function<void(Running &, RecEngine &)> &run) {
+    const auto chat = text::open_chat_format(format);
+    core::StubConfig sc;
+    sc.model.name = "test-model";
+    sc.model.max_model_len = 4096;
+    sc.script = tok.encode(script);
+    sc.script.push_back(tok.token_id("<|im_end|>"));
+    sc.eos_ids = {tok.token_id("<|im_end|>")};
+    sc.step_ms = 1;
+    sc.tokens_per_step = 3;
+    sc.slots = 2;
+    core::StubEngine stub(sc);
+    RecEngine rec(stub);
+    Running r;
+    start_server(r, rec, tok, chat.get());
+    run(r, rec);
+  };
+  struct Out {
+    std::string reasoning, content, finish;
+    int calls = 0;
+  };
+  auto ask = [&](Running &r, const std::string &body) {
+    Out o;
+    const auto v = post(r.base + "/v1/chat/completions", body);
+    const json::Value *c = v.get_array("choices");
+    const json::Value *m = c && !c->arr.empty() ? c->arr[0].get_object("message") : nullptr;
+    if (!m) return o;
+    if (const std::string *x = m->get_string("reasoning")) o.reasoning = *x;
+    if (const std::string *x = m->get_string("content")) o.content = *x;
+    if (const std::string *x = c->arr[0].get_string("finish_reason")) o.finish = *x;
+    if (const json::Value *tc = m->get_array("tool_calls")) o.calls = static_cast<int>(tc->arr.size());
+    return o;
+  };
+  serve("qwen38", "Let me think.</think>The answer is 4.", [&](Running &r, RecEngine &) {
+    const Out o = ask(r, "{" + msgs + ",\"max_tokens\":64}");
+    expect(o.reasoning == "Let me think." && o.content == "The answer is 4.",
+           "server: chat with special think tags splits reasoning and content (\"" + o.reasoning + "\" / \"" + o.content + "\")");
+    const auto res = xenithium::http::request("POST", r.base + "/v1/chat/completions", "{" + msgs + ",\"max_tokens\":64,\"stream\":true}", 30);
+    bool done = false;
+    std::string reasoning, content;
+    for (const auto &e : sse(res.body, done))
+      if (const json::Value *c = e.get_array("choices"); c && !c->arr.empty())
+        if (const json::Value *d = c->arr[0].get_object("delta")) {
+          if (const std::string *x = d->get_string("reasoning")) reasoning += *x;
+          if (const std::string *x = d->get_string("content")) content += *x;
+        }
+    expect(reasoning == "Let me think." && content == "The answer is 4.",
+           "server: streamed chat with special think tags splits reasoning and content (\"" + reasoning + "\" / \"" + content + "\")");
+  });
+  const std::string inline_call = "Let me check.\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
+  serve("qwen38", inline_call, [&](Running &r, RecEngine &) {
+    const Out with = ask(r, "{" + msgs + "," + tools + ",\"max_tokens\":200}");
+    expect(with.calls == 1 && with.finish == "tool_calls" && with.content.empty(),
+           "server: a call inside the thinking block is returned when the request has tools (" + std::to_string(with.calls) + " calls, " + with.finish + ")");
+    const auto res = xenithium::http::request("POST", r.base + "/v1/chat/completions", "{" + msgs + "," + tools + ",\"max_tokens\":200,\"stream\":true}", 30);
+    bool done = false;
+    std::string args, finish;
+    for (const auto &e : sse(res.body, done))
+      if (const json::Value *c = e.get_array("choices"); c && !c->arr.empty()) {
+        if (const std::string *f = c->arr[0].get_string("finish_reason")) finish = *f;
+        if (const json::Value *d = c->arr[0].get_object("delta"))
+          if (const json::Value *tc = d->get_array("tool_calls"); tc && !tc->arr.empty())
+            if (const json::Value *fn = tc->arr[0].get_object("function"); fn && fn->get_string("arguments")) args += *fn->get_string("arguments");
+    }
+    expect(finish == "tool_calls" && args == "{\"city\": \"Paris\"}", "server: streamed, a call inside the thinking block is returned (" + finish + ", " + args + ")");
+    const Out without = ask(r, "{" + msgs + ",\"max_tokens\":200}");
+    expect(without.calls == 0 && without.finish == "stop" && without.reasoning.find("<function=get_weather>") != std::string::npos,
+           "server: with no tools a call inside the thinking block stays reasoning (" + std::to_string(without.calls) + " calls)");
+  });
+  serve("qwen4", "The answer is 4.", [&](Running &r, RecEngine &rec) {
+    const Out o = ask(r, "{" + msgs + ",\"reasoning_effort\":\"off\",\"max_tokens\":64}");
+    std::string prompt;
+    {
+      std::lock_guard<std::mutex> lk(rec.mu);
+      if (!rec.got.empty())
+        for (int32_t t : rec.got.back().first) tok.decode_piece(t, prompt, false);
+    }
+    expect(prompt.size() > 15 && prompt.compare(prompt.size() - 15, 15, "<think></think>") == 0 && o.content == "The answer is 4." && o.reasoning.empty(),
+           "server: reasoning_effort off disables thinking on qwen4 (prompt ends \"" + prompt.substr(prompt.size() > 40 ? prompt.size() - 40 : 0) + "\", content \"" + o.content + "\")");
+  });
+}
+
 // Calls the qwen3_xml reference parser loses (a Hermes JSON body in <tool_call>, a call missing its `<function`
 // prefix) come back as tool calls with finish_reason tool_calls, streamed and not.
 void test_chat_tool_recovery(const std::string &tokdir) {
@@ -5161,6 +5257,7 @@ int main() {
   test_responses(dir);
   test_responses_tools(dir);
   test_chat_tool_recovery(dir);
+  test_chat_special_markup();
   test_cached_usage(dir);
   test_prepare(dir);
   std::filesystem::remove_all(dir);

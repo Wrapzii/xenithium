@@ -315,6 +315,21 @@ void recovery_cases(const text::ChatFormat &fmt) {
   // With no tools in the request the prefix-less form stays text.
   recovery_case(fmt, "missing_prefix_no_tools", false, nullptr, "=terminal>\n<parameter=command>\nls\n</parameter>",
                 want_of("", "=terminal>\n<parameter=command>\nls\n</parameter>", {}));
+  // (D) a call to one of the request's tools inside the thinking block (no </think>, no <tool_call>) ends the reasoning.
+  const std::string inline_call = "Checking.\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>";
+  const Parsed ls = want_of("Checking.\n", "", {{"terminal", "{\"command\": \"ls\"}"}});
+  recovery_case(fmt, "call_in_thinking", true, t, inline_call, ls);
+  recovery_case(fmt, "call_in_thinking_cut", true, t, "Checking.\n<function=terminal>\n<parameter=command>\nls", want_of("Checking.\n", "", {{"terminal", "{}"}}));
+  // ... another name stays reasoning (the reference does too), and so does a name cut off before its `>`.
+  recovery_case(fmt, "call_in_thinking_unknown_name", true, t, "a <function=x> b</think>c", want_of("a <function=x> b", "c", {}));
+  recovery_case(fmt, "call_in_thinking_cut_name", true, t, "a <function=termin", want_of("a <function=termin", "", {}));
+  // ... with no tools the same text stays reasoning.
+  recovery_case(fmt, "call_in_thinking_no_tools", true, nullptr, inline_call, want_of(inline_call, "", {}));
+  // ... and the ordinary endings are unchanged: </think> then a call, <tool_call> inside the thinking block.
+  recovery_case(fmt, "call_after_think_end", true, t, "Checking.</think>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>",
+                want_of("Checking.", "", {{"terminal", "{\"command\": \"ls\"}"}}));
+  recovery_case(fmt, "tool_call_in_thinking", true, t,
+                "Checking.\n<tool_call>\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>", ls);
 }
 
 std::string default_golden(const char *file) {
