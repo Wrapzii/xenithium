@@ -215,6 +215,27 @@ const char *brief_of(std::string_view key) {
        "Gives: + prompt reading and decode speed when the model's drive is slow at random reads.\n"
        "Takes: - disk space for the copies (Qwen4-35B-A3B FP8: 21 GB in 11 files).\n"
        "Output: the same."},
+      {"XEN_PLE_HOT",
+       "qwen38: the n-gram (PLE) table's hot-row cache, a ranked row list written by `xenithium-bake ple-rank`. The listed rows stay in memory (loaded from the list's `.rows` sidecar, else one scan of the table); only the other rows are read from disk.\n"
+       "\n"
+       "`empty`  off\n"
+       "`a file`  that ranked list\n"
+       "\n"
+       "Gives: + prompt reading and decode speed when the table's drive is slow at random reads.\n"
+       "Takes: - host RAM: about 1 GiB at the default row count (XEN_PLE_HOT_ROWS).\n"
+       "Output: the same."},
+      {"XEN_PLE_HOT_ROWS",
+       "qwen38: how many of the XEN_PLE_HOT list's rows the hot-row cache keeps, most used first.\n"
+       "\n"
+       "`empty`  8,388,608 (about 1.03 GiB of int8 rows)\n"
+       "\n"
+       "Output: the same."},
+      {"XEN_PLE_RECENT",
+       "qwen38: the n-gram table's recent-row cache: the distinct rows (outside the hot cache) of the last N many-row reads, so a prompt's later chunks reuse its earlier chunks' rows (about 7 MB per 4,096-token chunk).\n"
+       "\n"
+       "`empty`  off (0)\n"
+       "\n"
+       "Output: the same."},
       {"XEN_MOE_CPU",
        "qwen38: the CPU computes part of the experts that did not fit in GPU memory (cold experts), while the cards compute the rest.\n"
        "\n"
@@ -1496,6 +1517,26 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
     s.names = {{"", "the model's folder"}};
+  }
+  {  // the n-gram table's row caches; the server reads them itself
+    auto &s = add("XEN_PLE_HOT", "N-gram hot-row list", cap, Kind::Path);
+    s.scope = Scope::Qwen38;
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_PLE_HOT_ROWS", "N-gram hot rows", cap, Kind::Int);
+    s.scope = Scope::Qwen38;
+    s.diag = true;
+    s.allow_empty = true;
+    s.lo = 0;
+  }
+  {
+    auto &s = add("XEN_PLE_RECENT", "N-gram recent reads kept", cap, Kind::Int);
+    s.scope = Scope::Qwen38;
+    s.diag = true;
+    s.allow_empty = true;
+    s.lo = 0;
   }
   {
     auto &s = add("XEN_MOE_CPU", "CPU computes cold experts", cap, Kind::Choice);
