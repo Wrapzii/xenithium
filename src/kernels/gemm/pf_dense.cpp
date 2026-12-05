@@ -49,7 +49,23 @@ struct Args {
   int lds = 0;
   bool row = false;  // as = one scale per row (PfA8:row)
   bool a8_ready = false;  // aq / as hold the rows already (PfA8::ready): no quantiser
+  bool rbm = false;  // the SLM bodies' work-groups by row block (wg_blocks)
 };
+
+// A work-group's row block and column block of an SLM body with NT tiles per work-group. By default the row blocks run
+// fastest: a column block's work-groups go side by side, so its weight columns come from DRAM once, and A is read once
+// per column block. Args::rbm (XEN_PF_GEMM_RB, base()) runs the column blocks fastest instead: a row block's work-groups
+// go side by side and its A rows come from DRAM once (the HC down GEMM: A = 4,096 x 8,192 bf16, 67 MB, read by 5 column
+// blocks of a 272-column B of 2.2 MB). Each work-group computes the same tiles either way: the same bits.
+template <int NT>
+inline void wg_blocks(const Args &a, int rest, int rgs, int &rb, int &cb) SYCL_ESIMD_FUNCTION {
+  if (a.rbm) {
+    const int cbs = (a.tiles + NT - 1) / NT;
+    rb = rest / cbs, cb = rest % cbs;
+  } else {
+    rb = rest % rgs, cb = rest / rgs;
+  }
+}
 
 // SLM bytes of the SLM kernel's work-group with NT tiles (double-buffered widened groups).
 template <int NT>
@@ -66,7 +82,9 @@ inline void slm_body(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
   constexpr int kCB = kCall * kEB;  // bytes per DPAS call in a block
   constexpr int kAcc = NT * MB * kW;
   const int rgs = (a.m + kWg * MB - 1) / (kWg * MB);
-  const int part = gid % a.ks, rest = gid / a.ks, rb = rest % rgs, cb = rest / rgs;
+  const int part = gid % a.ks, rest = gid / a.ks;
+  int rb, cb;
+  wg_blocks<NT>(a, rest, rgs, rb, cb);
   const int m0 = (rb * kWg + lid) * MB;
   const int groups = a.full + (a.tail > 0 ? 1 : 0);
   const int g_begin = part * groups / a.ks, g_end = (part + 1) * groups / a.ks;
@@ -189,7 +207,9 @@ inline void slm_pipe_split(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION 
   constexpr int kR = kPipeAhead / kPipePair;  // ring slots
   static_assert(kDenseCalls % kPipeAhead == 0 && kPipeAhead % kPipePair == 0, "slm_pipe_split ring");
   const int rgs = (a.m + kWg * MB - 1) / (kWg * MB);
-  const int part = gid % a.ks, rest = gid / a.ks, rb = rest % rgs, cb = rest / rgs;
+  const int part = gid % a.ks, rest = gid / a.ks;
+  int rb, cb;
+  wg_blocks<NT>(a, rest, rgs, rb, cb);
   const int m0 = (rb * kWg + lid) * MB;
   const int g_begin = part * a.full / a.ks, g_end = (part + 1) * a.full / a.ks, G = g_end - g_begin;
   const uint16_t *a16 = reinterpret_cast<const uint16_t *>(a.a);
@@ -339,7 +359,9 @@ inline void slm_body_a8(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
   constexpr int kCB = kCall;  // bytes per stored 16-k call
   constexpr int kAcc = NT * MB * kW;
   const int rgs = (a.m + kWg * MB - 1) / (kWg * MB);
-  const int part = gid % a.ks, rest = gid / a.ks, rb = rest % rgs, cb = rest / rgs;
+  const int part = gid % a.ks, rest = gid / a.ks;
+  int rb, cb;
+  wg_blocks<NT>(a, rest, rgs, rb, cb);
   const int m0 = (rb * kWg + lid) * MB;
   const int groups = a.full + (a.tail > 0 ? 1 : 0);
   const int g_begin = part * groups / a.ks, g_end = (part + 1) * groups / a.ks;
@@ -617,7 +639,8 @@ template <int MB, int NT, int KB>
 inline void slm_body_a8r(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
   constexpr int kBB = kDenseCalls * kCall, kCB = kCall, kAcc = NT * MB * kW;
   const int rgs = (a.m + kWg * MB - 1) / (kWg * MB);
-  const int rb = gid % rgs, cb = gid / rgs;
+  int rb, cb;
+  wg_blocks<NT>(a, gid, rgs, rb, cb);
   const int m0 = (rb * kWg + lid) * MB;
   const int groups = a.full + (a.tail > 0 ? 1 : 0);
   auto tile_of = [&](int t) SYCL_ESIMD_FUNCTION -> int {
@@ -713,7 +736,8 @@ inline void slm_pipe_a8r(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
   constexpr int kSlots = kAhead / kPer;
   static_assert(kAhead % kPer == 0 && kOps8 % kAhead == 0, "slm_pipe_a8r: the ring's slots repeat every group");
   const int rgs = (a.m + kWg * MB - 1) / (kWg * MB);
-  const int rb = gid % rgs, cb = gid / rgs;
+  int rb, cb;
+  wg_blocks<NT>(a, gid, rgs, rb, cb);
   const int m0 = (rb * kWg + lid) * MB;
   const int groups = a.full, ops = groups * kOps8;
   const uint32_t *a32 = reinterpret_cast<const uint32_t *>(a.aq);
@@ -1188,6 +1212,15 @@ Args base(int m, const DenseWeights &w, const bf16 *a, int lda, const PfA8 *a8 =
   A.a = a;
   A.lda = lda;
   A.m = m;
+  {  // XEN_PF_GEMM_RB: 1 = every SLM body by row block, 2 = where A's bytes exceed the weights' (off by default)
+    static const int rb_mode = [] {
+      const char *e = std::getenv("XEN_PF_GEMM_RB");
+      return e ? std::atoi(e) : 0;
+    }();
+    const double a_bytes = static_cast<double>(m) * w.k * (a8 && w.kind == DenseKind::i8 ? 1 : 2);
+    const double b_bytes = static_cast<double>(w.n) * w.k * (w.kind == DenseKind::i8 ? 1 : 2);
+    A.rbm = rb_mode == 1 || (rb_mode == 2 && a_bytes > b_bytes);
+  }
   if (a8 && w.kind == DenseKind::i8) {  // W8A8 (bf16 weights keep the bf16 path)
     if (w.k % 32) throw std::invalid_argument("pf_dense: W8A8 needs k % 32 == 0");
     if (!a8->q || !a8->s) throw std::invalid_argument("pf_dense: W8A8 scratch");
