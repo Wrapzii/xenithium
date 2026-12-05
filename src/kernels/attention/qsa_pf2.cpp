@@ -251,7 +251,7 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
                 alo = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
                     alo, bb, esimd::simd<int8_t, 256>(a2.template bit_cast_view<int8_t>()));
               }
-            } else
+            } else {
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
               esimd::simd<uint32_t, 16 * kHalfDw> kt;  // [token][32 dwords]
@@ -276,6 +276,7 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
                 alo = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
                     alo, bb, esimd::simd<int8_t, 256>(a2.template bit_cast_view<int8_t>()));
               }
+            }
             }
             const esimd::simd<int32_t, 128> hm = (ah << 8) + amd;
             esimd::simd<float, 128> f = esimd::simd<float, 128>(hm) * 256.f + esimd::simd<float, 128>(alo);
