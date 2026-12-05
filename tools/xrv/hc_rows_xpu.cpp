@@ -7,9 +7,11 @@
 // from the previous mixer's down output.
 // Correctness: --check-rows rows, spread over the chunk, against hc_mix_ref (hc.hpp's host reference: the mixer's steps in
 // float64 with production's bf16 rounding points). Compared: the combined residual, the down output (low-rank
-// lora + the next injection logits, fp32), and the mixer's output (bf16).
+// lora + the next injection logits), and the mixer's output (bf16).
 // Bounds: output and residual bf16 scaled error <= 1/64 with <= 2 % of bits differing (bf16 GEMM outputs may round one
-// ulp apart), lora rel rms <= 1e-3.
+// ulp apart); the down output rounded to bf16 rel rms <= 1e-3. The device keeps it in fp32 but every consumer reads it
+// through bf16 (the silu's input, the next combine's injection logits) and the reference's GEMM rounds it to bf16: the
+// unrounded fp32 sits ~1.6e-3 rel rms from that by the rounding alone (printed, not gated).
 // Timing: per stage from the in-order queue's device events over --repeat calls after --warmup (combine + norm; down
 // GEMM + sum + silu; up GEMM + gate mix), the residual re-uploaded before each call. Achieved TFLOPS of the two GEMMs
 // against the nominal bf16 peak (EUs x max clock x 256).
@@ -172,7 +174,7 @@ int main(int argc, char **argv) {
   for (size_t i = 0; i < up.size(); ++i) uw[i] = bf16_val(up[i]);
   const k::RefMatrix rd{dw.data(), nullptr, kDn, kW}, ru{uw.data(), nullptr, kW, kR};
   BCmp cres, cout;
-  double le = 0, ln = 0;
+  double le = 0, ln = 0, le32 = 0;
   for (int ci = 0; ci < check; ++ci) {
     const int r = static_cast<int>((static_cast<long long>(ci) * (M - 1)) / std::max(1, check - 1));
     std::vector<uint16_t> rr(res0.begin() + static_cast<size_t>(r) * kW, res0.begin() + static_cast<size_t>(r + 1) * kW), xn(kW), o(kHd);
@@ -182,13 +184,14 @@ int main(int argc, char **argv) {
     cres.add(dres.data() + static_cast<size_t>(r) * kW, rr.data(), kW);
     cout.add(dout.data() + static_cast<size_t>(r) * kHd, o.data(), kHd);
     for (int c = 0; c < kR + kS; ++c) {
-      const double dd = double(dlora[static_cast<size_t>(r) * kDn + c]) - lo[c];
-      le += dd * dd, ln += double(lo[c]) * lo[c];
+      const float dv = dlora[static_cast<size_t>(r) * kDn + c];
+      const double dd = double(bfr(dv)) - lo[c], d32 = double(dv) - lo[c];
+      le += dd * dd, le32 += d32 * d32, ln += double(lo[c]) * lo[c];
     }
   }
-  const double lrel = std::sqrt(le / std::max(ln, 1e-300));
+  const double lrel = std::sqrt(le / std::max(ln, 1e-300)), lrel32 = std::sqrt(le32 / std::max(ln, 1e-300));
   const bool ok = cres.ok() && cout.ok() && lrel <= 1e-3;
-  std::printf("  check vs hc_mix_ref (%d rows): residual %s | output %s | down output (lora + injection) rel rms %.3e %s\n%s\n", check, cres.text().c_str(),
-              cout.text().c_str(), lrel, lrel <= 1e-3 ? "ok" : "FAIL", ok ? "ok" : "FAIL");
+  std::printf("  check vs hc_mix_ref (%d rows): residual %s | output %s | down output (lora + injection) as bf16 rel rms %.3e %s (its fp32 %.3e: bf16 "
+              "rounding)\n%s\n", check, cres.text().c_str(), cout.text().c_str(), lrel, lrel <= 1e-3 ? "ok" : "FAIL", lrel32, ok ? "ok" : "FAIL");
   return ok ? 0 : 1;
 }
