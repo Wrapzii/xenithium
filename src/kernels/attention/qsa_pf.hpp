@@ -27,5 +27,8 @@ sycl::event qsa_attn_pf_xmx(sycl::queue &q, QsaKv kv, int rows, int hkv, int aq,
 // 24-bit code, V's int4 codes as stored) instead of bf16 DPAS on widened V (XEN_QSA_PF_XMX=3).
 sycl::event qsa_attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                          const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, bool ipv = false);
+// The same from the 256-GRF device library (XEN_QSA_PF_GRF=256 routes qsa_attn_pf2 here).
+sycl::event qsa_attn_pf2_xl(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
+                            const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, bool ipv = false);
 
 }  // namespace xenithium::kernels
