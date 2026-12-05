@@ -318,8 +318,10 @@ void test_rows(xenithium::Fabric &f, const Model &m, const char *tag, int M) {
     d.mem.push_back(p);
     return p;
   };
-  rs.emb = static_cast<bf16 *>(alloc(static_cast<size_t>(M) * E * 2));
-  rs.kv = static_cast<float *>(alloc(static_cast<size_t>(M) * d.w.kv.n * 4));
+  rs.sub_rows = M > 128 ? 128 : 0;  // past 128 rows the gate runs in slices (the server's kPleRowsSub): the same bits
+  const size_t sub = rs.sub_rows > 0 ? static_cast<size_t>(rs.sub_rows) : static_cast<size_t>(M);
+  rs.emb = static_cast<bf16 *>(alloc(sub * E * 2));
+  rs.kv = static_cast<float *>(alloc(sub * d.w.kv.n * 4));
   rs.gated = static_cast<bf16 *>(alloc(static_cast<size_t>(M) * C * 2));
   rs.x = static_cast<bf16 *>(alloc(static_cast<size_t>(M) * C * 2));
   auto *res = static_cast<bf16 *>(alloc(static_cast<size_t>(M + 4) * C * 2));

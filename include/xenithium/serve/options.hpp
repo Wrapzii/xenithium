@@ -28,7 +28,7 @@ struct Options {
   int slots = 4;
   int64_t context = 32768;  // the max context: one request's most tokens (max_model_len); YaRN past the trained positions
   int64_t kv_pool_tokens = -1;  // -1 = auto, N = a pool of N tokens shared by the slots (the server refuses 0)
-  std::string kv = "int8";  // int8 | bf16 | int8-v4 | int8-v4h
+  std::string kv = "int8";  // int8 | bf16 | int8-v4 | int8-v4h | k4v4 (qwen38)
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
   bool kv_vrot = false;     // --kv int8-v4h: int8-v4 with V rotated (the arch's resolve sets it, kv then reads int8-v4)
   double reserve_gib = 0.25;
@@ -36,9 +36,17 @@ struct Options {
   std::string emu_card = "off";  // off | b60 | b65: run as that card (XEN_EMU_CARD, util/cards.hpp, rt/card.hpp)
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
+  // qwen38's decode attention-side two-card sums: bf16 partials or fp32; auto = fp32 (qwen38 ignores --wire)
+  std::string decode_wire = "auto";
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
   int threads = 16;
   bool graphs = true;
+  // qwen38: the bound-bucket step / drafter graphs the warm-up records ahead, up to this many tokens of context (0 = up
+  // to the capacity); the longer buckets record on first use (--graphs-ahead-max)
+  int64_t graphs_ahead_max = 65536;
+  // qwen38: VRAM per card the placement sets aside for the graphs recorded after it (--graph-gib), so they do not eat
+  // into --reserve; < 0 = auto (kGraphGiBAuto with --graphs 1, 0 without)
+  double graph_gib = -1;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
 
   // ---- prefill ----
@@ -104,6 +112,9 @@ struct Options {
   // auto | on | off: a sampled request's DSpine tree scores carry its draws (DFlashOptions::tree_noise: by_temperature,
   // always, off)
   std::string drafter_tree_noise = "auto";
+  // qwen38 DFlash 2: 0 = a drafter feature is the mean of the hyper-connection streams, 1 = the capture layer's attention
+  // input (the HC mixer's learned mix of the streams; ModelOptions::dflash_feat_tap)
+  int drafter_feat_tap = 0;
   // qwen35 step rows:
   // step_rows: a step's rows in all, 8, 16 or 32 (llama / flint run 8 at any setting; 8 needs slots <= 8);
   // seg_rows: one sequence's verify, 8 or 16 (16 = the default: a drafter trained on a 16-token block, DSpine b16;
@@ -116,6 +127,7 @@ struct Options {
   // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count);
   // step_rows_or(d) reads it
   int step_rows = 0;  // llama / flint run 8 at any setting above 8
+  int rows32_from = 0;  // (qwen38, step_rows >= 32): streams from which a step takes the 32-row budget, 2..6; 0 = 6
   int step_rows_or(int def) const { return step_rows > 0 ? step_rows : def; }
   int seg_rows = 16;  // llama / flint run 8 at any setting
   std::string draft_depths;
@@ -162,6 +174,11 @@ struct Options {
   // generation_config.json (the engine's defaults for what that file leaves out: temperature 1, top_p 1, top_k off,
   // min_p 0, penalties off). A request's own value always wins.
   std::string temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty;
+  // --reasoning-effort: a chat request's reasoning_effort when it sends none and does not turn thinking off; empty = the
+  // chat template's own default (Qwen4: high)
+  std::string reasoning_effort;
+  std::string think_budget;  // --think-budget EFFORT=TOKENS[,...] (core/think_budget.hpp); empty = none
+  int loop_window = 0;       // --loop-window N: end a request whose last N tokens repeat (core/loop_guard.hpp); 0 = off
 
   // ---- serving loop ----
   bool warmup = true;

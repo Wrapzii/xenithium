@@ -55,6 +55,7 @@
 
 #include "xenithium/core/admission.hpp"
 #include "xenithium/core/engine.hpp"
+#include "xenithium/core/loop_guard.hpp"
 #include "xenithium/core/sampler.hpp"
 
 namespace xenithium::core {
@@ -77,6 +78,12 @@ class StepModel {
   // prefill_logits read the row of the last of them. next: the prompt token after these n (-1 =
   // they end the prompt); a drafter needs it for the call's last row.
   virtual void prefill(int slot, const int32_t *tokens, int n, int32_t next) = 0;
+  // A hint before a prefill call of slot's tokens cur[0..n_cur): the slot's prompt goes on with ahead[0..n_ahead) in its
+  // next call(s). A model may start reading what those tokens need from slow storage (the n-gram table) while the call
+  // runs. Changes no state and no result: the default ignores it.
+  virtual void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) {
+    (void)slot, (void)cur, (void)n_cur, (void)ahead, (void)n_ahead;
+  }
   // The same with every row's logits (prompt logprobs): on_rows(row0, rows, logits [rows][vocab])
   // for consecutive groups of rows, row0 counted from tokens[0]. Only when prompt_logprobs().
   using RowsFn = std::function<void(int row0, int rows, const float *logits)>;
@@ -472,6 +479,8 @@ class BatchEngine final : public Engine {
     std::vector<Sampler::Row> prep;  // its verify rows, prepared in parallel (spec_step)
     std::vector<Sampler::LpStats> prep_lp;  // their logprob statistics (host rows with logprobs)
     std::unique_ptr<TokenConstraint> constraint;
+    std::unique_ptr<LoopGuard> loop;  // params.loop_window > 0
+    bool masked() const { return constraint && constraint->active(); }  // a constraint with a mask now or soon
     int slot = -1;
     size_t prefilled = 0;              // prompt tokens on the model
     int64_t pos = 0;                   // tokens on the slot

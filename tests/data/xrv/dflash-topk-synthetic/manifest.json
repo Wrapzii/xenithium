@@ -1,0 +1,18 @@
+{
+  "schema": "org.xenithium.xrv.fixture",
+  "schema_version": 2,
+  "fixture_id": "dflash-topk-synthetic",
+  "kernel": {"id": "dflash.topk", "version": 1, "implementation": "xenithium::kernels::df_topk (wire null)"},
+  "operation": {"rows": 8, "columns": 8192, "col_base": 124160, "top_k": 16, "cards": 1, "key": "ordered bf16 << 32 | 0xFFFFFFFE - global index"},
+  "tp": {"rank": 0, "size": 2},
+  "masks": [],
+  "mutable_state": [],
+  "model_fingerprint": {"model": "none (synthetic)", "shape": "RadixArk/Qwen4-35B-A3B-Dflash2: 16 q / 2 kv heads of 128, block 8, window 2048, causal, selector rank 256, top 16"},
+  "runtime_fingerprint": {"generator": "tools/xrv/dflash_ref.cpp"},
+  "reference": {"independent": true, "source": "a stable sort by bf16 value (NaN lowest, signed zeros equal), ties to the lower index", "tolerance": "exact"},
+  "provenance": {"origin": "synthetic", "seed": 62},
+  "tensors": {
+    "logits": {"file": "logits.f32le", "dtype": "float32", "shape": [8, 8192], "byte_order": "little", "size_bytes": 262144, "sha256": "3af26e3bb7040b102923875590ff1ac8a43d6b6cf695381f1b43a3cdeb58d157"},
+    "expected_keys": {"file": "expected_keys.u64le", "dtype": "uint64", "shape": [8, 16], "byte_order": "little", "size_bytes": 1024, "sha256": "aa22bd47da119d234f6c25870795ee56748afe523d711d4b274b2612fa610e1d"}
+  }
+}

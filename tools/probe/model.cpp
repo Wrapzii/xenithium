@@ -192,7 +192,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   for (const auto &st : sets)
     for (const auto &c : st) longest = std::max<int64_t>(longest, static_cast<int64_t>(c.size()));
   mo.context = std::max<int64_t>({context, longest, generate > 0 ? std::max<int64_t>(at, longest) + 16LL * generate + 64 : int64_t{0}});
-  mo.kv = probe_kv(kv_bytes);
+  mo.kv = probe_kv38(kv_bytes);
   mo.hot = hot;
   mo.threads = threads;
   mo.verify_experts = verify;
@@ -211,11 +211,14 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   }
   mo.w4_mse = g_w4_mse != 0;
   mo.gdn_w4 = g_gdn_w4;
+  mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
   mo.moe_down_bf16 = moe_down_bf16;
   mo.moe_dn_ksplit = moe_dn_ks;
   mo.moe_gu_ksplit = g_moe_gu_ks;
   mo.graphs = graphs;
   mo.moe_tp = moe_tp;
+  mo.prefill_moe_ep = g_pf_moe_ep;
+  mo.moe_ep_place = g_moe_ep_place;
   if (pf_chunk > 0) mo.prefill_chunk = pf_chunk;
   if (!hot_rank.empty()) {
     const auto mc = xenithium::model::ModelConfig::load(model);
@@ -491,10 +494,12 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
             tr.points.push_back(g_pf_trace_points.substr(a, e - a));
             a = e + 1;
           }
+          tr.async = std::getenv("XEN_PF_TRACE_ASYNC") != nullptr;  // device copies in queue order, no host waits
           m.trace_prefill(&tr);
         }
         m.prefill(tok.data(), len, score);
         if (trace) {
+          m.trace_finish();
           m.trace_prefill(nullptr);
           std::FILE *f = std::fopen(g_pf_trace_out.c_str(), "wb");
           bool ok = f && std::fwrite("XPT1", 1, 4, f) == 4;

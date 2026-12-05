@@ -487,7 +487,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   const int ctx_rows = context_rows(!mo.dflash_dir.empty());
   for (const int64_t c : contexts) mo.context = std::max(mo.context, context_need(c, nseq, P, G, ctx_rows));
   if (!contexts.empty()) mo.snap_gib = std::max(mo.snap_gib, kContextSnapGib);
-  mo.kv = probe_kv(kv_bytes);
+  mo.kv = probe_kv38(kv_bytes);
   mo.graphs = graphs;
   mo.threads = threads;
   if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;

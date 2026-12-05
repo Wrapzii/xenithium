@@ -11,15 +11,15 @@ xenithium_kernel_family(gemm
   XL      w4a16_rows.cpp onednn_pf.cpp
   REF     lora_ref.cpp)
 xenithium_kernel_family(attention
-  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp
-  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp
+  SOURCES gqa.cpp gqa_sel.cpp qsa.cpp qsa_pf2.cpp kv_copy.cpp
+  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf.cpp qsa_pf2_xl.cpp
   REF     qsa_ref.cpp)
 xenithium_kernel_family(linear_attention
   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
   XL      gdn_scan.cpp gdn_core16.cpp)
 xenithium_kernel_family(moe
   SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp
-  XL      moe_rows_gu.cpp moe_aff_rows.cpp
+  XL      moe_rows_gu.cpp moe_rows_t8.cpp moe_aff_rows.cpp
   REF     moe_cpu.cpp fp8_experts.cpp)
 xenithium_kernel_family(residual
   SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp)
@@ -38,6 +38,19 @@ xenithium_kernel_family(encoder
   REF     vit_ref.cpp)
 # the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+# XENITHIUM_MOE_PRECISE (default: XEN_MOE_PRECISE in the configure environment, else off): the W4A8 MoE kernels' TUs at
+# -fp-model=precise. Under icpx's default fast model the fused kernel (moe_rows_t8.cpp) and the block pair
+# (moe_rows_gu.cpp) may round the same source differently (reassociation chosen per TU); measured 2e-4 of the expert
+# sum's floats apart on the B60 while their CPU restatements agree bit for bit.
+set(_xen_moe_precise OFF)
+if(DEFINED ENV{XEN_MOE_PRECISE} AND NOT "$ENV{XEN_MOE_PRECISE}" STREQUAL "" AND NOT "$ENV{XEN_MOE_PRECISE}" STREQUAL "0")
+  set(_xen_moe_precise ON)
+endif()
+option(XENITHIUM_MOE_PRECISE "the W4A8 MoE kernels at -fp-model=precise" ${_xen_moe_precise})
+if(XENITHIUM_MOE_PRECISE)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_rows_gu.cpp ${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_rows_t8.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+  message(STATUS "xenithium: the W4A8 MoE kernels at -fp-model=precise")
+endif()
 
 # Weight packers and the exact CPU references: host code shared by kernels, loaders and tests.
 add_library(xenithium_pack STATIC pack.cpp ${XENITHIUM_KERNELS_REF})

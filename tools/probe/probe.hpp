@@ -26,6 +26,7 @@ extern bool g_draft_conf;  // --draft-conf FILE (audit C2): per-step draft confi
 extern std::string g_draft_conf_path;
 extern int g_dflash_tree;  // --dflash-tree N
 extern double g_dflash_tree_cut;  // --dflash-tree-cut X
+extern int g_dflash_tap;  // --dflash-tap 0|1
 extern int g_dflash_tree_seqs;  // --dflash-tree-seqs N
 extern double g_dflash_tree_temp;  // --dflash-tree-temp T
 extern int g_dflash_wide;  // --dflash-wide N
@@ -60,6 +61,8 @@ extern bool g_dflash_prof;  // --dflash-prof 1: the drafter's stage wall times a
 extern bool g_step_reset;  // --step-reset 1: model35 --step-ab prefills the shape's slots to --at again before every shape
 // --pf-moe-a8 0|1: ModelOptions:prefill_moe_a8 for every model command.
 extern bool g_pf_moe_a8;  // (user): W4A16 only by default
+extern bool g_pf_moe_ep;  // --pf-moe-ep 0|1: qwen38 ModelOptions:prefill_moe_ep
+extern std::string g_moe_ep_place;  // --moe-ep-place F: qwen38 ModelOptions:moe_ep_place
 // --pf-moe-fast 0|1: ModelOptions:prefill_moe_bias for every model command.
 extern bool g_pf_moe_fast;
 // --pf-dense-a8 0|1|2 (2 = per row): ModelOptions:prefill_dense_a8 (+ _row) for every model command.
@@ -84,6 +87,7 @@ extern bool g_kv_lend_idle;  // --kv-lend-idle 1: probe model refills (Model:len
 extern int g_moe_gu_ks;
 extern std::string g_w4_tensors;
 extern int g_w4_mse;  // model --w4-mse 1
+extern bool g_q38_dec_wire_bf16;  // --dec-wire bf16|fp32 (ModelOptions::decode_wire_bf16)
 extern int g_gdn_w4;  // model --gdn-w4 0..3 (ModelOptions:gdn_w4): bit 1 qkv | z, bit 2 out_proj from the dir's int4 GPTQ tensors
 extern std::string g_gdn_cap;  // model --gdn-cap FILE: the GDN trunk's calibration inputs (XGC1)
 extern int g_gdn_cap_rows, g_gdn_cap_every;  // model --w4 PAT.., int8 plan matrices loaded as int4 RTN (ModelOptions:w4_tensors)

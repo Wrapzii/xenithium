@@ -80,3 +80,28 @@ xenithium_tool(xenithium-probe
           probe/prefix.cpp probe/qwen35.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp
           probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)
+
+# XRV (docs/XRV-QWEN4.md): the group-8 QSA attention's CPU emulation / fixtures (host only) and its XPU replay adapter.
+xenithium_tool(xenithium-xrv-qsa-pf-emu HOST SOURCES xrv/qsa_pf_emu.cpp)
+xenithium_tool(xenithium-xrv-qsa-attention-g8 SOURCES xrv/qsa_attention_g8_xpu.cpp LIBS xenithium_kernels)
+# the GDN decode core's 8-row tree instances: host reference / fixtures, XPU replay adapter (xrv::gdn_core)
+xenithium_tool(xenithium-xrv-gdn-tree-ref HOST SOURCES xrv/gdn_tree_ref.cpp)
+xenithium_tool(xenithium-xrv-gdn-tree SOURCES xrv/gdn_tree_xpu.cpp LIBS xenithium_kernels)
+# the DFlash 2 drafter's pass kernels (df_attn causal, df_topk, df_tree / df_select): host reference / fixtures, XPU replay adapter
+xenithium_tool(xenithium-xrv-dflash-ref HOST SOURCES xrv/dflash_ref.cpp)
+xenithium_tool(xenithium-xrv-dflash SOURCES xrv/dflash_xpu.cpp LIBS xenithium_kernels)
+# the accept / commit path's cache move (qsa_kv_move): host reference / fixtures, XPU replay adapter
+xenithium_tool(xenithium-xrv-qsa-move-ref HOST SOURCES xrv/qsa_move_ref.cpp)
+xenithium_tool(xenithium-xrv-qsa-move SOURCES xrv/qsa_move_xpu.cpp LIBS xenithium_kernels)
+# Qwen4's routed MoE in prefill (moe_rows: W4A16 / W4A8, block or segment kernels) and the decode route: correctness and per-kernel TOPS
+xenithium_tool(xenithium-xrv-moe-rows SOURCES xrv/moe_rows_xpu.cpp LIBS xenithium_kernels)
+# The fused W4A8 expert kernel's indexing on the CPU (moe_rows_t8.cpp), bit-exact against blk8's operation order; the schedule model
+xenithium_tool(xenithium-xrv-moe-fused-emu HOST SOURCES xrv/moe_fused_emu.cpp LIBS xenithium_pack)
+# Can the combine take the expert outputs without the bf16 y round trip? Numerics of atomic / fixed-point sums, an L2 traffic model
+xenithium_tool(xenithium-xrv-moe-combine-emu HOST SOURCES xrv/moe_combine_emu.cpp)
+# EP2 for the prefill MoE: card balance per chunk (static, hot-replicated, dynamic placements) and ms per chunk against expert TP
+xenithium_tool(xenithium-xrv-moe-ep2-emu HOST SOURCES xrv/moe_ep2_emu.cpp)
+# Qwen4's hyper-connection mixer in prefill (hc_mixer_rows at 4 x 2048, rank 256): correctness and per-stage TFLOPS
+xenithium_tool(xenithium-xrv-hc-rows SOURCES xrv/hc_rows_xpu.cpp LIBS xenithium_kernels)
+# Qwen4's PLE block in prefill (ple_rows at 4 x 2048, emb 2048): call ms, kv GEMM TFLOPS, a host-chain check on sampled rows
+xenithium_tool(xenithium-xrv-ple-rows SOURCES xrv/ple_rows_xpu.cpp LIBS xenithium_kernels)

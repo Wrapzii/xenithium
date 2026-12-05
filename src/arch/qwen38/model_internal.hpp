@@ -49,6 +49,8 @@ struct Model::Card {
   kernels::MoeWire mw;
   const uint8_t **tab = nullptr;                                    // [layer][per_card] expert blobs
   uint8_t *cold = nullptr;                                          // [layer][per_card] 1 = cold (staging)
+  const uint8_t **ep_tab = nullptr;                                 // (EP2 prefill) [layer][experts] this card's blobs and replicas
+  int8_t *ep_place = nullptr;                                       // (EP2 prefill) [layer][experts] EpPlace::place
   kernels::GdnScratch gsc;
   std::vector<kernels::GdnState> gst;                               // [layer] (linear layers)
   float *tree_S = nullptr;  // the GDN tree core's saved states (kernels::gdn_tree_S_elems; DFlash trees)
@@ -283,6 +285,7 @@ struct Model::PfRun {
   double sub_ms = 0;
   double ph[7] = {};
   std::vector<kernels::MoeEvents> moe_ev, moe_ev1;  // card 0, card 1
+  std::vector<kernels::HcEvents> hc_ev[2];  // the HC mixers' launches, cards 0 and 1 (XEN_PF_PROFILE=1 / 2)
   // XEN_PF_PROFILE=1 / 2 on profiling queues: card 0's GDN and QSA launches by stage (pf_finish)
   kernels::GdnTrace gdn_trace;
   kernels::QsaTrace qsa_trace;
@@ -302,6 +305,7 @@ struct Model::PfRun {
   // stamps (phase, word); cal: each card's first and last stamp (events, words) for cycles -> ns;
   // split_span: per split sum the 4 wait-span words per card; pend_span: the deferred sum's.
   std::vector<std::pair<int, int>> smarks;
+  std::vector<sycl::event> smark_ev;  // card 0's stamp launches, by smarks (their event times: one clock for every core)
   int stamp_n[kMaxCards] = {};
   sycl::event cal[kMaxCards][2];
   int cal_at[kMaxCards][2] = {};

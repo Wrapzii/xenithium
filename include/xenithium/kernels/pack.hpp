@@ -127,6 +127,9 @@ void pack_dense_i8(const int8_t *codes, int n, int k, int8_t *out);
 // Rows [r0, r1) only (disjoint outputs: row ranges may be packed on separate threads).
 void pack_dense_bf16_rows(const uint16_t *w, int n, int k, int r0, int r1, uint16_t *out);
 void pack_dense_i8_rows(const int8_t *codes, int n, int k, int r0, int r1, int8_t *out);
+// A packed bf16 matrix with rows moved: out's row r = in's row src[r] for r < count, the rest as in in (EP2's expert
+// permutation of a router: qwen38 EpPlace).
+void dense_permute_rows_bf16(const uint16_t *in, int n, int k, const int *src, int count, uint16_t *out);
 
 // Symmetric per-output-row int8: scale = amax / 127 (or the clip that minimises the row's
 // squared error over `clips` candidate ratios in [0.75, 1]; 1 = plain amax), q = rne(w / scale)

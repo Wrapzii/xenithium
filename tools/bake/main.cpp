@@ -67,7 +67,7 @@ int cmd_calib(const Args &a) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib [--options]\n");
+    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|ple-rank|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib [--options]\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -78,6 +78,7 @@ int main(int argc, char **argv) {
     if (cmd == "rtn") return xenithium::bake::cmd_rtn(a);
     if (cmd == "check-layout") return xenithium::bake::cmd_check_layout(a);
     if (cmd == "ple") return xenithium::bake::cmd_ple(a);
+    if (cmd == "ple-rank") return xenithium::bake::cmd_ple_rank(a);
     if (cmd == "selftest-calib") return xenithium::bake::cmd_selftest_calib(a);
     if (cmd == "tune") return xenithium::bake::cmd_tune(a);
     if (cmd == "assemble") return xenithium::bake::cmd_assemble(a);

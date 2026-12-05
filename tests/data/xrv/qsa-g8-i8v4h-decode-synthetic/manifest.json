@@ -1,0 +1,29 @@
+{
+  "schema": "org.xenithium.xrv.fixture",
+  "schema_version": 2,
+  "fixture_id": "qsa-g8-i8v4h-decode-synthetic",
+  "kernel": {"id": "qsa.attention.g8", "version": 1, "implementation": "xenithium::kernels::xrv::qsa_attention"},
+  "operation": {"rows": 4, "first_position": 700, "q_heads": 16, "kv_heads": 2, "cards": 2, "local_q_heads": 8, "local_kv_heads": 1, "pool_pages": 11, "slots": 1},
+  "tp": {"rank": 0, "size": 2},
+  "quantization": {"kv": "int8-v4h", "key_scale": "float32-per-token", "value_scale": "bf16-per-32-dims", "value_rotation": "hadamard-32 per 32-dim block (vrot.hpp)"},
+  "position": {"causal": true, "tokens_per_block": 4, "page_size": 64, "top_blocks": 512, "rows": "consecutive positions from first_position, slot 0, the page table maps its logical pages"},
+  "masks": [],
+  "mutable_state": [],
+  "model_fingerprint": {"model": "none (synthetic)", "shape": "Qwen4-35B-A3B QSA: 16 q / 2 kv heads, head dim 256"},
+  "runtime_fingerprint": {"generator": "tools/xrv/qsa_pf_emu.cpp make"},
+  "reference": {"independent": true, "source": "float64 softmax attention over the dequantised cache (qsa_pf_emu reference()), rotated back per 32-dim block for int8-v4h, then production rounding: bf16(o / l) x bf16(sigmoid(bf16 gate)), bf16", "tolerance": {"scaled_error_max": 0.015625, "bf16_mismatch_fraction_max": 0.005}},
+  "provenance": {"origin": "synthetic", "distribution": "gauss", "seed": 22},
+  "tensors": {
+    "query": {"file": "query.u16le", "dtype": "uint16", "shape": [4, 8, 256], "byte_order": "little", "size_bytes": 16384, "sha256": "4835508e3b5cecdb5aa5cc90741174e4a58a390af24c8400bf18c3a5a0196fb1"},
+    "gate": {"file": "gate.u16le", "dtype": "uint16", "shape": [4, 8, 256], "byte_order": "little", "size_bytes": 16384, "sha256": "b31576aeb153a7271478dfa3e8248ff8fcfb4236e37b7b41781aa40c437259ba"},
+    "positions": {"file": "positions.i32le", "dtype": "int32", "shape": [4], "byte_order": "little", "size_bytes": 16, "sha256": "ace4c5b613b196a8f601a4ea621f5198315a30407f16f509a1ffd252850e170d"},
+    "page_table": {"file": "page_table.i32le", "dtype": "int32", "shape": [11], "byte_order": "little", "size_bytes": 44, "sha256": "0c35f063fb29d2f4869bfff145ee08152aff93084c39491873463b3e7a142f42"},
+    "keys": {"file": "keys.i8", "dtype": "int8", "shape": [11, 1, 64, 256], "byte_order": "little", "size_bytes": 180224, "sha256": "059558fffdf2930097960b95541ec9611e46830d41e81a4a301eb96923dcae91"},
+    "key_scales": {"file": "key_scales.f32le", "dtype": "float32", "shape": [11, 1, 64], "byte_order": "little", "size_bytes": 2816, "sha256": "c15ebc6c06006433e52d96c8cd326316d1fe5f9f9db3949272f427761e83be5f"},
+    "values": {"file": "values.u8", "dtype": "uint8", "shape": [11, 1, 64, 128], "byte_order": "little", "size_bytes": 90112, "sha256": "588e5c25e3c6b53184de5456ac3c1117ba6d9b670b66c3ce0ab386ac789d2f03"},
+    "value_scales": {"file": "value_scales.u16le", "dtype": "uint16", "shape": [11, 1, 64, 8], "byte_order": "little", "size_bytes": 11264, "sha256": "71db5e56114260b0db154b009efe0cbd74e0b9e66b29325a16d4301f0f7dd3d6"},
+    "selected_ids": {"file": "selected_ids.i32le", "dtype": "int32", "shape": [4, 512], "byte_order": "little", "size_bytes": 8192, "sha256": "7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f"},
+    "selected_counts": {"file": "selected_counts.i32le", "dtype": "int32", "shape": [4], "byte_order": "little", "size_bytes": 16, "sha256": "5cae23647befeaa1782d37a0ff28e82db9012fd2b7defc6d4da3ce7d03bdb187"},
+    "expected_output": {"file": "expected_output.u16le", "dtype": "uint16", "shape": [4, 8, 256], "byte_order": "little", "size_bytes": 16384, "sha256": "9e37293b90875594577e53c175d400f42999856d0353befb112afdf2be89e361"}
+  }
+}

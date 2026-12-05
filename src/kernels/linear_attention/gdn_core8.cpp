@@ -19,8 +19,16 @@ sycl::event core_launch8_tree(sycl::queue &q, const GdnShape &s, int rows, const
   return core_abi<SWISH, kGdnMaxRows, kGdnMaxRows, kGdnMaxRows, true>(q, s, rows, x, w, st, parity, ystep, core_out);
 }
 
+template <bool SWISH>
+sycl::event core_launch8_tree_nosave(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity,
+                                     const float *ystep, bf16 *core_out) {
+  return core_abi<SWISH, kGdnMaxRows, kGdnMaxRows, kGdnMaxRows, true, true>(q, s, rows, x, w, st, parity, ystep, core_out);
+}
+
 template sycl::event core_launch8_tree<true>(sycl::queue &, const GdnShape &, int, const bf16 *, const GdnWeights &, const GdnState &, int, const float *, bf16 *);
 template sycl::event core_launch8_tree<false>(sycl::queue &, const GdnShape &, int, const bf16 *, const GdnWeights &, const GdnState &, int, const float *, bf16 *);
+template sycl::event core_launch8_tree_nosave<true>(sycl::queue &, const GdnShape &, int, const bf16 *, const GdnWeights &, const GdnState &, int, const float *, bf16 *);
+template sycl::event core_launch8_tree_nosave<false>(sycl::queue &, const GdnShape &, int, const bf16 *, const GdnWeights &, const GdnState &, int, const float *, bf16 *);
 template sycl::event core_launch8<true>(sycl::queue &, const GdnShape &, int, const bf16 *, const GdnWeights &, const GdnState &, int, const float *, bf16 *);
 template sycl::event core_launch8<false>(sycl::queue &, const GdnShape &, int, const bf16 *, const GdnWeights &, const GdnState &, int, const float *, bf16 *);
 

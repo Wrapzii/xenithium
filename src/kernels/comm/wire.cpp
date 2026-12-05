@@ -181,6 +181,8 @@ class PairFlagK;
 class PairWaitK;
 template <bool ADD, bool B16, int W>
 class PairSumK;
+template <int W>
+class PairSumYK;  // the two-card owner sum with the MoE's own rows combined from y
 template <bool ADD, bool B16, int W>
 class QuadSumK;  // the four-card owner sum
 class QuadWaitK;  // the wait for the other cards' flag lines
@@ -236,6 +238,19 @@ class StampK;
 sycl::event stamp(sycl::queue &q, uint64_t *at) {
   return q.parallel_for<StampK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
     esimd::simd<uint64_t, 1> v(esimd::rdtsc());
+    v.copy_to(at);
+  });
+}
+
+class StampRateK;
+sycl::event stamp_rate(sycl::queue &q, uint64_t *at, uint64_t ticks) {
+  return q.parallel_for<StampRateK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+    const uint64_t t0 = esimd::rdtsc();
+    uint64_t t1 = t0;
+    while (t1 - t0 < ticks) t1 = esimd::rdtsc();
+    esimd::simd<uint64_t, 2> v;
+    v[0] = t0;
+    v[1] = t1;
     v.copy_to(at);
   });
 }
@@ -545,7 +560,64 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
         if (n % kSumCols == 0) body(ADD, B16, std::true_type{});
         else body(ADD, B16, std::false_type{});
       };
-      if (add) {
+      // PairSplitAdd::y: own = moe_rows' combine of the row (ascending expert, acc = y x w + acc), never stored
+      auto ybody = [&](auto WIDE) {
+        constexpr int kW = decltype(WIDE)::value ? kSumCols : kCols, kP = kW / kCols;
+        const int wch = n / kW, K = add[c].topk;
+        const size_t items = static_cast<size_t>(rn) * wch;
+        const size_t wg = items % 16 == 0 ? 16 : 1;
+        const bf16 *y = add[c].y;
+        const int32_t *ids = add[c].ids, *slot = add[c].slot;
+        const float *topw = add[c].topw;
+        ev.sum[c] = q[c]->parallel_for<PairSumYK<kW>>(sycl::nd_range<1>(items, wg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const size_t id = it.get_global_id(0);
+          const int r = static_cast<int>(id / wch);
+          const size_t col = (id % wch) * kW, base = static_cast<size_t>(r) * n + col;
+          int ei[kPairSplitOwnYTopk], pi[kPairSplitOwnYTopk];
+          float wi[kPairSplitOwnYTopk];
+          for (int j = 0; j < K; ++j) {  // combine's insertion sort by expert
+            const size_t at = static_cast<size_t>(r0 + r) * K + j;
+            const int e = ids[at], p = slot[at];
+            const float wv = topw[at];
+            int x = j;
+            while (x > 0 && ei[x - 1] > e) {
+              ei[x] = ei[x - 1];
+              pi[x] = pi[x - 1];
+              wi[x] = wi[x - 1];
+              --x;
+            }
+            ei[x] = e;
+            pi[x] = p;
+            wi[x] = wv;
+          }
+          esimd::simd<float, kCols> acc[kP];
+#pragma unroll
+          for (int p = 0; p < kP; ++p) acc[p] = 0.f;
+          for (int j = 0; j < K; ++j) {
+            if (pi[j] < 0) continue;  // (EP2) the other card's expert
+#pragma unroll
+            for (int p = 0; p < kP; ++p) {
+              const esimd::simd<float, kCols> v = esimd::block_load<bf16, kCols>(y + static_cast<size_t>(pi[j]) * n + col + p * kCols);
+              acc[p] = v * wi[j] + acc[p];
+            }
+          }
+#pragma unroll
+          for (int p = 0; p < kP; ++p) {
+            const size_t off = base + p * kCols;
+            acc[p] = acc[p] + esimd::block_load<float, kCols>(b + off, kPeerLd);
+            const esimd::simd<float, kCols> pv = esimd::block_load<float, kCols>(ap + off);
+            acc[p] = pv * as[r] + acc[p];
+            const esimd::simd<bf16, kCols> v = acc[p];
+            v.copy_to(o + off);
+          }
+        });
+      };
+      if (add && add[c].y) {
+        if (sp[c].bf16 || add[c].topk < 1 || add[c].topk > kPairSplitOwnYTopk || !add[c].ids || !add[c].slot || !add[c].topw || !add[c].p || !add[c].scale)
+          throw std::invalid_argument("pair_split_finish: the own rows from y need the fp32 wire, the routing and the shared term");
+        if (n % kSumCols == 0) ybody(std::true_type{});
+        else ybody(std::false_type{});
+      } else if (add) {
         sp[c].bf16 ? run(std::true_type{}, std::true_type{}) : run(std::true_type{}, std::false_type{});
       } else {
         sp[c].bf16 ? run(std::false_type{}, std::true_type{}) : run(std::false_type{}, std::false_type{});

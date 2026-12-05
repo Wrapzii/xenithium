@@ -125,12 +125,11 @@ struct DFlashOptions {
   // The tree's temperature (each node's 16 candidate scores / tree_temp before their log-softmax: the weights that
   // decide breadth vs depth). 0 = by drafter: DSpine 1.5, DFlash 2 1.
   double tree_temp = 0;
-  // DSpine trees (kernels::ds_tree's noise): a noised segment scores each candidate as the chain does, score x inv_t +
+  // DSpine and DFlash 2 trees (kernels::ds_tree / df_tree's noise): a noised segment scores each candidate as the chain does, score x inv_t +
   // the sampler's Gumbel noise at that output position, in place of tree_temp. Only which nodes are verified changes,
   // so the output distribution stays the target's. off: never; by_temperature: the segments sampled at a temperature
   // of at least kTreeNoiseFromTemperature (below it the noised tree accepts fewer tokens than the tree_temp one);
-  // always: every sampled segment. Greedy segments keep the tree_temp scores. A DFlash 2 drafter (df_tree has no such
-  // score) ignores by_temperature and refuses always.
+  // always: every sampled segment. Greedy segments keep the tree_temp scores. (The bound was measured on DSpine.)
   enum class TreeNoise { off, by_temperature, always };
   TreeNoise tree_noise = TreeNoise::off;
   // > 0 = passes of up to 16 block rows (DSpine's whole trained block; a 16-row verify of one sequence) and their trees
@@ -138,6 +137,10 @@ struct DFlashOptions {
   // (ModelOptions::seg_rows 16).
   int wide = 0;
   int tree_wide = 15;
+  // Set = the host's VRAM check before a new pass graph is recorded: true (the tighter card is below the host's graph
+  // floor) evicts the least recently used pass graph first, so below it the population holds instead of growing to
+  // the cap (each graph ~10 MiB a card outside the placement). Empty = the cap alone.
+  std::function<bool()> graph_tight;
 };
 
 // --drafter-tree-noise's value (auto | on | off, checked by the server's options) as DFlashOptions::TreeNoise
@@ -355,6 +358,7 @@ class DFlash {
   std::map<GraphKey, Graph> graphs_;
   uint64_t graph_tick_ = 0;
   int graphs_n_ = 0, graphs_evicted_ = 0;
+  bool tight_logged_ = false;  // the graph_tight log line, once
   double graphs_ms_ = 0;
   void submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree = 0);
   double stage_ms_[kStages] = {};

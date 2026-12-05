@@ -326,6 +326,11 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev) {
     ev.stop_token = true;
     return Finish::stop;
   }
+  if (r.loop && r.loop->push(tok)) {  // --loop-window: the output repeats itself; a length finish (with its usage)
+    std::fprintf(stderr, "engine: request %llu ended by the loop guard after %d tokens (its last %d repeat)\n", static_cast<unsigned long long>(r.id),
+                 r.generated, r.params.loop_window);
+    return Finish::length;
+  }
   if (r.generated >= r.params.max_tokens) return Finish::length;
   if (r.pos >= m_.capacity()) return Finish::length;  // no position left to feed it
   return Finish::none;
@@ -376,7 +381,7 @@ int BatchEngine::cands_for(const std::vector<const Req *> &reqs) const {
     if (!r->host) continue;
     // logprobs of a candidate row come from the model's records (device_logprobs)
     const bool lp_ok = r->params.logprobs < 0 || (m_.device_logprobs() && r->params.logprobs <= kDevLpTop);
-    if (!r->sampler || r->constraint || !lp_ok || !r->sampler->cands_ok(tmax)) return 0;
+    if (!r->sampler || r->masked() || !lp_ok || !r->sampler->cands_ok(tmax)) return 0;
     T = std::max(T, r->params.top_k);
   }
   return T;
@@ -519,7 +524,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     int32_t *t = toks.data() + off[static_cast<size_t>(k)];
     t[0] = r.next;
     for (int j = 1; j < rr[static_cast<size_t>(k)]; ++j) t[j] = j < rv[static_cast<size_t>(k)] ? r.drafts[static_cast<size_t>(j - 1)] : t[0];
-    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.constraint && !r.lk_used &&
+    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.masked() && !r.lk_used &&
                       r.tree.size() >= static_cast<size_t>(rr[static_cast<size_t>(k)]);  // (a prefix of the tree's rows)
     is_tree[static_cast<size_t>(k)] = tree;
     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
@@ -561,7 +566,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       Req &r = *active_[dec[static_cast<size_t>(k)]];
       prepared[static_cast<size_t>(k)] = lp_ready[static_cast<size_t>(k)] = 0;
       if (!r.host) continue;
-      prepared[static_cast<size_t>(k)] = r.sampler && !r.constraint;
+      prepared[static_cast<size_t>(k)] = r.sampler && !r.masked();
       lp_ready[static_cast<size_t>(k)] = r.params.logprobs >= 0;
       if (!prepared[static_cast<size_t>(k)] && !lp_ready[static_cast<size_t>(k)]) continue;
       const int rk = rr[static_cast<size_t>(k)];
@@ -2189,6 +2194,7 @@ void BatchEngine::loop() {
         }
       }
       if (r->params.constraint) r->constraint = r->params.constraint->start();
+      if (r->params.loop_window > 0) r->loop = std::make_unique<LoopGuard>(r->params.loop_window);
       if (r->params.prompt_logprobs >= 0) {
         r->prompt_lps.resize(r->prompt.size());
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
@@ -2470,6 +2476,10 @@ void BatchEngine::loop() {
         const size_t depth = r.prefilled;
         const size_t end = r.prefilled + static_cast<size_t>(n);
         const int32_t next = end < r.prompt.size() ? r.prompt[end] : -1;
+        // the next call's tokens (at most a chunk), so the model can read ahead what they need while this call runs
+        if (grp.empty() && end < r.prompt.size())
+          m_.prefill_ahead(r.slot, r.prompt.data() + r.prefilled, n, r.prompt.data() + end,
+                           static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, m_.prefill_chunk())), r.prompt.size() - end)));
         // while others decode, a prompt prefilled in this one call (a short prompt) whose call
         // is predicted longer than prefill_part_ms runs in parts of whole layers, a decode step between
         // them (bit-identical to one call). Longer prompts keep their stall-budget calls whole.

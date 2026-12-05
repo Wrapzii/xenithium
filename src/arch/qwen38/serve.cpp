@@ -52,6 +52,11 @@ std::string_view prefill_moe_of(const serve::Options &o) {
 // the tower loads after the model.
 serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig &cfg) { return serve::vision_plan(o, cfg, o.tp); }
 
+// --graph-gib auto: the graphs the warm-up and the record-ahead (up to 64K) hold at 8 slots, ~10 MiB each per card (the
+// 2M-token 8-slot MTP launch: ~1.3 GiB from the end of the load to the end of the record-ahead)
+constexpr double kGraphGiBAuto = 1.25;
+double graph_gib_of(const serve::Options &o) { return !o.graphs ? 0.0 : o.graph_gib >= 0 ? o.graph_gib : kGraphGiBAuto; }
+
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   if (o.prefill_gemm == "onednn-all")  // (qwen35's int4 trunk only; this arch's trunk is int8)
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
@@ -60,11 +65,15 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.step_rows_cap = step_rows_of(o) > kernels::kStepRows32 ? kernels::kMaxRows : 0;  // 64-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
-  // int8-v4h: int8-v4 with V rotated per 32-dim block (the QSA kernels' own value, QsaKv::i8v4h)
+  // int8-v4h: int8-v4 with V rotated per 32-dim block (the QSA kernels' own value, QsaKv::i8v4h); k4v4: K and V 4-bit
+  // (rotated, a bf16 scale per 32 dims; the checkpoints' KV was trained for NVFP4)
   mo.kv = o.kv == "bf16"       ? kernels::QsaKv::bf16
           : o.kv == "int8-v4"  ? kernels::QsaKv::i8v4
           : o.kv == "int8-v4h" ? kernels::QsaKv::i8v4h
+          : o.kv == "k4v4"     ? kernels::QsaKv::k4v4
                                : kernels::QsaKv::i8;
+  if (o.kv == "k4v4" && o.tp == 4)  // Flash-Next on four cards: 6 q heads per card and kv head
+    throw serve::OptionError("--kv k4v4: the 4-bit K attention is built for 12 or 8 q heads per card and kv head (--tp 1 or 2)");
   if (o.kv_split == "tokens" && kernels::qsa_kv_vrot(mo.kv))
     throw serve::OptionError("--kv " + o.kv + ": the rotated KV is not built for the KV split by tokens (--kv-split heads)");
   if (o.kv_split == "tokens" && o.tp != 4)  // two cards per kv head: four cards (2 kv heads)
@@ -74,7 +83,9 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // The MTP layer's KV in the target's dtype; its KV per token as a target QSA layer's (bf16: 1,088 B per card).
   mo.mtp_kv = mo.kv;
   mo.hot = o.hot > 0 ? o.hot : -1;  // 0 = measured from the free VRAM
-  mo.reserve_gib = o.reserve_gib + vision_plan(o, cfg).max_gib();  // the tower's VRAM stays free for it
+  // the tower's VRAM and the graphs' stay free for them: the placement leaves --reserve free once both are in
+  mo.reserve_gib = o.reserve_gib + vision_plan(o, cfg).max_gib() + graph_gib_of(o);
+  mo.graph_floor_gib = o.reserve_gib;  // graph recordings keep --reserve free (Model::graph_room, the record-ahead)
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
@@ -82,6 +93,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
+  mo.decode_wire_bf16 = o.decode_wire == "bf16";    // auto = fp32 (a numerics change: opt-in)
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
@@ -117,6 +129,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
+    mo.dflash_feat_tap = o.drafter_feat_tap;  // 1: the drafter's features are the layers' attention inputs (the HC mix)
   }
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
@@ -163,7 +176,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
   const int cards = o.tp;  // TP1, TP2 or TP4
-  p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4" || o.kv == "int8-v4h", p.drafter = !mo.mtp_dir.empty();
+  p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4" || o.kv == "int8-v4h" || o.kv == "k4v4", p.kv_k4 = o.kv == "k4v4", p.drafter = !mo.mtp_dir.empty();
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   const model::Budget b = arch->budget(ck, p);
   serve::MemPlan m;
@@ -260,6 +273,11 @@ class Backend final : public serve::Backend {
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
+    if (o_.rows32_from > 0) {  // --rows32-from
+      if (adapter_->max_rows() < kernels::kStepRows32) throw serve::OptionError("--rows32-from needs 32-row steps (--step-rows 32 or 64)");
+      adapter_->set_rows32_from(o_.rows32_from);
+      std::fprintf(stderr, "server: steps of %d+ streams take the 32-row budget (--rows32-from)\n", adapter_->rows32_from());
+    }
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
@@ -300,12 +318,22 @@ class Backend final : public serve::Backend {
     // the layouts cover (up to kLayoutBoundMax), then the layouts there, then the longer buckets. The graph VRAM the
     // floors leave thus goes to the layouts that every step of an agent conversation can take before graphs that only
     // steps past kLayoutBoundMax replay (those record on first use once the floor is reached).
-    const auto buckets = m.bound_buckets();
+    auto buckets = m.bound_buckets();
+    if (o_.graphs_ahead_max > 0) {  // --graphs-ahead-max: the longer buckets record on first use
+      const size_t all = buckets.size();
+      std::erase_if(buckets, [&](int64_t b) { return b > o_.graphs_ahead_max; });
+      if (buckets.size() < all)
+        std::fprintf(stderr, "server: bound-bucket graphs past %lld tokens record on first use (%zu of %zu buckets ahead; --graphs-ahead-max)\n",
+                     static_cast<long long>(o_.graphs_ahead_max), buckets.size(), all);
+    }
     const bool conf_layouts = o_.conf_rows != 0;
     const auto split = conf_layouts ? std::upper_bound(buckets.begin(), buckets.end(), kLayoutBoundMax) : buckets.begin();
     record_buckets_ahead({buckets.begin(), split});
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
+    const double f = serve::vram_free_gib(*loader_, *fab_);
+    std::fprintf(stderr, "server: VRAM free after the warm-up %.3f GiB on the tighter card (--reserve %.2f GiB kept; %.2f GiB set aside for graphs)%s\n", f,
+                 o_.reserve_gib, graph_gib_of(o_), f >= 0 && f < o_.reserve_gib ? " - BELOW --reserve" : "");
   }
 
  private:
@@ -314,12 +342,12 @@ class Backend final : public serve::Backend {
   static constexpr int64_t kLayoutBoundMax = 65536;
 
   // The step and drafter graphs of these bound buckets for every key recorded so far, recorded ahead without running.
-  // Bucket by bucket, ascending, while the tighter card keeps kGraphVramFloorGiB free: the graphs hold VRAM outside the
-  // placement budget. Buckets past the floor record on first use.
+  // Bucket by bucket, ascending, graph by graph, while the tighter card keeps --reserve + kGraphRoomMiB free
+  // (Model::graph_floor_mib): the graphs hold VRAM outside the hot experts. Graphs past the floor record on first use.
   void record_buckets_ahead(std::span<const int64_t> buckets) {
     if (buckets.empty()) return;
-    constexpr double kGraphVramFloorGiB = 0.125;
     Model &m = *model_;
+    const double floor_mib = m.graph_floor_mib();
     const int g1 = m.graphs_recorded(), d1 = m.mtp_graphs_recorded();
     const double v0 = serve::vram_free_gib(*loader_, *fab_);
     const auto tb = std::chrono::steady_clock::now();
@@ -329,17 +357,22 @@ class Backend final : public serve::Backend {
     bool floor_hit = false;
     for (const int64_t b : buckets) {
       const double f = serve::vram_free_gib(*loader_, *fab_);
-      if (f >= 0 && f < kGraphVramFloorGiB) {
+      if (f >= 0 && f * 1024.0 < floor_mib) {
         floor_hit = true;
         break;
       }
-      nb += m.record_bucket_graphs(b);
+      bool low = false;
+      nb += m.record_bucket_graphs(b, floor_mib, &low);
+      if (low) {  // part of this bucket: the rest record on first use
+        floor_hit = true;
+        break;
+      }
       upto = b;
       ++done;
     }
     std::fprintf(stderr, "server: bound-bucket graphs recorded ahead: %d (step %d, drafter %d) in %.0f ms, %zu of %zu buckets, up to %lld of %lld tokens%s; VRAM free %.3f -> %.3f GiB\n",
                  nb, m.graphs_recorded() - g1, m.mtp_graphs_recorded() - d1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count(), done,
-                 buckets.size(), static_cast<long long>(upto), static_cast<long long>(m.capacity()), floor_hit ? " (stopped at the VRAM floor)" : "", v0,
+                 buckets.size(), static_cast<long long>(upto), static_cast<long long>(m.capacity()), floor_hit ? " (stopped at --reserve)" : "", v0,
                  serve::vram_free_gib(*loader_, *fab_));
   }
 
@@ -348,8 +381,8 @@ class Backend final : public serve::Backend {
   // is not taken). They stop where the tighter card would keep less than kLayoutGraphFloorMiB free: the room first-use
   // recordings keep (kGraphRoomMiB) plus a margin, so serving still records its first new shapes before evicting any.
   void record_conf_layouts() {
-    constexpr double kLayoutGraphFloorMiB = kGraphRoomMiB + 32;
     Model &m = *model_;
+    const double kLayoutGraphFloorMiB = m.graph_floor_mib() + 32;
     const auto layouts = adapter_->conf_graph_layouts();
     if (layouts.empty()) {
       std::fprintf(stderr, "server: rows by the drafts' confidence: off (it needs the DFlash drafter alone and steps of 4-row blocks)\n");

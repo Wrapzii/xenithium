@@ -49,6 +49,13 @@
 //   --prefill-chunk calls) --sample-threads N [4]
 // --temperature X --top-p X --top-k N --min-p X --presence-penalty X --repetition-penalty X [the checkpoint's
 //   generation_config.json]: the sampling of requests that send no value of their own
+// --reasoning-effort xhigh|high|medium|low|minimal|off|none [the chat template's: Qwen4 high] the reasoning_effort of a
+//   chat request that sends none and does not set enable_thinking false (a request's own effort wins)
+// --think-budget EFFORT=TOKENS[,...] [none] a thinking chat request's most reasoning tokens by its effort (xhigh, high,
+//   low; default = a request without one; medium counts as high, minimal as low): past them </think> is forced and the
+//   answer follows. Changes output; the request is sampled on the host (a greedy one too)
+// --loop-window N [0 = off; >= 256] end a request as a length finish (with its usage) once its last N tokens hold at
+//   most N / 8 distinct 32-token stretches: a reply or reasoning repeating itself
 // --prefill-moe auto|w4a8|w4a16|w4a16-fast [auto] the prefill experts' activations: int8 or bf16 (w4a16-fast: bf16 with
 //   the int4 widen's offset outside the DPAS operand, not the same bits); auto = w4a8 on four cards (the faster form
 //   there), w4a16 on one or two (where the W4A8 kernels are slower)
@@ -67,6 +74,14 @@
 // --prefill-fetch N [0] qwen38 on two cards: VRAM for N cold expert blobs per layer, three times per card; a prompt
 //   call of 4,096 rows and more copies each layer's cold experts (up to N) into it on the copy engine while the layers
 //   before it compute, instead of its MoE reading them over PCIe (0 = off); identical output
+// --graphs-ahead-max N [65536] qwen38: the warm-up records the step and drafter graphs of the QSA bound buckets up to N
+//   tokens of context ahead (0 = every bucket up to the capacity); a longer bucket's graphs record on a step's first use
+//   (~10 ms a graph, once). The graphs past 64K cost 1.3-1.5 GiB a card at 16 slots, past what
+//   --graph-gib sets aside (the record-ahead then stops at --reserve); identical output
+// --graph-gib auto|GIB [auto] qwen38: VRAM per card the hot-expert placement sets aside for the step / drafter /
+//   prompt-call graphs recorded after it (~10 MiB each; auto = 1.25 GiB with --graphs 1: the warm-up's and the
+//   record-ahead's at 8 slots). The graphs keep --reserve free: the record-ahead stops at --reserve + 64 MiB and a
+//   first-use recording below it replaces the least recently used graphs. Less = more hot experts, fewer graphs held
 // --prefill-graphs 0|1 [0] qwen38: a prompt call of fewer than 128 rows replays its layers from a recorded graph per
 //   card once its shape (rows, position bucket, wire parities; any slot) has run twice; identical output, 1-2 ms less
 //   per such call on two or four cards, 20-60 ms to record a shape
@@ -145,6 +160,10 @@
 // --decode-w4 exact|a8 [exact] (qwen35) a8 = the decode step's int4 GEMMs of the model (MLP, GDN, attention
 // projections) on int8 activations per (row, 128-k group), the prefill W4A8's quantisation (a numerics change, opt-in;
 // the drafters and lm_head stay W4A16; the dense 27B only).
+// --decode-wire auto|bf16|fp32 [auto] (qwen38) the decode GDN / QSA two-card sums' wire: bf16 partials (half the
+//   link bytes; a numerics change, KL-gated) or fp32; auto = fp32. qwen38 does not read --wire.
+// --rows32-from N [0 = 6] (qwen38 with --step-rows 32 / 64) the stream count from which a decode step takes the
+//   32-row budget (2..6): fewer streams then draft deeper (e.g. 4 x 8 rows); the adaptive layouts pick by measured time.
 // --wire bf16|fp32|int8 [bf16] the decode two-card sums' wire: bf16 partials, fp32 partials, or int8 (the dense 27B,
 // TP2: 8-bit codes per 32 columns, 56 % of bf16's bytes, a numerics change).
 // --w4-items N [1024] the decode W4 GEMMs' k split target in work-items (512 = another fp32 order of the group sums).
@@ -188,7 +207,7 @@
 // a step's rows in all; one sequence's verify rows (16 = a DSpine b16 drafter, 16-row GDN logs; 8 = an 8-block DFlash 2
 // drafter, the 8-row GDN logs; llama / flint run 8); drafts per sequence at 1, 2.. sequences.
 // --drafter-wide N [7]: with --seg-rows 16 one stream drafts 15 after N+ accepted drafts (the same output).
-// --drafter-tree-noise auto|on|off [auto]: a sampled request's DSpine tree ranks its candidates with the request's own
+// --drafter-tree-noise auto|on|off [auto]: a sampled request's DSpine or DFlash 2 tree ranks its candidates with the request's own
 // draws (score / T + the sampler's Gumbel noise at that position) instead of the tree temperature; the same
 // distribution. auto = requests sampled at arch::kTreeNoiseFromTemperature or hotter, on = every sampled request.
 // --adaptive-depth 0|1 [1]: the draft depth of each speculative step from the requests' acceptance and the step times;
@@ -205,6 +224,8 @@
 // before the longest contexts' graphs). The output is unchanged.
 
 #include "options.hpp"
+#include "xenithium/core/loop_guard.hpp"
+#include "xenithium/core/think_budget.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -246,7 +267,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--slots", "N", i32(o.slots)},
       {"--context", "N", i64(o.context)},
       {"--kv-pool-tokens", "auto|N", str(kv_pool)},
-      {"--kv", "int8|bf16|int8-v4|int8-v4h", str(o.kv)},
+      {"--kv", "int8|bf16|int8-v4|int8-v4h|k4v4", str(o.kv)},
       {"--kv-split", "heads|tokens", str(o.kv_split)},
       {"--reserve", "GIB", f64(o.reserve_gib)},
       {"--tp", "1|2|4", i32(o.tp)},
@@ -254,9 +275,13 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--emu-card", "off|b60|b65", str(o.emu_card)},
       {"--wire", "bf16|fp32|int8", str(o.wire)},
       {"--prefill-wire", "auto|bf16|fp32", str(o.prefill_wire)},
+      {"--decode-wire", "auto|bf16|fp32", str(o.decode_wire)},
+      {"--rows32-from", "0|2..6", i32(o.rows32_from)},
       {"--yarn-tiers", "on|off", str(o.yarn_tiers)},
       {"--threads", "N", i32(o.threads)},
       {"--graphs", "0|1", on(o.graphs)},
+      {"--graphs-ahead-max", "N", i64(o.graphs_ahead_max)},
+      {"--graph-gib", "auto|GIB", [&o](const std::string &v) { o.graph_gib = v == "auto" ? -1.0 : std::atof(v.c_str()); }},
       // prefill
       {"--prefill-chunk", "N", i32(o.prefill_chunk)},
       {"--prefill-stall-ms", "MS", f64(o.prefill_stall_ms)},
@@ -315,6 +340,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
+      {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
       {"--step-rows", "0|8|16|32|64", i32(o.step_rows)},
       {"--seg-rows", "8|16", i32(o.seg_rows)},
       {"--draft-depths", "D1,D2,..", str(o.draft_depths)},
@@ -346,6 +372,9 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--video-max-pixels", "N", i64(o.video_max_pixels)},
       {"--video-fps", "F", f64(o.video_fps)},
       // sampling defaults
+      {"--reasoning-effort", "xhigh|high|medium|low|minimal|off|none", str(o.reasoning_effort)},
+      {"--think-budget", "EFFORT=TOKENS[,...]", str(o.think_budget)},
+      {"--loop-window", "N", i32(o.loop_window)},
       {"--temperature", "X", str(o.temperature)},
       {"--top-p", "X", str(o.top_p)},
       {"--top-k", "N", str(o.top_k)},
@@ -379,7 +408,7 @@ int validate(const serve::Options &o) {
   };
   if (o.model_dir.empty()) return bad("--model DIR is required (the tokenizer and chat format come from it, also with --stub)");
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
-  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
+  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h", "k4v4"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
       !one_of(o.lm_head, {"auto", "int8", "int4", "int4-rescore"}) || o.lm_head_tiles < 1 || o.lm_head_tiles > 32 || !one_of(o.draft_head, {"auto", "int8", "int4"}) ||
       o.prefill_chunk < 0 || o.prefill_chunk % 4 || o.draft_vocab < 0 || o.draft_vocab % 32 || !one_of(o.prefill_moe, {"auto", "w4a8", "w4a16", "w4a16-fast"}) ||
@@ -387,13 +416,15 @@ int validate(const serve::Options &o) {
       !one_of(o.kv_lend, {"on", "off"}) || o.kv_lend_keep < 0 || o.kv_lend_park_s < 0 || o.kv_lend_grace_s < 0 ||
       !one_of(o.kv_lend_pressure, {"kv", "lru", "idle"}) || !one_of(o.kv_split, {"heads", "tokens"}) ||
       !one_of(o.expert_exchange, {"on", "off"}))
-    return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast, --decode-moe auto|w4a8|w4a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
+    return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --decode-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast, --decode-moe auto|w4a8|w4a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
   if (o.drafter_defer < 0 || (o.drafter_defer > 0 && o.drafter_defer < 8) || o.drafter_defer > 512 || !(o.drafter_cut >= 0 && o.drafter_cut < 1) ||
       o.drafter_mtp_from < 0 || o.drafter_mtp_from > 64 || o.drafter_tree < 0 || o.drafter_tree > 7 ||
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
   if (!one_of(o.drafter_tree_noise, {"auto", "on", "off"})) return bad("--drafter-tree-noise takes auto, on or off");
+  if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
+  if (o.rows32_from != 0 && (o.rows32_from < 2 || o.rows32_from > 6)) return bad("--rows32-from takes 0 (the default, 6) or 2..6");
   {  // Step rows
     std::vector<int> dd;
     // 0 = the model's default (qwen35 32; qwen38 16, 64 on four cards); the checks below take qwen35's 32 (qwen38 reads no
@@ -430,6 +461,16 @@ int validate(const serve::Options &o) {
   if (o.unequal_segments != 0 && o.unequal_segments != 1) return bad("--unequal-segments takes 0 or 1");
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");
   if (o.conf_rows != 0 && o.conf_rows != 1) return bad("--conf-rows takes 0 or 1");
+  if (o.graphs_ahead_max < 0) return bad("--graphs-ahead-max takes 0 (every bucket) or a context in tokens");
+  if (!o.reasoning_effort.empty() && !one_of(o.reasoning_effort, {"xhigh", "high", "medium", "low", "minimal", "off", "none"}))
+    return bad("--reasoning-effort takes xhigh, high, medium, low, minimal, off or none");
+  if (o.loop_window != 0 && o.loop_window < core::kLoopWindowMin) return bad("--loop-window takes 0 (off) or at least 256 tokens");
+  {
+    std::vector<std::pair<std::string, int32_t>> tb;
+    std::string tberr;
+    if (!core::parse_think_budget(o.think_budget, tb, tberr)) return bad(tberr.c_str());
+  }
+  if (o.graph_gib < 0 && o.graph_gib != -1.0) return bad("--graph-gib takes auto or a size in GiB >= 0");
   if (o.prefill_short < 0 || o.prefill_short > 32) return bad("--prefill-short takes 0 (off) .. 32 rows");
   if (o.prefill_gemm_rows < 128 || o.prefill_gemm_rows > 4096) return bad("--prefill-gemm-rows takes 128 .. 4096 rows per call");
   if (o.prefill_fetch < 0 || o.prefill_fetch > 512) return bad("--prefill-fetch takes 0 (off) .. 512 expert blobs per layer");

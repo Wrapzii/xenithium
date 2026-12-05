@@ -24,6 +24,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -107,6 +108,16 @@ inline constexpr int kPfFourLaneRows = 2048;
 inline constexpr int kPfMoeTwoCallRows = 2560;
 inline constexpr int kPfLaneAlign = 64;
 inline constexpr int kPfLanesMax = 4;  // (a card's split buffers are wired per lane)
+// XEN_PF_OWNER2=N (diagnostic switch, default off): two cards run a prompt call's rows by owner in up to N lanes, as four
+// cards do (Model::pf_lane_count). 0 = off; values above kPfLanesMax are kPfLanesMax.
+inline int pf_owner_tp2() {
+  static const int n = [] {
+    const char *e = std::getenv("XEN_PF_OWNER2");
+    const int v = e ? std::atoi(e) : 0;
+    return v < 0 ? 0 : v > kPfLanesMax ? kPfLanesMax : v;
+  }();
+  return n;
+}
 // Prompt-call graphs (ModelOptions::prefill_graphs). Calls of fewer than kPfGraphMaxRows rows only: from there the
 // split sums' copies run on the side queue beside the kernels (sends, lanes), and a graph replays its branches one
 // after another (measured: the copies in series cost what the replay saves at 128-256 rows, more above). A call
@@ -147,8 +158,13 @@ struct ModelOptions {
   kernels::QsaKvSplit kv_split = kernels::QsaKvSplit::heads;
   int64_t hot = -1;                   // hot experts per card; -1 = measured from free VRAM
   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
+  // The VRAM the graphs recorded after the placement (step, drafter, prompt-call graphs: ~10 MiB each per card) leave
+  // free on the tighter card, plus kGraphRoomMiB: a first-use recording below it evicts the least recently replayed
+  // graphs (graph_room; DFlash's pass graphs too), the record-ahead stops at it. The server passes --reserve here and
+  // adds its graph budget (--graph-gib) to reserve_gib, so the graphs live in VRAM the placement set aside for them.
+  double graph_floor_gib = 0;
   int threads = 16;                   // load threads (dense + expert packing)
-  int ple_threads = 32;               // PLE table row readers
+  int ple_threads = 64;               // PLE table row readers (and as many again for the read-ahead)
   bool verify_experts = false;        // hash every expert blob at load and verify after
   std::vector<double> hot_rank;       // routing counts [layer][expert] for the hot placement; empty = even split
   // The hot-expert ranking recorded while serving (model/route_record.hpp). Read at load when it exists (the placement,
@@ -201,6 +217,14 @@ struct ModelOptions {
   // layout: per-card half blobs; the default). false = EP2, each card owns half the
   // experts (needed for moe_down_bf16).
   bool moe_tp = true;
+  // EP2 (moe_tp off): the expert placement file (EpPlace, expert_store.hpp; written by xenithium-xrv-moe-ep2-emu
+  // --place-out from a route trace): per layer a static permutation (the router's rows and the blobs follow it) and the
+  // replicated experts (VRAM copies on both cards, read by the EP2 prefill only). Empty = experts by id, none replicated.
+  std::string moe_ep_place;
+  // Prefill's routed experts as EP2 (moe_tp off, two cards, prefill_moe_a8, every expert in VRAM): moe_rows over whole
+  // experts (the fused W4A8 kernel, MoeRowsScratch::ep_place) and the split sum, instead of the decode kernels per 4-row
+  // slice. Each assignment's y is one bf16 of the whole down sum (TP: two half sums): a numerics change from TP (KL).
+  bool prefill_moe_ep = false;
   // MTP drafter: the drafter checkpoint directory (runtime/mtp-int4-g32); empty = none.
   // Loaded before the hot-expert placement (its 512 experts sit in VRAM, TP-split like the target's).
   std::string mtp_dir;
@@ -237,6 +261,11 @@ struct ModelOptions {
   // right after layer id + 1's attention mixer combined it), 1 = one layer earlier (after layer id's attention mixer).
   // The checkpoint's features are completed, zero-based layer outputs: 0.
   int dflash_feat_shift = 0;
+  // What a feature is at that point: 0 = the mean of the multi-stream residual's 4 streams (SGLang's public capture
+  // code); 1 = the capture layer's attention input, the hyper-connection mixer's learned mix of the streams going into
+  // layer id + 1 (an independent port measured 2.30 -> 2.76 tokens per step with it, position 1 / 2 / 3 accepted 66 / 48
+  // / 40 % -> 77 / 63 / 58 %). The drafter only: the target's verify decides every token either way.
+  int dflash_feat_tap = 0;
   // Both drafters: with dflash_dir AND mtp_dir set, the DFlash drafter drafts steps of fewer than mtp_from sequences
   // and the MTP layer steps of mtp_from or more; each step also feeds the other drafter (DFlash drafting: MTP's pass 1
   // writes its KV over the verified rows; MTP drafting: the verified rows go into DFlash's context, deferred), so
@@ -268,6 +297,11 @@ struct ModelOptions {
   // and a row's bits must not depend on the call size). A numerics change (KL-gated); false = fp32 partials. Server
   // `--prefill-wire` (qwen38's auto = fp32).
   bool prefill_wire_bf16 = false;
+  // The decode's attention-side two-card sums (the GDN and QSA blocks' pair sums, the MTP drafter's too) on the bf16
+  // wire (kernels::PairWire::bf16: each card sends bf16(own), both sum bf16(own) + bf16(peer) in fp32; half the link
+  // bytes). The MoE combine's wire has no bf16 form and stays fp32; the four-card owner sums stay fp32. A numerics change
+  // (KL-gated); false = fp32 (today). Server `--decode-wire` (qwen38's auto = fp32).
+  bool decode_wire_bf16 = false;
   // The int8 dense matrices' prefill calls of >= this many rows on oneDNN (kernels::pf_dense_set_onednn; the engine's
   // bits wherever oneDNN runs them under W8A16). Process-wide, set at load; -1 = leave the process setting (the probes:
   // XEN_PF_DENSE_ONEDNN), 0 = the engine's bodies. When on, its repack slots come out of the hot-expert budget
@@ -554,6 +588,10 @@ class Model {
   // each slice's pass.
   void prefill(const int32_t *tokens, int n, const std::function<void(int, int)> &on_rows = {}, int32_t next_after = -1);
   int prefill_chunk() const { return opt_.prefill_chunk; }
+  // A hint (core::StepModel::prefill_ahead): slot's next call reads ahead[0..n_ahead) after this call's cur[0..n_cur).
+  // Their n-gram table rows are read in the background (PleTable::read_ahead) while this call runs; the next call's
+  // gather takes them when its row ids are the same (else it reads as before). Changes no state.
+  void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead);
   // One prefill call in parts: prefill_begin(tokens, n <= prefill_chunk, next_after) on the
   // current slot, then prefill_advance(layers) runs that many more layers (at least 1) and, once all
   // layers ran, the head (and the drafter's pass 1): it returns true and the call is complete, exactly
@@ -579,8 +617,12 @@ class Model {
     std::vector<std::string> names;
     std::vector<std::vector<uint16_t>> data;
     std::vector<int> widths;
+    // async: each point a device copy in queue order (no host wait, the call's timing kept); trace_finish reads them
+    bool async = false;
+    std::vector<void *> dev;
   };
   void trace_prefill(PfTrace *t) { pf_trace_ = t; }
+  void trace_finish();  // an async trace's device copies into data (waits)
   // How a prefill call runs the drafter's pass 1. rows (the default with expert
   // TP): one many-row pass over the call's rows after the target's layers (pf_dense, hc_mixer_rows,
   // qsa_rows, moe_rows on the drafter's weights); the final mixer + lm_head + pick on the last slice
@@ -653,7 +695,10 @@ class Model {
   // Records, without running them, the step and drafter pass graphs of every QSA bound bucket up to max_bound (default:
   // the capacity) for every key recorded so far but the layout keys (call after a warm-up has recorded the first
   // bucket's). Host state unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
-  int record_bucket_graphs(int64_t max_bound = -1);
+  // min_free_mib >= 0: before each graph, stop (and set *stopped) once the tighter card has less than that free.
+  int record_bucket_graphs(int64_t max_bound = -1, double min_free_mib = -1, bool *stopped = nullptr);
+  // The free VRAM graph recordings keep on the tighter card (ModelOptions::graph_floor_gib + kGraphRoomMiB)
+  double graph_floor_mib() const { return kGraphRoomMiB + opt_.graph_floor_gib * 1024.0; }
   // Records, without running them, the step graphs of these chain layouts ((rows, seg_rows code) pairs: the code as
   // verify_batch makes it) at every QSA bound bucket up to max_bound, from every step start state a recorded graph
   // holds (its parities and the head's HC indices), while the tighter card keeps more than min_free_mib free. For
@@ -911,7 +956,7 @@ class Model {
   void pf_lane_share(int lane, std::span<const PfShared> sets, std::span<const sycl::event> written = {}, int tail = 0);
   void pf_lane_wait(int lane);                   // each card waits for the other owners' rows of the lane's last share
   template <class PartOf, class OutOf>
-  void pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent = nullptr);  // prefill.cpp
+  void pf_split_sum(PartOf part_of, OutOf out_of, bool add, int kind, const sycl::event *sent = nullptr, bool own_y = false);  // prefill.cpp
   void pf_split_wait();  // the pending split sum's peer rows (both cards), if any
   // the chunk's mixer on card c; when `block` is the pending split sum's output, the card's
   // own rows first, then the wait, then the peer's (bit-identical to one call)
@@ -950,7 +995,8 @@ class Model {
   // Records a pass graph from the current host state at `bound` without running it (state unchanged).
   void mtp_record_graph(int pass, int rows, const std::vector<const sycl::ext::oneapi::bfloat16 *> &hidden, const std::vector<const int32_t *> &ids,
                         int seg_rows, int64_t bound, bool kv_only = false);
-  void mtp_record_buckets(const std::vector<int64_t> &buckets);  // every recorded key at every bucket
+  // every recorded key at every bucket (min_free_mib / stopped as record_bucket_graphs)
+  void mtp_record_buckets(const std::vector<int64_t> &buckets, double min_free_mib = -1, bool *stopped = nullptr);
   // The drafter's pass 1 over a prefill chunk's m rows (drafter.cpp): cs = the chunk's HC
   // state per card after the target's last layer (its combine still pending on Card::Pf::ym); next[r]
   // = row r's next token. Reuses the chunk buffers (the target is done with them).
@@ -987,6 +1033,8 @@ class Model {
   model::Checkpoint ck_;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<ExpertStore> experts_;
+  EpPlace ep_;          // the EP2 placement (moe_tp off); identity when no file
+  bool pf_ep_ = false;  // ModelOptions::prefill_moe_ep in force
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
@@ -1130,6 +1178,7 @@ class Model {
   std::vector<std::vector<int>> draft_par_;  // per slot, its last drafts' tree (draft_parents)
   void note_tree(int slot, size_t drafts, int seg);  // from the DFlash pass's tree of segment seg (a chain: empty)
   std::vector<int> df_feat_at_;
+  bool df_feat_xa_ = false;  // features = the capture layer's attention input (xa), not the streams' mean
   float *df_part_[kMaxCards] = {}, *df_ykv_[kMaxCards] = {};
   double draft_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;

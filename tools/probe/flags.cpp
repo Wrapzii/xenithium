@@ -21,6 +21,7 @@ bool g_draft_conf = false;  // --draft-conf FILE (audit C2): per-step draft conf
 std::string g_draft_conf_path;
 int g_dflash_tree = 0;  // --dflash-tree N: DFlashOptions:tree
 double g_dflash_tree_cut = 0;  // --dflash-tree-cut X: DFlashOptions:tree_cut
+int g_dflash_tap = 0;  // --dflash-tap 0|1: ModelOptions::dflash_feat_tap (qwen38: 1 = the attention input of layer t + 1)
 int g_dflash_tree_seqs = 1;  // --dflash-tree-seqs N: DFlashOptions:tree_seqs
 double g_dflash_tree_temp = 0;  // --dflash-tree-temp T: DFlashOptions:tree_temp
 int g_dflash_wide = 0;  // --dflash-wide N: ModelOptions:dflash_wide
@@ -60,6 +61,9 @@ bool g_dflash_prof = false;  // --dflash-prof 1: the drafter's stage wall times 
 bool g_step_reset = false;  // --step-reset 1: model35 --step-ab prefills the shape's slots to --at again before every shape (shapes at one position)
 // --pf-moe-a8 0|1: ModelOptions:prefill_moe_a8 for every model command.
 bool g_pf_moe_a8 = false;  // (user): W4A16 only by default
+// --pf-moe-ep 0|1 / --moe-ep-place F: qwen38 ModelOptions:prefill_moe_ep / moe_ep_place (EP2 prefill; with --moe-tp 0).
+bool g_pf_moe_ep = false;
+std::string g_moe_ep_place;
 // --pf-moe-fast 0|1: ModelOptions:prefill_moe_bias for every model command.
 bool g_pf_moe_fast = false;
 // --pf-dense-a8 0|1|2 (2 = per row): ModelOptions:prefill_dense_a8 (+ _row) for every model command.
@@ -84,6 +88,7 @@ bool g_kv_lend_idle = false;  // --kv-lend-idle 1: probe model refills (Model:le
 int g_moe_gu_ks = 0;
 std::string g_w4_tensors;
 int g_w4_mse = 0;  // model --w4-mse 1
+bool g_q38_dec_wire_bf16 = false;  // --dec-wire bf16 (ModelOptions::decode_wire_bf16)
 int g_gdn_w4 = 0;  // model --gdn-w4 0..3 (ModelOptions:gdn_w4): bit 1 qkv | z, bit 2 out_proj from the dir's int4 GPTQ tensors
 std::string g_gdn_cap;  // model --gdn-cap FILE: the GDN trunk's calibration inputs (XGC1)
 int g_gdn_cap_rows = 4096, g_gdn_cap_every = 4;  // model --w4 PAT.., int8 plan matrices loaded as int4 RTN (ModelOptions:w4_tensors)

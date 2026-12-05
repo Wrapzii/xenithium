@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -135,6 +136,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.dflash_tree = g_dflash_tree, mo.dflash_tree_cut = g_dflash_tree_cut;
   mo.dflash_tree_seqs = g_dflash_tree_seqs;
   if (g_dflash_tree_temp > 0) mo.dflash_tree_temp = g_dflash_tree_temp;
+  mo.dflash_feat_tap = g_dflash_tap;
   mo.dflash_feat_shift = shift;
   if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
   if (!hot_rank.empty()) {
@@ -168,6 +170,10 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
     dflash_check(tg, model, std::vector<int32_t>(text.begin(), text.begin() + std::min<size_t>(text.size(), 4096)), g_dflash_check, mo.dflash_dense_bytes, check);
   }
   std::vector<int> hist(static_cast<size_t>(depth) + 2, 0);
+  // XEN_PROBE_DF_TRACE=FILE: one JSON line per prompt (the reference tokens and, per verify step, the output position the
+  // drafts started at, the rows kept and the rows drafted), for acceptance by content region offline (q4accept-regions.py)
+  FILE *trace = nullptr;
+  if (const char *tp = std::getenv("XEN_PROBE_DF_TRACE")) trace = std::fopen(tp, "a");
   std::vector<int64_t> pos_drafted(static_cast<size_t>(depth), 0), pos_accepted(static_cast<size_t>(depth), 0);
   int64_t steps_all = 0, toks_all = 0, trees_all = 0, branch_all = 0, rec_n = 0;
   double rec_ms = 0;
@@ -203,6 +209,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
     first_all += m.draft_ms();
     double vms = 0, dms = 0;
     int64_t steps = 0;
+    std::vector<int> st_pos, st_keep, st_rows;
     t = first2;
     while (static_cast<int>(out.size()) < generate) {
       {
@@ -252,6 +259,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
         while (a < nd && rows_t[a + 1] == pk[static_cast<size_t>(a)]) ++a;
         for (int k = 1; k <= a; ++k) path.push_back(k);
       }
+      if (trace) st_pos.push_back(static_cast<int>(out.size())), st_keep.push_back(a), st_rows.push_back(nd);
       for (int k = 0; k < nd; ++k) {
         ++pos_drafted[static_cast<size_t>(k)];
         if (k < a) ++pos_accepted[static_cast<size_t>(k)];
@@ -281,6 +289,14 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
       size_t i = 0;
       while (i < out.size() && i < ref.size() && out[i] == ref[i]) ++i;
       std::printf("    first difference at token %zu of %zu\n", i, ref.size());
+    }
+    if (trace) {
+      std::fprintf(trace, "{\"p\":%d,\"plen\":%d,\"ref\":[", pi, plen);
+      for (size_t i = 0; i < ref.size(); ++i) std::fprintf(trace, "%s%d", i ? "," : "", ref[i]);
+      std::fprintf(trace, "],\"steps\":[");
+      for (size_t i = 0; i < st_pos.size(); ++i) std::fprintf(trace, "%s[%d,%d,%d]", i ? "," : "", st_pos[i], st_keep[i], st_rows[i]);
+      std::fputs("]}\n", trace);
+      std::fflush(trace);
     }
     steps_all += steps, toks_all += gen, plain_all += plain_ms, spec_all += spec_ms, verify_all += vms, draft_all += dms;
   }

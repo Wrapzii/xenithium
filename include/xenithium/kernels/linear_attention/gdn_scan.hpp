@@ -59,6 +59,7 @@ struct GdnScanNorm {
   float eps = 0.f;
   gdn_bf16 *y = nullptr;  // [m][val_w]; nullptr = store o (no fold)
   bool swish = false;  // gate silu(z) = z sigmoid(z) (GdnShape:swish)
+  const gdn_bf16 *z16 = nullptr;  // set: z is bf16 at this pointer (same ldz; gdn_rows' XEN_GDN_YQ16), z is not read
 };
 
 // Full chunks of a gdn_rows call (inputs as GdnRowsScratch: qn / kn [T][key_w], cv [T][conv_ch],

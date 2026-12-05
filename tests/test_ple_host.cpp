@@ -85,8 +85,14 @@ void test_layout_and_reads(const m::Checkpoint &ck, const q38::Config &cfg, q38:
   k::PleContext ctx;
   ctx.reset(L);
   tab.ids(kToks, 40, ctx, ids.data());
+  // the reference hashes are Flash-Next's table (320,001,446 rows; the RadixArk FP8 rows for the codes): other tables
+  // (Qwen4's, a baked int8 one) run every other check
+  const bool ref_layout = L.rows == 320001446, ref_rows = ref_layout && tab.row_bytes() == static_cast<size_t>(tab.head_dim());
   bool row0 = std::equal(kIds0, kIds0 + 16, ids.begin());
-  expect(fnv(ids.data(), ids.size() * 8) == kIdsHash && row0, "n-gram ids of 40 tokens (eos at 7, 8, 20) == the reference class (hash + row 0)");
+  if (ref_layout)
+    expect(fnv(ids.data(), ids.size() * 8) == kIdsHash && row0, "n-gram ids of 40 tokens (eos at 7, 8, 20) == the reference class (hash + row 0)");
+  else
+    std::printf("[SKIP] the reference n-gram ids: not Flash-Next's table (%lld rows)\n", static_cast<long long>(L.rows));
   // The same ids one token at a time, through a context that is carried along (decode order).
   {
     std::vector<int64_t> one(40 * L.heads);
@@ -96,12 +102,47 @@ void test_layout_and_reads(const m::Checkpoint &ck, const q38::Config &cfg, q38:
     expect(one == ids, "ids token by token == ids of the whole sequence");
   }
   // Rows from the drive, then the dequantisation.
-  std::vector<uint8_t> codes(ids.size() * tab.head_dim());
+  std::vector<uint8_t> codes(ids.size() * tab.row_bytes());  // row_bytes: an int8 row carries its fp32 scale (hd + 4)
   tab.read(ids.data(), 40, codes.data());
-  expect(fnv(codes.data(), codes.size()) == kCodesHash, "FP8 rows read in place == the reference rows (640 rows of 160)");
-  std::vector<uint16_t> emb(codes.size());
-  tab.dequant(codes.data(), 40, emb.data());
-  expect(fnv(emb.data(), emb.size() * 2) == kEmbHash, "dequantised rows (code table) == bf16(e4m3) * bf16(scale) of the reference");
+  if (ref_rows) {
+    expect(fnv(codes.data(), codes.size()) == kCodesHash, "FP8 rows read in place == the reference rows (640 rows of 160)");
+    std::vector<uint16_t> emb(codes.size());
+    tab.dequant(codes.data(), 40, emb.data());
+    expect(fnv(emb.data(), emb.size() * 2) == kEmbHash, "dequantised rows (code table) == bf16(e4m3) * bf16(scale) of the reference");
+  } else {
+    std::printf("[SKIP] the reference FP8 rows: this table's rows are %zu bytes\n", tab.row_bytes());
+  }
+
+  // A prompt-sized read (distinct rows read once, copied to their repeats) and the read-ahead == the reader's plain
+  // gather of the same ids, byte for byte.
+  {
+    const int n = 600;  // tokens: 9,600 row ids, a repeated phrase so rows repeat
+    std::vector<int64_t> toks(n);
+    std::mt19937_64 rng(11);
+    for (int t = 0; t < n; ++t) toks[t] = t % 50 < 25 ? kToks[t % 40] : static_cast<int64_t>(rng() % 200000);
+    std::vector<int64_t> pids(static_cast<size_t>(n) * L.heads);
+    k::PleContext pc;
+    pc.reset(L);
+    tab.ids(toks.data(), n, pc, pids.data());
+    const size_t rb = tab.row_bytes(), total = pids.size();
+    std::vector<uint8_t> want(total * rb), got(total * rb, 0), ah(total * rb, 0);
+    tab.reader().gather(pids.data(), total, want.data());
+    const size_t distinct = tab.read(pids.data(), n, got.data());
+    expect(got == want && distinct < total, "a " + std::to_string(total) + "-row read reads " + std::to_string(distinct) + " distinct rows once each, same bytes as the plain gather");
+    tab.read_ahead(pids.data(), n);
+    const bool first = tab.take_ahead(pids.data(), n / 2, ah.data());  // a call shorter than the hint: its prefix
+    expect(first && std::equal(ah.begin(), ah.begin() + static_cast<std::ptrdiff_t>(total / 2 * rb), want.begin()) &&
+               std::all_of(ah.begin() + static_cast<std::ptrdiff_t>(total / 2 * rb), ah.end(), [](uint8_t v) { return v == 0; }),
+           "read-ahead taken by a call of the hint's first half: those rows' bytes, nothing past them");
+    expect(!tab.take_ahead(pids.data(), n, ah.data()), "a taken read-ahead is spent (the next take misses)");
+    tab.read_ahead(pids.data() + L.heads, n - 1);  // ids that do not start where the call does
+    expect(!tab.take_ahead(pids.data(), n, ah.data()), "read-ahead of other ids: not taken");
+    tab.read_ahead(pids.data(), n);
+    std::fill(ah.begin(), ah.end(), 0);
+    expect(tab.take_ahead(pids.data(), n, ah.data()) && ah == want, "read-ahead queued after a stale one: taken whole, same bytes");
+    const auto st = tab.ahead_stats();
+    expect(st.queued == 3 && st.taken == 2, "read-ahead counts: 3 queued, 2 taken (the stale one dropped by the later take)");
+  }
 
   // The reader against direct reads of the shard tensors, at random ids and every shard edge.
   {
@@ -118,16 +159,16 @@ void test_layout_and_reads(const m::Checkpoint &ck, const q38::Config &cfg, q38:
       }
       first += t.shape[0];
     }
-    std::vector<uint8_t> got(want.size() * tab.head_dim());
+    std::vector<uint8_t> got(want.size() * tab.row_bytes());
     tab.reader().gather(want.data(), want.size(), got.data());
     bool ok = true;
     for (size_t i = 0; i < want.size(); ++i) {
       const auto &t = ck.at(E + "shard_" + std::to_string(where[i].first) + ".weight");
-      std::vector<uint8_t> row(tab.head_dim());
+      std::vector<uint8_t> row(tab.row_bytes());
       const int fd = ::open(ck.shards().at(t.shard).path.c_str(), O_RDONLY);
-      ok &= ::pread(fd, row.data(), row.size(), static_cast<off_t>(t.offset + where[i].second * tab.head_dim())) == static_cast<ssize_t>(row.size());
+      ok &= ::pread(fd, row.data(), row.size(), static_cast<off_t>(t.offset + where[i].second * tab.row_bytes())) == static_cast<ssize_t>(row.size());
       ::close(fd);
-      ok &= std::memcmp(row.data(), got.data() + i * tab.head_dim(), row.size()) == 0;
+      ok &= std::memcmp(row.data(), got.data() + i * tab.row_bytes(), row.size()) == 0;
     }
     expect(ok, "reader == direct reads of the shard tensors (" + std::to_string(want.size()) + " rows: first, last and one random row of every shard)");
     bool threw = false;
@@ -229,6 +270,138 @@ void test_block(const m::Checkpoint &ck, const q38::Config &cfg, const std::stri
   expect(worst <= 1.0 / 64 && off * 200 <= n, b);
 }
 
+// The row caches (hot rows from a ranked list, recent rows of the last many-row reads): every read through them
+// returns the plain reader's bytes, and the counts say where the rows came from.
+void write_hot_list(const std::string &path, uint32_t heads, uint64_t rows, const std::vector<uint32_t> &ids) {
+  std::ofstream o(path, std::ios::binary);
+  const uint32_t h[2] = {0x31485058u, heads};
+  const uint64_t n = ids.size();
+  o.write(reinterpret_cast<const char *>(h), 8);
+  o.write(reinterpret_cast<const char *>(&rows), 8);
+  o.write(reinterpret_cast<const char *>(&n), 8);
+  o.write(reinterpret_cast<const char *>(ids.data()), static_cast<std::streamsize>(ids.size() * 4));
+}
+
+void test_caches(const m::Checkpoint &ck, const q38::Config &cfg, q38::PleTable &plain) {
+  const auto &L = plain.layout();
+  const int n = 600;
+  std::vector<int64_t> toks(n);
+  std::mt19937_64 rng(23);
+  for (int t = 0; t < n; ++t) toks[t] = t % 60 < 30 ? kToks[t % 40] : static_cast<int64_t>(rng() % 200000);
+  std::vector<int64_t> pids(static_cast<size_t>(n) * L.heads);
+  k::PleContext pc;
+  pc.reset(L);
+  plain.ids(toks.data(), n, pc, pids.data());
+  const size_t rb = plain.row_bytes(), total = pids.size();
+  std::vector<uint8_t> want(total * rb);
+  plain.reader().gather(pids.data(), total, want.data());
+  std::vector<int64_t> u(pids);
+  std::sort(u.begin(), u.end());
+  u.erase(std::unique(u.begin(), u.end()), u.end());
+  // the list: every other distinct row of the text, the table's first and last rows and random ones, shuffled
+  std::vector<uint32_t> list;
+  for (size_t i = 0; i < u.size(); i += 2) list.push_back(static_cast<uint32_t>(u[i]));
+  list.push_back(0);
+  list.push_back(static_cast<uint32_t>(L.padded_rows - 1));
+  for (int i = 0; i < 3000; ++i) list.push_back(static_cast<uint32_t>(rng() % static_cast<uint64_t>(L.padded_rows)));
+  std::shuffle(list.begin(), list.end(), rng);
+  std::vector<uint32_t> sorted(list);
+  std::sort(sorted.begin(), sorted.end());
+  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+  size_t hot_in_text = 0;
+  for (int64_t id : u) hot_in_text += std::binary_search(sorted.begin(), sorted.end(), static_cast<uint32_t>(id));
+  char path[] = "/tmp/xen-ple-hot-XXXXXX";
+  const int fd = ::mkstemp(path);
+  if (fd >= 0) ::close(fd);
+  write_hot_list(path, static_cast<uint32_t>(L.heads), static_cast<uint64_t>(L.padded_rows), list);
+  ::setenv("XEN_PLE_HOT", path, 1);
+  ::setenv("XEN_PLE_HOT_ROWS", std::to_string(list.size()).c_str(), 1);
+  ::setenv("XEN_PLE_RECENT", "4", 1);
+  {
+    q38::PleTable tab(ck, cfg, 16);
+    const bool ready = tab.wait_hot();
+    expect(ready && tab.cache_stats().hot_rows == sorted.size(),
+           "hot-row cache filled by the scan: " + std::to_string(tab.cache_stats().hot_rows) + " rows (" + std::to_string(sorted.size()) + " listed, incl. the first and last rows)");
+    std::vector<uint8_t> got(total * rb, 0);
+    const size_t read = tab.read(pids.data(), n, got.data());
+    auto cs = tab.cache_stats();
+    expect(got == want && cs.hot == hot_in_text && read == u.size() - hot_in_text && cs.recent == 0,
+           "a " + std::to_string(total) + "-row read: same bytes; " + std::to_string(cs.hot) + " of " + std::to_string(u.size()) +
+               " distinct rows from the hot cache, " + std::to_string(read) + " from the drive");
+    std::fill(got.begin(), got.end(), 0);
+    const size_t read2 = tab.read(pids.data(), n, got.data());
+    cs = tab.cache_stats();
+    expect(got == want && read2 == 0 && cs.recent == u.size() - hot_in_text, "the same rows again: same bytes, the rest from the recent cache, none from the drive");
+    bool small = true;  // decode-sized reads (one token: heads ids) through the hot cache
+    for (int t = 0; t < n; t += 37) {
+      std::vector<uint8_t> one(static_cast<size_t>(L.heads) * rb, 0);
+      tab.read(pids.data() + static_cast<size_t>(t) * L.heads, 1, one.data());
+      small &= std::equal(one.begin(), one.end(), want.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(t) * L.heads * rb));
+    }
+    expect(small, "one-token reads (hot rows and the drive mixed): same bytes");
+    std::vector<uint8_t> ah(total * rb, 0);
+    tab.read_ahead(pids.data(), n);
+    expect(tab.take_ahead(pids.data(), n, ah.data()) && ah == want, "the read-ahead through the caches: same bytes");
+    // the listed rows themselves (every one a hot row; the table's edges included) vs the plain reader
+    std::vector<int64_t> lid(sorted.begin(), sorted.end());
+    while (lid.size() % static_cast<size_t>(L.heads)) lid.push_back(lid.front());
+    std::vector<uint8_t> a(lid.size() * rb), b(lid.size() * rb);
+    plain.reader().gather(lid.data(), lid.size(), a.data());
+    const size_t read3 = tab.read(lid.data(), static_cast<int>(lid.size() / L.heads), b.data());
+    expect(a == b && read3 == 0, "the " + std::to_string(sorted.size()) + " listed rows read back: the plain reader's bytes, all from the hot cache");
+    expect(!tab.cache_stats().sidecar && tab.save_hot(q38::PleTable::sidecar_path(path)), "no sidecar yet: loaded by the scan; the sidecar written");
+  }
+  const std::string side = q38::PleTable::sidecar_path(path);
+  const auto through = [&](const std::string &what, bool want_sidecar) {  // a table loading the list: where from, and its reads
+    q38::PleTable tab(ck, cfg, 16);
+    const bool ready = tab.wait_hot();
+    std::vector<uint8_t> got(total * rb, 0);
+    tab.read(pids.data(), n, got.data());
+    const auto cs = tab.cache_stats();
+    expect(ready && cs.sidecar == want_sidecar && cs.hot_rows == sorted.size() && cs.hot == hot_in_text && got == want,
+           what + ": " + (cs.sidecar ? "from the sidecar" : "by the scan") + " in " + std::to_string(cs.fill_s) + " s, same bytes");
+  };
+  through("the list again", true);
+  {  // one byte of the first row changed: the check against the table fails, the scan loads it
+    std::fstream f(side, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekg(32);
+    char c = 0;
+    f.read(&c, 1);
+    c = static_cast<char>(c ^ 0x5a);
+    f.seekp(32);
+    f.write(&c, 1);
+  }
+  through("a sidecar whose first row differs from the table", false);
+  ::unlink(side.c_str());
+  {  // a list made for another layout: no cache, reads unchanged
+    write_hot_list(path, static_cast<uint32_t>(L.heads), static_cast<uint64_t>(L.padded_rows) + 1, list);
+    q38::PleTable tab(ck, cfg, 16);
+    std::vector<uint8_t> got(total * rb, 0);
+    tab.read(pids.data(), n, got.data());
+    expect(!tab.wait_hot() && tab.cache_stats().hot_rows == 0 && tab.cache_stats().hot == 0 && got == want, "a list for another layout: no hot cache, same bytes");
+  }
+  {  // XEN_PLE_HOT_ROWS keeps the list's first rows only (and a sidecar of the whole list does not match them)
+    write_hot_list(path, static_cast<uint32_t>(L.heads), static_cast<uint64_t>(L.padded_rows), list);
+    {
+      q38::PleTable whole(ck, cfg, 16);
+      whole.wait_hot();
+      whole.save_hot(side);
+    }
+    ::setenv("XEN_PLE_HOT_ROWS", "10", 1);
+    q38::PleTable tab(ck, cfg, 16);
+    std::vector<uint32_t> first10(list.begin(), list.begin() + 10);
+    std::sort(first10.begin(), first10.end());
+    first10.erase(std::unique(first10.begin(), first10.end()), first10.end());
+    expect(tab.wait_hot() && tab.cache_stats().hot_rows == first10.size() && !tab.cache_stats().sidecar,
+           "XEN_PLE_HOT_ROWS 10: the list's first 10 rows, by the scan (the whole list's sidecar does not match)");
+    ::unlink(side.c_str());
+  }
+  ::unsetenv("XEN_PLE_HOT");
+  ::unsetenv("XEN_PLE_HOT_ROWS");
+  ::unsetenv("XEN_PLE_RECENT");
+  ::unlink(path);
+}
+
 }  // namespace
 
 int main() {
@@ -243,6 +416,7 @@ int main() {
     const auto cfg = q38::Config::parse(m::ModelConfig::load(dir));
     q38::PleTable tab(ck, cfg, 16);
     test_layout_and_reads(ck, cfg, tab);
+    test_caches(ck, cfg, tab);
     const char *rp = std::getenv("XENITHIUM_PLE_REF");
     test_block(ck, cfg, rp ? rp : ".spike/r08/ref/ple_ref.bin");
   } catch (const std::exception &e) {
