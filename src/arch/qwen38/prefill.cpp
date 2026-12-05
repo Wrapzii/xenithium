@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -164,6 +166,10 @@ bool pf_sprof() { return pf_mode("3"); }
 bool pf_eprof() { return pf_prof() || pf_dprof(); }  // the modes that collect events and barriers
 // In the event modes on profiling queues, one card's GDN / QSA launches go into the call's stage traces
 // (PfRun::gdn_trace / qsa_trace), printed per chunk by pf_finish: card 0, or XEN_PF_PROFILE_CARD's
+bool pf_qsa_par() {  // XEN_PF_QSA_PAR: the cards' QSA launches submitted from one host thread per card (layer loop)
+  static const bool on = util::env_flag("XEN_PF_QSA_PAR");
+  return on;
+}
 int pf_trace_card() {
   static const int c = [] {
     const char *e = std::getenv("XEN_PF_PROFILE_CARD");
@@ -1115,8 +1121,12 @@ void Model::pf_layers(int count) {
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
     } else {
-      // QSA over the chunk: projections + two-card sum, prep, then 64-row batches of the middle
-      for (int c = 0; c < nc_; ++c) {
+      // QSA over the chunk: projections + two-card sum, prep, then 64-row batches of the middle. A card's qsa_rows enqueues
+      // ~4 launches per 64-row batch (~256 a layer at 4,096 rows), so submitted card after card, card 1's work reaches its
+      // queue only after the host has enqueued all of card 0's and card 0 waits for it at the sum. XEN_PF_QSA_PAR=1: each
+      // card's qsa_rows from its own host thread (card 0 on this one), the cards' queues filled side by side; each queue
+      // gets the same launches in the same order (the same bits).
+      auto qsa_card = [&](int c) {
         Card &K = *cards_[static_cast<size_t>(c)];
         k::PairRowsWire pw = K.pf.pw;
         pw.split = split;
@@ -1129,6 +1139,26 @@ void Model::pf_layers(int count) {
         qrs.pair_parity = pf_kv_parity_;
         sent[c] = k::qsa_rows(fab_.compute(c), qs_.shape_of(c), m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, pos0, K.qsc,
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
+      };
+      if (nc_ > 1 && pf_qsa_par()) {
+        std::vector<std::future<void>> fs;
+        for (int c = 1; c < nc_; ++c) fs.push_back(std::async(std::launch::async, qsa_card, c));
+        std::exception_ptr err;
+        try {
+          qsa_card(0);
+        } catch (...) {
+          err = std::current_exception();
+        }
+        for (auto &f : fs) {
+          try {
+            f.get();
+          } catch (...) {
+            if (!err) err = std::current_exception();
+          }
+        }
+        if (err) std::rethrow_exception(err);
+      } else {
+        for (int c = 0; c < nc_; ++c) qsa_card(c);
       }
       if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
