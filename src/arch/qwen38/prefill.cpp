@@ -48,6 +48,17 @@ sycl::event copy_kernel(sycl::queue &q, void *dst, const void *src, size_t bytes
 }
 using bf16 = sycl::ext::oneapi::bfloat16;
 
+namespace {
+// XEN_PF_PLE_AHEAD=1: a prompt call queues its own PLE rows' read when it starts (unless a read of them is already
+// queued: the engine's hint for its next call), so the host's gather runs while the cards compute the layers before the
+// PLE block instead of after them (the host blocks in pf_ple_rows; nothing is queued behind layer 0 meanwhile), and
+// Model::prefill queues each next chunk's rows as the engine does. The table's bytes either way (the same bits).
+bool pf_ple_ahead() {
+  static const bool on = util::env_flag("XEN_PF_PLE_AHEAD");
+  return on;
+}
+}  // namespace
+
 void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, int)> &on_rows, int32_t next_after) {
   if (pf_run_) throw std::logic_error("qwen38 model: prefill while a split prefill call is pending");
   const Seq &sq = seqs_[static_cast<size_t>(slot_)];
@@ -61,6 +72,9 @@ void Model::prefill(const int32_t *tokens, int n, const std::function<void(int, 
   for (int r0 = 0; r0 < n; r0 += opt_.prefill_chunk) {
     const int m = std::min(opt_.prefill_chunk, n - r0);
     pf_start(tokens + r0, m, r0, on_rows, r0 + m < n ? tokens[r0 + m] : next_after);
+    // the next chunk's rows while this one runs (as the engine's hint; queued after this call's own: a take drops the
+    // reads queued before the one it takes)
+    if (pf_ple_ahead() && r0 + m < n) prefill_ahead(slot_, tokens + r0, m, tokens + r0 + m, std::min(opt_.prefill_chunk, n - r0 - m));
     pf_layers_run(cfg_.layers);
     pf_finish();
   }
@@ -279,6 +293,14 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   // while the cards compute the layers before it. A calibration layer that is not the PLE layer skips them (an NVMe
   // gather per sample).
   R.ple_rows_due = !pf_skip_ple_;
+  if (R.ple_rows_due && ple_tab_ && pf_ple_ahead()) {  // this call's own rows, read while the layers before the block run
+    kernels::PleContext ctx = sq.ple_ctx;  // a copy: pf_ple_rows advances the slot's own
+    const int32_t vocab = cfg_.vocab;
+    std::vector<int64_t> toks(static_cast<size_t>(m)), ids(static_cast<size_t>(m) * ple_tab_->heads());
+    for (int r = 0; r < m; ++r) toks[static_cast<size_t>(r)] = vis_ && tokens[r] >= vocab ? vis_->pad_token(tokens[r]) : tokens[r];
+    ple_tab_->ids(toks.data(), m, ctx, ids.data());
+    if (!ple_tab_->ahead_queued(ids.data(), m)) ple_tab_->read_ahead(ids.data(), m, true);
+  }
   // Slice records (rows.hpp): position of the slice's row 0, the GDN accept count (the previous
   // slice's rows), the slot.
   pf_words_.assign(static_cast<size_t>(R.slices) * k::kSegRec, 0);
@@ -423,18 +445,29 @@ void Model::pf_mix_rows(int c, const bf16 *block, const k::HcWeights &w, bf16 *o
   auto &q = fab_.compute(c);
   Card &K = *cards_[static_cast<size_t>(c)];
   k::HcState &st = R.cs[static_cast<size_t>(c)];
+  // the event profiles keep cards 0 and 1's mixer launches (pf_finish prints their kernel ms)
+  std::vector<k::HcEvents> *hev = (pf_eprof() && fab_.profiling() && c < 2) ? &R.hc_ev[c] : nullptr;
   if (!R.pend_seq || !block) {
-    k::hc_mixer_rows(q, hs_.shape, R.m, st, block, w, K.pf.hc, out);
+    if (!hev) {
+      k::hc_mixer_rows(q, hs_.shape, R.m, st, block, w, K.pf.hc, out);
+      return;
+    }
+    hev->push_back(k::hc_mixer_rows_part(q, hs_.shape, 0, R.m, st, block, w, K.pf.hc, out));
+    k::hc_mixer_rows_flip(st, w);
     return;
   }
   // block's own rows are this card's sum (ordered on q); the peer's arrive by its back copy
   int lo = 0, hi = 0;
   k::pair_split_owner_rows(c, R.m, &lo, &hi, nc_);
-  k::hc_mixer_rows_part(q, hs_.shape, lo, hi, st, block, w, K.pf.hc, out);
+  auto part = [&](int r0, int r1) {
+    const k::HcEvents he = k::hc_mixer_rows_part(q, hs_.shape, r0, r1, st, block, w, K.pf.hc, out);
+    if (hev) hev->push_back(he);
+  };
+  part(lo, hi);
   const sycl::event e = k::pair_split_wait(q, K.pf.split, R.pend_seq);
   if (R.pend_rec >= 0) R.split_ev[static_cast<size_t>(R.pend_rec)].ev.done[c] = e;
-  if (lo > 0) k::hc_mixer_rows_part(q, hs_.shape, 0, lo, st, block, w, K.pf.hc, out);
-  if (hi < R.m) k::hc_mixer_rows_part(q, hs_.shape, hi, R.m, st, block, w, K.pf.hc, out);
+  if (lo > 0) part(0, lo);
+  if (hi < R.m) part(hi, R.m);
   k::hc_mixer_rows_flip(st, w);
   if (c == nc_ - 1) {  // every card waited
     R.pend_seq = 0;
@@ -521,10 +554,14 @@ void Model::prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t
 int Model::pf_lane_count(int m) const {
   // the diagnostics that read a card's whole chunk state mid-call keep every row on every card
   const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();
-  // Four cards only: two cards would run this path with the same bits, but a mixer row is saved once there, not three
-  // times, against the same copies.
-  if (nc_ != kMaxCards || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
-  return m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
+  // Four cards by default. Two cards run the same path with the same bits behind XEN_PF_OWNER2=N (N = the most lanes,
+  // 1..kPfLanesMax): each card mixes, routes and quantises only its own half of the rows (a TP2 card otherwise repeats
+  // every mixer row of its peer), the shares replace the split sums' back copies byte for byte, and a lane's sum and
+  // shares run on the copy engine while the next lane computes (the two-card split's waits at every sum).
+  const int tp2 = nc_ == 2 ? pf_owner_tp2() : 0;
+  if ((nc_ != kMaxCards && tp2 == 0) || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
+  const int lanes = m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
+  return tp2 > 0 ? std::min(lanes, tp2) : lanes;
 }
 
 template <class BufOf>
@@ -1494,6 +1531,24 @@ void Model::pf_finish() {
       t[6] += ms(e.shared_gu, e.shared_down);
     }
     std::printf("  moe card %d kernels: router %.1f, topk %.1f, group %.1f, gate_up %.1f, down %.1f, shared %.1f, combine %.1f ms\n", mc, t[0], t[5], t[1], t[2], t[3], t[6], t[4]);
+  }
+  for (int hc = 0; hc < nc_ && hc < 2 && (prof || dprof); ++hc) {  // the HC mixers' kernels (pf_mix_rows' events)
+    const auto &hev = R.hc_ev[hc];
+    if (hev.empty()) continue;
+    fab_.compute(hc).wait();
+    auto dur = [](const sycl::event &e) {
+      return static_cast<double>(e.get_profiling_info<sycl::info::event_profiling::command_end>() - e.get_profiling_info<sycl::info::event_profiling::command_start>()) / 1e6;
+    };
+    double t[5] = {};
+    for (const auto &e : hev) {
+      t[0] += dur(e.norm);
+      t[1] += dur(e.down_gemm);
+      t[2] += dur(e.down);
+      t[3] += dur(e.up);
+      if (e.has_up_gemm) t[4] += dur(e.up_gemm);
+    }
+    std::printf("  hc card %d kernels (%zu launch sets): combine + norm %.1f, down gemm %.1f, sum + silu %.1f, up + mix %.1f, up gemm (unfused) %.1f = %.1f ms\n", hc,
+                hev.size(), t[0], t[1], t[2], t[3], t[4], t[0] + t[1] + t[2] + t[3] + t[4]);
   }
   // The split sums per card and kind, device clock of that card (each card's own clock: no cross-card times). pre: the
   // barrier after the partial's producer (its end = the producer's end), copy: the partial's half to the peer, wait:

@@ -58,8 +58,12 @@ class PleTable {
   // exactly those ids (waiting for it to finish) and drops it and every read queued before it. It returns false, and
   // copies nothing, when no queued read matches: the caller reads as before. The bytes are the table's either way.
   // XEN_PLE_AHEAD=0 turns read_ahead off.
-  void read_ahead(const int64_t *ids, int n);
+  // first: queue it ahead of the reads already queued (a call's own rows, needed before the hint for its next call; a
+  // take drops the reads queued before the one it takes).
+  void read_ahead(const int64_t *ids, int n, bool first = false);
   bool take_ahead(const int64_t *ids, int n, uint8_t *codes);
+  // True when a queued read (running or not) begins with exactly ids [n][heads]: take_ahead would find it.
+  bool ahead_queued(const int64_t *ids, int n) const;
   struct AheadStats {
     uint64_t queued = 0, taken = 0, missed = 0, dropped = 0;
     double wait_ms = 0;  // take_ahead's waits for a read still running

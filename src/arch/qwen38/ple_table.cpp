@@ -475,7 +475,7 @@ size_t PleTable::read(const int64_t *ids, int n, uint8_t *codes) {
   return gather(*reader_, ids, static_cast<size_t>(n) * L_.heads, codes);
 }
 
-void PleTable::read_ahead(const int64_t *ids, int n) {
+void PleTable::read_ahead(const int64_t *ids, int n, bool first) {
   if (!ahead_on_ || n < 1) return;
   auto job = std::make_shared<AheadJob>();
   job->ids.assign(ids, ids + static_cast<size_t>(n) * L_.heads);
@@ -490,7 +490,10 @@ void PleTable::read_ahead(const int64_t *ids, int n) {
       ahead_q_.pop_front();
       ++ahead_st_.dropped;
     }
-    ahead_q_.push_back(std::move(job));
+    if (first)
+      ahead_q_.push_front(std::move(job));
+    else
+      ahead_q_.push_back(std::move(job));
     ++ahead_st_.queued;
   }
   ahead_cv_.notify_all();
@@ -563,6 +566,14 @@ bool PleTable::take_ahead(const int64_t *ids, int n, uint8_t *codes) {
   std::memcpy(codes, job->codes.data(), total * row_bytes_);
   ++ahead_st_.taken;
   return true;
+}
+
+bool PleTable::ahead_queued(const int64_t *ids, int n) const {
+  const size_t total = static_cast<size_t>(n) * L_.heads;
+  std::lock_guard<std::mutex> lk(ahead_mu_);
+  for (const auto &a : ahead_q_)
+    if (a->ids.size() >= total && std::equal(ids, ids + total, a->ids.begin())) return true;
+  return false;
 }
 
 PleTable::AheadStats PleTable::ahead_stats() const {

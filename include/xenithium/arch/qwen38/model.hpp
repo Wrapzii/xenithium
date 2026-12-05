@@ -24,6 +24,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -107,6 +108,16 @@ inline constexpr int kPfFourLaneRows = 2048;
 inline constexpr int kPfMoeTwoCallRows = 2560;
 inline constexpr int kPfLaneAlign = 64;
 inline constexpr int kPfLanesMax = 4;  // (a card's split buffers are wired per lane)
+// XEN_PF_OWNER2=N (diagnostic switch, default off): two cards run a prompt call's rows by owner in up to N lanes, as four
+// cards do (Model::pf_lane_count). 0 = off; values above kPfLanesMax are kPfLanesMax.
+inline int pf_owner_tp2() {
+  static const int n = [] {
+    const char *e = std::getenv("XEN_PF_OWNER2");
+    const int v = e ? std::atoi(e) : 0;
+    return v < 0 ? 0 : v > kPfLanesMax ? kPfLanesMax : v;
+  }();
+  return n;
+}
 // Prompt-call graphs (ModelOptions::prefill_graphs). Calls of fewer than kPfGraphMaxRows rows only: from there the
 // split sums' copies run on the side queue beside the kernels (sends, lanes), and a graph replays its branches one
 // after another (measured: the copies in series cost what the replay saves at 128-256 rows, more above). A call

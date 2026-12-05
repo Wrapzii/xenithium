@@ -283,6 +283,7 @@ struct Model::PfRun {
   double sub_ms = 0;
   double ph[7] = {};
   std::vector<kernels::MoeEvents> moe_ev, moe_ev1;  // card 0, card 1
+  std::vector<kernels::HcEvents> hc_ev[2];  // the HC mixers' launches, cards 0 and 1 (XEN_PF_PROFILE=1 / 2)
   // XEN_PF_PROFILE=1 / 2 on profiling queues: card 0's GDN and QSA launches by stage (pf_finish)
   kernels::GdnTrace gdn_trace;
   kernels::QsaTrace qsa_trace;

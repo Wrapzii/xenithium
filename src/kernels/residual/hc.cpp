@@ -191,7 +191,7 @@ HcEvents hc_mixer_rows_part(sycl::queue &q, const HcShape &s, int r0, int r1, co
   }
   const int groups = (w.down.k + 127) / 128;
   const int ks = std::min(kHcDownKs, groups);  // by shape, never by rows: any row split keeps every bit
-  pf_dense_splitk(q, m, w.down, sc.xn, W, sc.part, dn, ks, 0, sc.a8.on());
+  e.down_gemm = pf_dense_splitk(q, m, w.down, sc.xn, W, sc.part, dn, ks, 0, sc.a8.on());
   e.down = hc_sum_silu(q, s, m, dn, ks, sc.part, w.down.kind == DenseKind::i8 ? w.down.scale : nullptr, lora, sc.s);
   // The up GEMM + gate mix in one launch (same bits; the gate never goes through memory).
   if (!sc.split_up_mix && !sc.a8.on() && m > kHcUpMixRowsMin) {
@@ -200,7 +200,8 @@ HcEvents hc_mixer_rows_part(sycl::queue &q, const HcShape &s, int r0, int r1, co
   }
   // The gate in bf16 (the mix rounds it to bf16 first: bit-identical), half its bytes both ways.
   auto *g16 = reinterpret_cast<hc_bf16 *>(sc.gate);
-  pf_dense(q, m, w.up, sc.s, s.lowrank, PfOut{nullptr, g16, W}, sc.a8.on());
+  e.up_gemm = pf_dense(q, m, w.up, sc.s, s.lowrank, PfOut{nullptr, g16, W}, sc.a8.on());
+  e.has_up_gemm = true;
   e.up = hc_gate_mix16(q, s, m, g16, sc.xn, out + static_cast<size_t>(r0) * H);
   return e;
 }

@@ -1044,11 +1044,11 @@ void Model::pf_stage_alloc(int c, int cap, size_t blob_bytes) {
 }
 
 // The GDN layers' attention input by owner (prefill.cpp pf_gdn_owner_inputs): where a prompt's rows live on their
-// owners (four cards, expert TP: pf_lane_count) and the qkvz runs W8A8 per row (a row's int8 form does not depend on the call), each card gets
+// owners (four cards, or two behind XEN_PF_OWNER2; expert TP: pf_lane_count) and the qkvz runs W8A8 per row (a row's int8 form does not depend on the call), each card gets
 // every card's a | b weights stacked per layer (bf16 [card][a | b][hidden]: ~0.5 MB a layer) and the chunk-row buffers
 // the owners' shares land in (~13 MB a card at 4,096-row chunks). Otherwise off (null buffers).
 void Model::pf_gdn_owner_init() {
-  if (nc_ != 4 || !ms_.shape.tp || !opt_.prefill_dense_a8 || !opt_.prefill_dense_a8_row || opt_.calib) return;
+  if ((nc_ != 4 && !(nc_ == 2 && pf_owner_tp2() > 0)) || !ms_.shape.tp || !opt_.prefill_dense_a8 || !opt_.prefill_dense_a8_row || opt_.calib) return;
   for (int l : gs_.layers)
     for (int c = 0; c < nc_; ++c)
       if (gs_.w[c][l].qkvz4.w || gs_.w[c][l].qkvz.kind != k::DenseKind::i8) return;  // an int4 qkvz reads bf16 x
