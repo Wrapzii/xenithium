@@ -22,15 +22,17 @@
 //     s4 operand of u8 x s4 DPAS: (hi . v << 8) + mid . v exact in int32 (< 2^25), lo . v apart, o += (hm 256 + lo) x
 //     S / 2^24. A 16-bit code put 1.2-3.8 % of the outputs off the decode path's bf16; 24 bits, 0.06-0.19 % (the
 //     SIMD 8-tile path's level; tools/xrv/qsa_pf_emu.cpp "pf3").
-// The next step's token slots and K scales are found during this step and its K / V rows prefetched (XEN_QSA_PF_PREF:
-// 1 = K and V to L1, the default; 2 = K to L1, V to L2 only; 0 = none).
-// XEN_QSA_PF_KG=1: A's K operand by one LSC gather per dim group (16 lanes = the item's tokens, 8 dwords each: the
-// load's element-major order is the B operand's [dword row][token]) instead of the tokens' half rows in registers and
-// a strided copy per dword row. The same bits; the disassembly of the default shows that copy as ~1,000 movs per step
-// and 160 scratch fills (the half rows' 32 GRF spill at 128 GRF).
-// XEN_QSA_PF_QPRE=1: q's codes and scales are made once per (row, kv head) by a small kernel (QsaPf2QPreK, the
-// prologue's arithmetic unchanged) into a per-device buffer, and each work-group copies that image into SLM instead of
-// quantising its row's 8 heads again: a row's ~5 tile groups (work-groups) did it ~5 times. The same bits.
+// The next step's token slots and K scales are found during this step; XEN_QSA_PF_PREF=1 prefetches its K / V rows to
+// L1, =2 K to L1 and V to L2 only, 0 (the default) none: on the B60 the prefetch cost more than it saved (pf2048
+// replays, form 3 with the gather: 4.21 ms at 0, 4.59 at 1).
+// XEN_QSA_PF_KG (on by default; =0 off): A's K operand by one LSC gather per dim group (16 lanes = the item's tokens, 8
+// dwords each: the load's element-major order is the B operand's [dword row][token]) instead of the tokens' half rows
+// in registers and a strided copy per dword row (~1,000 movs per step and 160 scratch fills: the half rows' 32 GRF
+// spill at 128 GRF). The same bits; form 3's pf2048x12288 replay 5.49 -> 4.59 ms, kl.tok's 4096-row chunk 625 -> 607 ms.
+// XEN_QSA_PF_QPRE (on by default; =0 off): q's codes and scales are made once per (row, kv head) by a small kernel
+// (QsaPf2QPreK, the prologue's arithmetic unchanged) into a per-device buffer, and each work-group copies that image
+// into SLM instead of quantising its row's 8 heads again: a row's ~5 tile groups (work-groups) did it ~5 times. The same
+// bits (the replays ~1.5 % faster).
 // XEN_QSA_PF_QG=1 (implies QPRE): phase A reads q's codes from that image in global memory (L1-resident: 6 KB a row
 // and kv head) instead of an SLM copy: the work-group's SLM drops from 10,880 to 4,672 bytes (16 work-groups an
 // Xe-core by SLM instead of ~11). The same bits.
@@ -143,8 +145,10 @@ struct QImgBuf {
   size_t n = 0;
   sycl::event last;
 };
+// (never destroyed: at exit the SYCL runtime may already be gone, and destroying a context or event then crashed:
+// test-qsa at QPRE=1 passed every case, then segfaulted in the static destructors)
 std::mutex g_qimg_mu;
-std::vector<QImgBuf> g_qimg;
+std::vector<QImgBuf> &g_qimg = *new std::vector<QImgBuf>;
 
 // the bf16 scale of group g (two per dword: the even group in the low half) of each lane's dword, as fp32
 inline esimd::simd<float, 16> scale_of(esimd::simd<uint32_t, 16> dw, int g) SYCL_ESIMD_FUNCTION {
@@ -524,16 +528,17 @@ sycl::event XEN_PF2_ENTRY(sycl::queue &q, int rows, int hkv, int aq, const QsaCa
     if (grf == 256) return qsa_attn_pf2_xl(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, ipv);
   }
 #endif
-  // A / B switches, read per call (host, once per layer): XEN_QSA_PF_KG (K by gather) and XEN_QSA_PF_PREF (0, 1, 2)
+  // A / B switches, read per call (host, once per layer): XEN_QSA_PF_KG (K by gather; on unless 0) and XEN_QSA_PF_PREF
+  // (0, the default; 1, 2)
   const char *kge = std::getenv("XEN_QSA_PF_KG"), *pfe = std::getenv("XEN_QSA_PF_PREF");
-  const bool kg = kge && *kge && std::strcmp(kge, "0");
-  const int pref = pfe && *pfe ? std::atoi(pfe) : 1;
+  const bool kg = !kge || !*kge || std::strcmp(kge, "0");
+  const int pref = pfe && *pfe ? std::atoi(pfe) : 0;
   if (pref < 0 || pref > 2) throw std::invalid_argument("XEN_QSA_PF_PREF: 0 (none), 1 (K and V to L1) or 2 (K to L1, V to L2)");
   // XEN_QSA_PF_QPRE: q's image once per (row, kv head) first (the buffer is reused: the image kernel waits for the last
   // attention that read it; the attention waits for the image)
   const char *qpe = std::getenv("XEN_QSA_PF_QPRE"), *qge = std::getenv("XEN_QSA_PF_QG");
   const bool qg = qge && *qge && std::strcmp(qge, "0");  // (q from the image in global memory: QPRE's image)
-  const bool qpre = qg || (qpe && *qpe && std::strcmp(qpe, "0"));
+  const bool qpre = qg || !qpe || !*qpe || std::strcmp(qpe, "0");  // (on unless 0)
   const uint8_t *qimg = nullptr;
   std::vector<sycl::event> deps;
   std::unique_lock<std::mutex> lk(g_qimg_mu, std::defer_lock);
