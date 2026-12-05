@@ -22,11 +22,18 @@
 //     s4 operand of u8 x s4 DPAS: (hi . v << 8) + mid . v exact in int32 (< 2^25), lo . v apart, o += (hm 256 + lo) x
 //     S / 2^24. A 16-bit code put 1.2-3.8 % of the outputs off the decode path's bf16; 24 bits, 0.06-0.19 % (the
 //     SIMD 8-tile path's level; tools/xrv/qsa_pf_emu.cpp "pf3").
-// The next step's token slots and K scales are found during this step and its K / V rows prefetched to L1.
+// The next step's token slots and K scales are found during this step and its K / V rows prefetched (XEN_QSA_PF_PREF:
+// 1 = K and V to L1, the default; 2 = K to L1, V to L2 only; 0 = none).
+// XEN_QSA_PF_KG=1: A's K operand by one LSC gather per dim group (16 lanes = the item's tokens, 8 dwords each: the
+// load's element-major order is the B operand's [dword row][token]) instead of the tokens' half rows in registers and
+// a strided copy per dword row. The same bits; the disassembly of the default shows that copy as ~1,000 movs per step
+// and 160 scratch fills (the half rows' 32 GRF spill at 128 GRF).
 // Partials as attn<KV, 8, kQsaPfTiles>'s (o unnormalised, max, sum per q head): merge_kv folds them unchanged.
 #include "attention/qsa_pf.hpp"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <stdexcept>
 
@@ -70,7 +77,7 @@ constexpr int kPOff = kScOff + kG * kStep * 4;              // P [8][64]
 constexpr int kAlOff = kPOff + kG * kStep * 4;              // o's rescale [8]
 constexpr int kSlm = kAlOff + 16 * 4;                       // 10,880
 
-template <bool IPV>
+template <bool IPV, bool KG>
 class QsaAttnPf2K;
 
 // the bf16 scale of group g (two per dword: the even group in the low half) of each lane's dword, as fp32
@@ -111,9 +118,9 @@ inline void nib_transpose8(esimd::simd<uint32_t, 256> &t) SYCL_ESIMD_FUNCTION {
   }
 }
 
-template <bool IPV>
+template <bool IPV, bool KG>
 sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
-                     const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part) {
+                     const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, int pref) {
   if (rows < 1 || hkv < 1 || aq != hkv * kG || !c.k || !c.v || !c.ks || !c.vs || !c.pages || !qrows || !part)
     throw std::invalid_argument("qsa_attn_pf2: rows, 8 q heads per kv head, the cache with its scales and the scratch");
   const uint32_t *kp = reinterpret_cast<const uint32_t *>(c.k);
@@ -122,7 +129,7 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
   const uint32_t *vsp = reinterpret_cast<const uint32_t *>(c.vs);
   const int32_t *pages0 = c.pages;
   const int slot_pages = c.slot_pages;
-  return q.parallel_for<QsaAttnPf2K<IPV>>(
+  return q.parallel_for<QsaAttnPf2K<IPV, KG>>(
       sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kTG) * kDQ}, {1, 1, kDQ}),
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
@@ -161,11 +168,14 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
           return esimd::simd<int32_t, 16>((pg * hkv + kvh) * kQsaPage + (tok % kQsaPage));
         };
         constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<16>};
-        auto prefetch_rows = [&](esimd::simd<int32_t, 16> sl) SYCL_ESIMD_FUNCTION {
+        constexpr auto pf2p = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<16>};
+        auto prefetch_rows = [&](esimd::simd<int32_t, 16> sl) SYCL_ESIMD_FUNCTION {  // (pref: uniform over the work-group)
+          if (pref == 0) return;
 #pragma unroll
           for (int t = 0; t < 16; ++t) {
             esimd::prefetch<uint32_t, kKDw>(kp + static_cast<size_t>(sl[t]) * kKDw, pfp);
-            esimd::prefetch<uint32_t, kVRow / 4>(reinterpret_cast<const uint32_t *>(vp + static_cast<size_t>(sl[t]) * kVRow), pfp);
+            if (pref == 1) esimd::prefetch<uint32_t, kVRow / 4>(reinterpret_cast<const uint32_t *>(vp + static_cast<size_t>(sl[t]) * kVRow), pfp);
+            else esimd::prefetch<uint32_t, kVRow / 4>(reinterpret_cast<const uint32_t *>(vp + static_cast<size_t>(sl[t]) * kVRow), pf2p);
           }
         };
 
@@ -224,6 +234,24 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
           esimd::simd<float, kG * 16> sc(-INFINITY);  // [head][token]
           if (my0 < t_hi) {
             esimd::simd<int32_t, 128> ah(0), amd(0), alo(0);
+            if constexpr (KG) {
+              // per dim group g one gather: lane t = token t's 8 dwords of dims 32 g ..; element-major = [dword row][token]
+              const esimd::simd<uint32_t, 16> kofs = esimd::simd<uint32_t, 16>(slot) * static_cast<uint32_t>(kKDw * 4);
+#pragma unroll
+              for (int g = 0; g < kNGrp; ++g) {
+                esimd::simd<uint32_t, 128> bd = esimd::gather<uint32_t, 128, 8>(kp + g * (kGrp / 4), kofs);
+                const esimd::simd<int8_t, 512> bb = bd.template bit_cast_view<int8_t>();
+                esimd::simd<uint32_t, 64> a0 = esimd::slm_block_load<uint32_t, 64>(kQcOff + 0 * kQcPart + g * kG * kGrp);
+                esimd::simd<uint32_t, 64> a1 = esimd::slm_block_load<uint32_t, 64>(kQcOff + 1 * kQcPart + g * kG * kGrp);
+                esimd::simd<uint32_t, 64> a2 = esimd::slm_block_load<uint32_t, 64>(kQcOff + 2 * kQcPart + g * kG * kGrp);
+                ah = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
+                    ah, bb, esimd::simd<int8_t, 256>(a0.template bit_cast_view<int8_t>()));
+                amd = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
+                    amd, bb, esimd::simd<int8_t, 256>(a1.template bit_cast_view<int8_t>()));
+                alo = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(
+                    alo, bb, esimd::simd<int8_t, 256>(a2.template bit_cast_view<int8_t>()));
+              }
+            } else
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
               esimd::simd<uint32_t, 16 * kHalfDw> kt;  // [token][32 dwords]
@@ -416,8 +444,15 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
 
 sycl::event qsa_attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
                          const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, bool ipv) {
-  return ipv ? attn_pf2<true>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part)
-             : attn_pf2<false>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part);
+  // A / B switches, read per call (host, once per layer): XEN_QSA_PF_KG (K by gather) and XEN_QSA_PF_PREF (0, 1, 2)
+  const char *kge = std::getenv("XEN_QSA_PF_KG"), *pfe = std::getenv("XEN_QSA_PF_PREF");
+  const bool kg = kge && *kge && std::strcmp(kge, "0");
+  const int pref = pfe && *pfe ? std::atoi(pfe) : 1;
+  if (pref < 0 || pref > 2) throw std::invalid_argument("XEN_QSA_PF_PREF: 0 (none), 1 (K and V to L1) or 2 (K to L1, V to L2)");
+  if (ipv) return kg ? attn_pf2<true, true>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref)
+                     : attn_pf2<true, false>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref);
+  return kg ? attn_pf2<false, true>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref)
+            : attn_pf2<false, false>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref);
 }
 
 }  // namespace xenithium::kernels
