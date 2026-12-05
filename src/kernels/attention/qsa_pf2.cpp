@@ -225,8 +225,7 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
           if (more) {
             nslot = slots_at(t0 + kStep);
             nkst = esimd::gather<float, 16>(ksp, esimd::simd<uint32_t, 16>(nslot) * 4u);
-            esimd::slm_block_store<int32_t, 16>(kTsOff + ((b ^ 1) * kStep + 16 * dq) * 4, nslot);
-            prefetch_rows(nslot);
+            prefetch_rows(nslot);  // (the slots go to SLM after A's barrier: see there)
           }
 
           // ---- A: scores of this item's 16 tokens, every head ----
@@ -291,6 +290,9 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
 #pragma unroll
           for (int h = 0; h < kG; ++h) esimd::slm_block_store<float, 16>(kScOff + (h * kStep + 16 * dq) * 4, sc.template select<16, 1>(h * 16).read());
           esimd::barrier();
+          // The next step's slots into parity b ^ 1 only now: until this barrier another item may still be in the previous
+          // step's C, which reads all four items' slots of that parity (a store before it raced those reads: wrong V rows)
+          if (more) esimd::slm_block_store<int32_t, 16>(kTsOff + ((b ^ 1) * kStep + 16 * dq) * 4, nslot);
 
           // ---- B: the softmax of heads 2 dq, 2 dq + 1 over the step's 64 scores ----
 #pragma unroll
