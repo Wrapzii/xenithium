@@ -162,11 +162,18 @@ bool pf_prof() { return pf_prof_env() != nullptr && !pf_mode("2") && !pf_mode("3
 bool pf_dprof() { return pf_mode("2"); }
 bool pf_sprof() { return pf_mode("3"); }
 bool pf_eprof() { return pf_prof() || pf_dprof(); }  // the modes that collect events and barriers
-// In the event modes on profiling queues, card 0's GDN / QSA launches go into the call's stage traces
-// (PfRun::gdn_trace / qsa_trace), printed per chunk by pf_finish
+// In the event modes on profiling queues, one card's GDN / QSA launches go into the call's stage traces
+// (PfRun::gdn_trace / qsa_trace), printed per chunk by pf_finish: card 0, or XEN_PF_PROFILE_CARD's
+int pf_trace_card() {
+  static const int c = [] {
+    const char *e = std::getenv("XEN_PF_PROFILE_CARD");
+    return e && *e ? std::atoi(e) : 0;
+  }();
+  return c;
+}
 template <class Trace>
 Trace *stage_trace(const Fabric &fab, int c, Trace &trace) {
-  return pf_eprof() && fab.profiling() && c == 0 ? &trace : nullptr;
+  return pf_eprof() && fab.profiling() && c == pf_trace_card() ? &trace : nullptr;
 }
 constexpr int kPfStampWords = 32768;  // per card per call (mode 3)
 constexpr int kPfSpanShared = 3;      // PfRun::SplitSpan::kind of a shared rows' wait (0 - 2: the GDN / QSA / MoE sums)
@@ -1604,9 +1611,10 @@ void Model::pf_finish() {
   if (prof)
     std::printf("prefill chunk %d rows at %lld: hc %.1f, ple %.1f, qsa %.1f, gdn %.1f, moe %.1f, head %.1f, drafter %.1f ms\n", m, static_cast<long long>(pos0), R.ph[0], R.ph[1],
                 R.ph[2], R.ph[5], R.ph[3], R.ph[4], R.ph[6]);
-  if (!R.qsa_trace.ev[0].empty() || !R.gdn_trace.ev[0].empty()) {  // card 0's GDN / QSA kernel ms by stage
-    fab_.compute(0).wait();
-    std::string line = "prefill chunk " + std::to_string(m) + " rows at " + std::to_string(pos0) + ", card 0 kernel ms by stage: QSA";
+  if (!R.qsa_trace.ev[0].empty() || !R.gdn_trace.ev[0].empty()) {  // the traced card's GDN / QSA kernel ms by stage
+    const int tc = pf_trace_card();
+    fab_.compute(tc).wait();
+    std::string line = "prefill chunk " + std::to_string(m) + " rows at " + std::to_string(pos0) + ", card " + std::to_string(tc) + " kernel ms by stage: QSA";
     char b[64];
     for (int st = 0; st < static_cast<int>(k::QsaStage::kCount); ++st) {
       std::snprintf(b, sizeof b, " %s %.2f,", k::qsa_stage_name(static_cast<k::QsaStage>(st)), R.qsa_trace.ms(st));
