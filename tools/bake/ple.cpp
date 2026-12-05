@@ -174,6 +174,7 @@ int cmd_ple_rank(const Args &a) {
   o.write(reinterpret_cast<const char *>(&rows), 8);
   o.write(reinterpret_cast<const char *>(&n), 8);
   for (const auto &t : top) o.write(reinterpret_cast<const char *>(&t.second), 4);
+  o.close();  // flushed before the sidecar step reads the list back
   if (!o) throw std::runtime_error("write failed: " + out);
   std::printf("ple-rank: %llu lookups, %llu distinct rows; kept %llu rows (count >= %d), %.1f%% of the lookups -> %s\n",
               static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(distinct), static_cast<unsigned long long>(n), std::max(thr, 1),
