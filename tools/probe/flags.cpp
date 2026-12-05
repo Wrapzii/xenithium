@@ -21,6 +21,7 @@ bool g_draft_conf = false;  // --draft-conf FILE (audit C2): per-step draft conf
 std::string g_draft_conf_path;
 int g_dflash_tree = 0;  // --dflash-tree N: DFlashOptions:tree
 double g_dflash_tree_cut = 0;  // --dflash-tree-cut X: DFlashOptions:tree_cut
+int g_dflash_tap = 0;  // --dflash-tap 0|1: ModelOptions::dflash_feat_tap (qwen38: 1 = the attention input of layer t + 1)
 int g_dflash_tree_seqs = 1;  // --dflash-tree-seqs N: DFlashOptions:tree_seqs
 double g_dflash_tree_temp = 0;  // --dflash-tree-temp T: DFlashOptions:tree_temp
 int g_dflash_wide = 0;  // --dflash-wide N: ModelOptions:dflash_wide

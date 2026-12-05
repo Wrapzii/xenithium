@@ -1974,6 +1974,7 @@ int main(int argc, char **argv) {
     else if (a == "--prompt-len") o.prompt_len = v;
     else if (a == "--prompts") o.prompts = v;
     else if (a == "--dflash-shift") o.dflash_shift = v;
+    else if (a == "--dflash-tap") g_dflash_tap = static_cast<int>(v);
     else if (a == "--depth") o.depth = v;
     else if (a == "--mtp-kv-bytes") o.mtp_kv_bytes = v, o.mtp_kv_bytes_set = true;
     else if (a == "--spec") o.spec = v;

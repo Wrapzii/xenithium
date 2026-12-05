@@ -338,6 +338,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
+      {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
       {"--step-rows", "0|8|16|32|64", i32(o.step_rows)},
       {"--seg-rows", "8|16", i32(o.seg_rows)},
       {"--draft-depths", "D1,D2,..", str(o.draft_depths)},
@@ -420,6 +421,7 @@ int validate(const serve::Options &o) {
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
   if (!one_of(o.drafter_tree_noise, {"auto", "on", "off"})) return bad("--drafter-tree-noise takes auto, on or off");
+  if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
   if (o.rows32_from != 0 && (o.rows32_from < 2 || o.rows32_from > 6)) return bad("--rows32-from takes 0 (the default, 6) or 2..6");
   {  // Step rows
     std::vector<int> dd;

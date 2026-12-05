@@ -129,6 +129,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
+    mo.dflash_feat_tap = o.drafter_feat_tap;  // 1: the drafter's features are the layers' attention inputs (the HC mix)
   }
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)

@@ -261,6 +261,11 @@ struct ModelOptions {
   // right after layer id + 1's attention mixer combined it), 1 = one layer earlier (after layer id's attention mixer).
   // The checkpoint's features are completed, zero-based layer outputs: 0.
   int dflash_feat_shift = 0;
+  // What a feature is at that point: 0 = the mean of the multi-stream residual's 4 streams (SGLang's public capture
+  // code); 1 = the capture layer's attention input, the hyper-connection mixer's learned mix of the streams going into
+  // layer id + 1 (an independent port measured 2.30 -> 2.76 tokens per step with it, position 1 / 2 / 3 accepted 66 / 48
+  // / 40 % -> 77 / 63 / 58 %). The drafter only: the target's verify decides every token either way.
+  int dflash_feat_tap = 0;
   // Both drafters: with dflash_dir AND mtp_dir set, the DFlash drafter drafts steps of fewer than mtp_from sequences
   // and the MTP layer steps of mtp_from or more; each step also feeds the other drafter (DFlash drafting: MTP's pass 1
   // writes its KV over the verified rows; MTP drafting: the verified rows go into DFlash's context, deferred), so
@@ -1173,6 +1178,7 @@ class Model {
   std::vector<std::vector<int>> draft_par_;  // per slot, its last drafts' tree (draft_parents)
   void note_tree(int slot, size_t drafts, int seg);  // from the DFlash pass's tree of segment seg (a chain: empty)
   std::vector<int> df_feat_at_;
+  bool df_feat_xa_ = false;  // features = the capture layer's attention input (xa), not the streams' mean
   float *df_part_[kMaxCards] = {}, *df_ykv_[kMaxCards] = {};
   double draft_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;

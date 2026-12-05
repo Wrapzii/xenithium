@@ -112,6 +112,9 @@ struct Options {
   // auto | on | off: a sampled request's DSpine tree scores carry its draws (DFlashOptions::tree_noise: by_temperature,
   // always, off)
   std::string drafter_tree_noise = "auto";
+  // qwen38 DFlash 2: 0 = a drafter feature is the mean of the hyper-connection streams, 1 = the capture layer's attention
+  // input (the HC mixer's learned mix of the streams; ModelOptions::dflash_feat_tap)
+  int drafter_feat_tap = 0;
   // qwen35 step rows:
   // step_rows: a step's rows in all, 8, 16 or 32 (llama / flint run 8 at any setting; 8 needs slots <= 8);
   // seg_rows: one sequence's verify, 8 or 16 (16 = the default: a drafter trained on a 16-token block, DSpine b16;

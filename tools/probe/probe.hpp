@@ -26,6 +26,7 @@ extern bool g_draft_conf;  // --draft-conf FILE (audit C2): per-step draft confi
 extern std::string g_draft_conf_path;
 extern int g_dflash_tree;  // --dflash-tree N
 extern double g_dflash_tree_cut;  // --dflash-tree-cut X
+extern int g_dflash_tap;  // --dflash-tap 0|1
 extern int g_dflash_tree_seqs;  // --dflash-tree-seqs N
 extern double g_dflash_tree_temp;  // --dflash-tree-temp T
 extern int g_dflash_wide;  // --dflash-wide N
