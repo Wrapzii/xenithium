@@ -28,6 +28,9 @@
 // load's element-major order is the B operand's [dword row][token]) instead of the tokens' half rows in registers and
 // a strided copy per dword row. The same bits; the disassembly of the default shows that copy as ~1,000 movs per step
 // and 160 scratch fills (the half rows' 32 GRF spill at 128 GRF).
+// XEN_QSA_PF_QPRE=1: q's codes and scales are made once per (row, kv head) by a small kernel (QsaPf2QPreK, the
+// prologue's arithmetic unchanged) into a per-device buffer, and each work-group copies that image into SLM instead of
+// quantising its row's 8 heads again: a row's ~5 tile groups (work-groups) did it ~5 times. The same bits.
 // Partials as attn<KV, 8, kQsaPfTiles>'s (o unnormalised, max, sum per q head): merge_kv folds them unchanged.
 #include "attention/qsa_pf.hpp"
 
@@ -35,7 +38,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
+#include <vector>
 
 #include <sycl/ext/intel/esimd.hpp>
 
@@ -76,9 +81,52 @@ constexpr int kScOff = kTsOff + 2 * kStep * 4;              // scores [8][64]
 constexpr int kPOff = kScOff + kG * kStep * 4;              // P [8][64]
 constexpr int kAlOff = kPOff + kG * kStep * 4;              // o's rescale [8]
 constexpr int kSlm = kAlOff + 16 * 4;                       // 10,880
+constexpr int kQImg = kTsOff;                               // q's image (XEN_QSA_PF_QPRE): SLM [0, kTsOff) per (row, kv head)
+constexpr int kQImgPart = 3 * kQcPart / kDQ;                // 1,536 code bytes an item copies
+static_assert(kQcOff == 0 && kQImg % 16 == 0 && kQImgPart % 512 == 0, "the image in 512-byte blocks, 16-byte aligned rows");
 
 template <bool IPV, bool KG>
 class QsaAttnPf2K;
+class QsaPf2QPreK;
+
+// q of head h of (row r, kv head kvh) as the 24-bit code's three int8 parts into SLM-image order (codes [part][dim group]
+// [head][32], scale s / 65536 / 16 at kQsOff + 4 h), at `put` (the work-group's SLM, or a row's image in global memory)
+template <class Put, class PutScale>
+inline void q_code_head(const qsa_bf16 *qrows, int aq, int r, int kvh, int h, Put put, PutScale put_scale) SYCL_ESIMD_FUNCTION {
+  const esimd::simd<float, kD> qf = esimd::block_load<qsa_bf16, kD>(qrows + (static_cast<size_t>(r) * aq + kvh * kG + h) * kD);
+  const float am = esimd::hmax<float>(esimd::abs<float>(qf));
+  const float s0 = am > 1e-30f ? am / 127.f : 1.f;  // (tinier heads: every code 0)
+  const float s = sycl::bit_cast<float>((sycl::bit_cast<uint32_t>(s0) + 0x007FFFFFu) & 0x7F800000u);
+  const esimd::simd<int32_t, kD> Q = esimd::rnde<float>(qf * (65536.f / s));
+  // balanced base-256 digits, each in [-128, 127] (|Q| <= 127 2^16: hi in [-127, 127])
+  const esimd::simd<int32_t, kD> lo = ((Q + 128) & 255) - 128;
+  const esimd::simd<int32_t, kD> q1 = (Q - lo) >> 8;
+  const esimd::simd<int32_t, kD> mid = ((q1 + 128) & 255) - 128;
+  const esimd::simd<int32_t, kD> hi = (q1 - mid) >> 8;
+  esimd::simd<int8_t, kD> part8[3];
+  part8[0] = hi;
+  part8[1] = mid;
+  part8[2] = lo;
+#pragma unroll
+  for (int pt = 0; pt < 3; ++pt)
+#pragma unroll
+    for (int g = 0; g < kNGrp; ++g) {
+      esimd::simd<int8_t, kGrp> cg = part8[pt].template select<kGrp, 1>(g * kGrp);
+      put(kQcOff + pt * kQcPart + (g * kG + h) * kGrp, cg.template bit_cast_view<uint32_t>().read());
+    }
+  put_scale(kQsOff + h * 4, s * (1.f / 1048576.f));  // s / 65536 / 16
+}
+
+// XEN_QSA_PF_QPRE's image buffer, per (context, device), grown on demand; `last` = the last attention that read it
+struct QImgBuf {
+  sycl::context ctx;
+  sycl::device dev;
+  uint8_t *p = nullptr;
+  size_t n = 0;
+  sycl::event last;
+};
+std::mutex g_qimg_mu;
+std::vector<QImgBuf> g_qimg;
 
 // the bf16 scale of group g (two per dword: the even group in the low half) of each lane's dword, as fp32
 inline esimd::simd<float, 16> scale_of(esimd::simd<uint32_t, 16> dw, int g) SYCL_ESIMD_FUNCTION {
@@ -120,7 +168,8 @@ inline void nib_transpose8(esimd::simd<uint32_t, 256> &t) SYCL_ESIMD_FUNCTION {
 
 template <bool IPV, bool KG>
 sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &c, const int32_t *rec, int rstride, int seg_rows,
-                     const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, int pref) {
+                     const qsa_bf16 *qrows, const int32_t *sel, const int32_t *sel_n, float *part, int pref, const uint8_t *qimg,
+                     const std::vector<sycl::event> &deps) {
   if (rows < 1 || hkv < 1 || aq != hkv * kG || !c.k || !c.v || !c.ks || !c.vs || !c.pages || !qrows || !part)
     throw std::invalid_argument("qsa_attn_pf2: rows, 8 q heads per kv head, the cache with its scales and the scratch");
   const uint32_t *kp = reinterpret_cast<const uint32_t *>(c.k);
@@ -130,7 +179,7 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
   const int32_t *pages0 = c.pages;
   const int slot_pages = c.slot_pages;
   return q.parallel_for<QsaAttnPf2K<IPV, KG>>(
-      sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kTG) * kDQ}, {1, 1, kDQ}),
+      sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kTG) * kDQ}, {1, 1, kDQ}), deps,
       [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
         const int r = static_cast<int>(it.get_group(0)), kvh = static_cast<int>(it.get_group(1)), tg = static_cast<int>(it.get_group(2));
@@ -179,32 +228,21 @@ sycl::event attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCache &
           }
         };
 
-        // ---- prologue: q codes of heads 2 dq, 2 dq + 1 into SLM; the first step's slots ----
+        // ---- prologue: q codes of heads 2 dq, 2 dq + 1 into SLM (or this item's quarter of the row's image); the first
+        // step's slots ----
+        if (qimg) {  // (uniform over the launch)
+          const uint32_t *src = reinterpret_cast<const uint32_t *>(qimg + (static_cast<size_t>(r) * hkv + kvh) * kQImg);
 #pragma unroll
-        for (int hh = 0; hh < 2; ++hh) {
-          const int h = 2 * dq + hh;
-          const esimd::simd<float, kD> qf = esimd::block_load<bf16, kD>(qrows + (static_cast<size_t>(r) * aq + kvh * kG + h) * kD);
-          const float am = esimd::hmax<float>(esimd::abs<float>(qf));
-          const float s0 = am > 1e-30f ? am / 127.f : 1.f;  // (tinier heads: every code 0)
-          const float s = sycl::bit_cast<float>((sycl::bit_cast<uint32_t>(s0) + 0x007FFFFFu) & 0x7F800000u);
-          const esimd::simd<int32_t, kD> Q = esimd::rnde<float>(qf * (65536.f / s));
-          // balanced base-256 digits, each in [-128, 127] (|Q| <= 127 2^16: hi in [-127, 127])
-          const esimd::simd<int32_t, kD> lo = ((Q + 128) & 255) - 128;
-          const esimd::simd<int32_t, kD> q1 = (Q - lo) >> 8;
-          const esimd::simd<int32_t, kD> mid = ((q1 + 128) & 255) - 128;
-          const esimd::simd<int32_t, kD> hi = (q1 - mid) >> 8;
-          esimd::simd<int8_t, kD> part8[3];
-          part8[0] = hi;
-          part8[1] = mid;
-          part8[2] = lo;
+          for (int k = 0; k < kQImgPart / 512; ++k)
+            esimd::slm_block_store<uint32_t, 128>(dq * kQImgPart + k * 512, esimd::block_load<uint32_t, 128>(src + (dq * kQImgPart + k * 512) / 4));
+          if (dq == 0) esimd::slm_block_store<uint32_t, 16>(kQsOff, esimd::block_load<uint32_t, 16>(src + kQsOff / 4));
+        } else {
 #pragma unroll
-          for (int pt = 0; pt < 3; ++pt)
-#pragma unroll
-            for (int g = 0; g < kNGrp; ++g) {
-              esimd::simd<int8_t, kGrp> cg = part8[pt].template select<kGrp, 1>(g * kGrp);
-              esimd::slm_block_store<uint32_t, kGrp / 4>(kQcOff + pt * kQcPart + (g * kG + h) * kGrp, cg.template bit_cast_view<uint32_t>().read());
-            }
-          esimd::slm_scalar_store<float>(kQsOff + h * 4, s * (1.f / 1048576.f));  // s / 65536 / 16
+          for (int hh = 0; hh < 2; ++hh)
+            q_code_head(
+                qrows, aq, r, kvh, 2 * dq + hh,
+                [&](int off, esimd::simd<uint32_t, kGrp / 4> v) SYCL_ESIMD_FUNCTION { esimd::slm_block_store<uint32_t, kGrp / 4>(off, v); },
+                [&](int off, float v) SYCL_ESIMD_FUNCTION { esimd::slm_scalar_store<float>(off, v); });
         }
         esimd::simd<int32_t, 16> slot = slots_at(t_lo);
         esimd::simd<float, 16> kst = esimd::gather<float, 16>(ksp, esimd::simd<uint32_t, 16>(slot) * 4u);
@@ -452,10 +490,55 @@ sycl::event qsa_attn_pf2(sycl::queue &q, int rows, int hkv, int aq, const QsaCac
   const bool kg = kge && *kge && std::strcmp(kge, "0");
   const int pref = pfe && *pfe ? std::atoi(pfe) : 1;
   if (pref < 0 || pref > 2) throw std::invalid_argument("XEN_QSA_PF_PREF: 0 (none), 1 (K and V to L1) or 2 (K to L1, V to L2)");
-  if (ipv) return kg ? attn_pf2<true, true>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref)
-                     : attn_pf2<true, false>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref);
-  return kg ? attn_pf2<false, true>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref)
-            : attn_pf2<false, false>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref);
+  // XEN_QSA_PF_QPRE: q's image once per (row, kv head) first (the buffer is reused: the image kernel waits for the last
+  // attention that read it; the attention waits for the image)
+  const char *qpe = std::getenv("XEN_QSA_PF_QPRE");
+  const bool qpre = qpe && *qpe && std::strcmp(qpe, "0");
+  const uint8_t *qimg = nullptr;
+  std::vector<sycl::event> deps;
+  std::unique_lock<std::mutex> lk(g_qimg_mu, std::defer_lock);
+  QImgBuf *buf = nullptr;
+  if (qpre) {
+    if (rows < 1 || hkv < 1 || aq != hkv * kG || !qrows) throw std::invalid_argument("qsa_attn_pf2: rows, 8 q heads per kv head, q");
+    lk.lock();
+    const sycl::context ctx = q.get_context();
+    const sycl::device dv = q.get_device();
+    for (QImgBuf &b : g_qimg)
+      if (b.ctx == ctx && b.dev == dv) buf = &b;
+    if (!buf) {
+      g_qimg.push_back(QImgBuf{ctx, dv, nullptr, 0, sycl::event{}});
+      buf = &g_qimg.back();
+    }
+    const size_t need = static_cast<size_t>(rows) * hkv * kQImg;
+    if (buf->n < need) {
+      buf->last.wait();
+      if (buf->p) sycl::free(buf->p, buf->ctx);
+      buf->p = static_cast<uint8_t *>(sycl::malloc_device(need, q));
+      if (!buf->p) throw std::runtime_error("qsa_attn_pf2: the q image buffer");
+      buf->n = need;
+      buf->last = sycl::event{};
+    }
+    uint8_t *img = buf->p;
+    const sycl::event e = q.parallel_for<QsaPf2QPreK>(
+        sycl::nd_range<3>({static_cast<size_t>(rows), static_cast<size_t>(hkv), static_cast<size_t>(kG)}, {1, 1, static_cast<size_t>(kG)}), buf->last,
+        [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+          const int r = static_cast<int>(it.get_group(0)), kvh = static_cast<int>(it.get_group(1)), h = static_cast<int>(it.get_local_id(2));
+          uint8_t *dst = img + (static_cast<size_t>(r) * hkv + kvh) * kQImg;
+          q_code_head(
+              qrows, aq, r, kvh, h,
+              [&](int off, esimd::simd<uint32_t, kGrp / 4> v) SYCL_ESIMD_FUNCTION { esimd::block_store<uint32_t, kGrp / 4>(reinterpret_cast<uint32_t *>(dst + off), v); },
+              [&](int off, float v) SYCL_ESIMD_FUNCTION { *reinterpret_cast<float *>(dst + off) = v; });
+        });
+    deps.push_back(e);
+    qimg = img;
+  }
+  sycl::event ev;
+  if (ipv) ev = kg ? attn_pf2<true, true>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref, qimg, deps)
+                   : attn_pf2<true, false>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref, qimg, deps);
+  else ev = kg ? attn_pf2<false, true>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref, qimg, deps)
+               : attn_pf2<false, false>(q, rows, hkv, aq, c, rec, rstride, seg_rows, qrows, sel, sel_n, part, pref, qimg, deps);
+  if (buf) buf->last = ev;
+  return ev;
 }
 
 }  // namespace xenithium::kernels
