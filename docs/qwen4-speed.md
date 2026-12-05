@@ -13,9 +13,9 @@ is in three steps:
 2. Check that QFN's flags carry over.
 3. Optimize only where Qwen4 differs, or where the measurements miss a target.
 
-## Geometry: Qwen4 against the QFN Coder, per card at TP2
+## Geometry: Qwen4 against QFN, per card at TP2
 
-| | QFN Coder (qwen38-coder-w4a16) | Qwen4-35B-A3B |
+| | QFN (int4) | Qwen4-35B-A3B |
 |---|---|---|
 | hidden / HC low rank | 2560 / 320 | 2048 / 256 |
 | layers (QSA + GDN) | 48 (12 + 36) | 40 (10 + 30) |
@@ -24,7 +24,7 @@ is in three steps:
 | experts, top-k, inter per card | 256, top-10, 320 | 256, top-8, 256 |
 | all experts in VRAM at TP2 | no (an 89 GB checkpoint: cold experts over PCIe) | yes (7.73 GiB per card) |
 
-QFN's 110-210 tok/s single on ai01 comes with cold experts. Upstream measured Flash-Next on four B70s with every expert
+QFN's 110-210 tok/s single on our 2x B60 test box comes with cold experts. Upstream measured Flash-Next on four B70s with every expert
 hot: 344-352 tok/s single and 8.5-10.3K tok/s prefill. Qwen4 fits hot on two B60s.
 
 ## Capacity: 2M tokens of KV
@@ -77,7 +77,7 @@ The embedding is pinned host memory.
 - **Bound-bucket graphs:** 0.0625 + 0.64 GiB per Mi tokens of context, so 0.22 GiB at 256K.
 - **Vision tower:** 0.70 GiB. This was measured on the 27B, and the tower is the same 27 x 1152 geometry.
 - **Reserve:** 3 GiB in QFN's launcher.
-  - The 27B measured its real margin (xq.24): warm-up 0.33 + load extras 0.1 + runtime growth 0.80 = 1.23 GiB.
+  - The 27B measured its real margin: warm-up 0.33 + load extras 0.1 + runtime growth 0.80 = 1.23 GiB.
   - So 2 GiB keeps about 0.8 GiB over the measured peak.
 - **Prefix cache: host RAM, not VRAM** (pinned snapshots on first use). The cards hold only one snapshot's staging
   buffer and the fork page pairs. A smaller `--prefix-cache-gib` frees no VRAM.
@@ -177,7 +177,7 @@ full lm_head per draft step (3 x 255 MB = 1.9 ms per step), so `--draft-vocab` m
   - HC int4 or HC split over the cards: −172 MB, −0.43 ms. The split adds 81 small exchanges, which the code
     comments measured as a loss.
 - **Lossless:** step graphs (already on), fewer launches and fused reduces, a cheaper 16-row GDN core (the 27B's
-  open item), the fa-body decode attention for long chains (xq.21).
+  open item), the fa-body decode attention for long chains.
 
 ### Prefill: 8,000 tok/s = a 4,096-row chunk in 512 ms (6,500: 630 ms)
 
@@ -194,7 +194,7 @@ pieces: the n-gram gather, attention + indexer, the GDN chunk path, launches / s
 **Risk 1: the n-gram table gather.**
 
 - A token reads 16 random rows from the SSD table: 65,536 preads per 4,096-row chunk.
-- Measured on ai01 (O_DIRECT 4 KiB random reads, `qwen4-speed-tools/randread`):
+- Measured on our 2x B60 test box (O_DIRECT 4 KiB random reads):
 
   | disk | 8 threads | 32 threads (`ple_threads` default) | 64 threads |
   |---|---:|---:|---:|
@@ -249,13 +249,13 @@ From the code (the measurements will confirm):
 - **Kernel identity per op:** one eager step (`--graphs 0`) under the UR tracing layer
   (`UR_ENABLE_LAYERS=UR_LAYER_TRACING`). It maps `urKernelCreate` names to launches. The kernel names carry their
   template arguments (`HcNormReg<true,256>`, `MoeGateUpK<...>`, the QSA `attn<KV,G,...>`), so a generic or fallback
-  instance shows by name. The same step is run on the QFN Coder checkpoint for the side-by-side.
+  instance shows by name. The same step is run on the QFN checkpoint for the side-by-side.
 - **Prefill:** `XEN_PF_PROFILE=1` gives the phases per chunk. `XEN_PF_LOG` and the row reader's slow-gather log give
   the PLE gather.
 
 ## Measurement plan (once the `feat/qwen4-int4` server gate passes)
 
-All GPU work runs through `gpu-window.sh`, with windows of 30 min or less, and on `:8110`.
+All GPU work runs while the cards serve nothing else.
 
 1. **Baseline**, QFN's flags + `--mtp self`, at int8-v4h and k4v4:
    - KV pool size and VRAM free after warm-up;
@@ -266,13 +266,13 @@ All GPU work runs through `gpu-window.sh`, with windows of 30 min or less, and o
 3. **Gates:** the k4v4 KV gate, then the pool at 2,097,152.
 4. **Optimisation, in order of expected gain**, each change A/B'd on its own with the gates green:
    - the PLE gather ahead;
-   - `--draft-vocab` / MTP depth / DFlash 2 (if the download is approved);
+   - `--draft-vocab` / MTP depth / DFlash 2;
    - lossless step fixes from the profile;
    - then the gated lossy levers.
 
 ## The DFlash 2 drafter for Qwen4
 
-`RadixArk/Qwen4-35B-A3B-Dflash2` (revision `cb9d9b2`, 790 MB, on `/mnt/wdblue/models/qwen4-35b-a3b-dflash2`):
+`RadixArk/Qwen4-35B-A3B-Dflash2` (revision `cb9d9b2`, 790 MB):
 
 - **Shape:** 5 GQA layers, hidden 2048, 16 / 2 heads, block 8, a 2,048-token window. Its features come from target
   layers 19 / 23 / 27 / 31 / 35.
@@ -300,17 +300,17 @@ target.
   - The test's 3 Flash-Next golden-hash checks fail on a Qwen4 table, as expected. Its QFN int8-row run overflows the
     test's head_dim-sized buffer; that bug is in the existing test, not in this change.
 - **57d5ebd: DFlash 2** with a causal block and a null `num_target_layers`.
-- **Tools** in `~/agent-work/qwen4-speed-tools`:
+- **Tools** (local scripts, not in this repository):
   - `randread` (disk IOPS);
   - `q4bench.py` (prefill TTFT, decode per request by category / context / concurrency);
   - `urtrace_agg.py` (kernel names per launch from a `SYCL_UR_TRACE=2` log);
-  - `launch-q4.sh` (the plan's flags; `KV`, `DRAFTER=mtp|dflash|none` and the other overrides).
+  - a launch script (the plan's flags; `KV`, `DRAFTER=mtp|dflash|none` and the other overrides).
 
 ## Results
 
 ### 2026-12-04 baseline (int4 RTN checkpoint, this branch at 889a7cb; prefill rows path under repair elsewhere)
 
-**Context: the prefill bug.** The int4 chain (`~/agent-work/qwen4-int4/chain-20261204-054801`) found that the prefill
+**Context: the prefill bug.** The int4 test chain found that the prefill
 rows path scores prompts badly: ppl 14,466 against decode rows 6.4.
 
 - The state after a prefill continues correctly: the handoff gate passes.
@@ -319,7 +319,7 @@ rows path scores prompts badly: ppl 14,466 against decode rows 6.4.
 
 So the decode numbers below use prompts under ~60 tokens, and prefill speed waits for the fix.
 
-**Capacity** (window `gw-w1`, `launch-q4.sh`, k4v4, 8 slots x 262,144, `--reserve 2`, vision on). **2M target met at
+**Capacity** (the plan's flags, k4v4, 8 slots x 262,144, `--reserve 2`, vision on). **2M target met at
 load:**
 
 - KV pool 2,097,152 tokens: 7.56 GiB per card with the MTP layer, 6.88 without it.
@@ -366,7 +366,7 @@ parentheses):
 **Kernel audit against QFN.** Eager trace (`SYCL_UR_TRACE=2`), one 64-token greedy request; `kagg.py` counts launches
 by kernel name.
 
-- Totals: Qwen4 1,313 launches per token over both cards, QFN Coder 1,652. That is 16.4 per layer per card against
+- Totals: Qwen4 1,313 launches per token over both cards, QFN 1,652. That is 16.4 per layer per card against
   17.2.
 - Every decode op takes the same fast kernel as QFN:
 
@@ -416,7 +416,7 @@ by kernel name.
   - The Flash-Next drafter on this engine beats its card (≈3.8 tokens per step with trees against a card AL of 2.94 on
     HumanEval). So the HC feature taps are validated on a sister model.
 
-**Drafter A/Bs on the race-fixed build** (`gw-w6`; DFlash 2 at chain depth 7 on 5 prompts; MTP on code / prose):
+**Drafter A/Bs on the race-fixed build** (DFlash 2 at chain depth 7 on 5 prompts; MTP on code / prose):
 
 | setting | tokens per step | spec tok/s | notes |
 |---|---:|---:|---|
@@ -432,7 +432,7 @@ by kernel name.
   `Model::prefill`, while the DFlash probe prefills the same slot twice (plain, then spec).
 - That points at the prompt call (slot state between prefills), which the build agent is tracking.
 
-**16 slots** (`gw-w7`; k4v4, pool 2,097,152, 262K context each, vision on, the server's 16-row steps). Prefill is one
+**16 slots** (k4v4, pool 2,097,152, 262K context each, vision on, the server's 16-row steps). Prefill is one
 cold prompt at a time; decode uses short chat prompts.
 
 - Capacity holds: pool 6.88 GiB per card (7.56 with MTP).
@@ -450,14 +450,14 @@ cold prompt at a time; decode uses short chat prompts.
   3.0 tokens per step at 16 streams with 64-row steps. TP2 takes them with `--step-rows 64`, which costs 0.42 GiB of
   scratch per card and so fits beside DFlash 2, not beside MTP.
 
-**The prompt call is not repeatable on short prompts** (`gw-w8`, race-fixed build):
+**The prompt call is not repeatable on short prompts** (race-fixed build):
 
 - `probe model --rows pf` on the 5 chat prompts, twice in a row: ppl 962.27, then 984.98. `--rows 1` gives 1013.17.
 - Every DFlash 2 lossless failure diverges at token 0, the prefill's own token, with graphs on and off.
-- So acceptance is counted only on passing runs (`gw-w9`, thinking on, cut 0): 5 of 5 pass, 2.415 tokens per step,
+- So acceptance is counted only on passing runs (thinking on, cut 0): 5 of 5 pass, 2.415 tokens per step,
   spec 176 vs plain 132.5 tok/s. Per draft position: 58.6 / 34.3 / 20.9 / 13.0 / 8.1 / 4.4 / 2.9 %.
 
-**Prefill, per 4,096-row chunk** (`gw-w10`, `XEN_PF_PROFILE`, 8 slots, no drafter, chunk 4096, depth ≥ 8K; ms):
+**Prefill, per 4,096-row chunk** (`XEN_PF_PROFILE`, 8 slots, no drafter, chunk 4096, depth ≥ 8K; ms):
 
 | stage | ms | inside |
 |---|---:|---|
@@ -484,7 +484,7 @@ The total is ~800 ms per chunk. 8,000 tok/s needs ≤ 512.
 **64-row steps need four cards** ("steps above 32 rows need four cards"): TP2 takes 32 at most.
 
 **Per-op step times against QFN** (in-graph stamps, `probe seqs`, `XEN_PROBE_SEQS_CTX=4096`, TP2, graphs on, the same
-build; ms per step, max over the cards; Qwen4 / QFN Coder):
+build; ms per step, max over the cards; Qwen4 / QFN):
 
 | shape | wall | HC mix | PLE | QSA | GDN | MoE | experts | route | combine | lm_head |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -517,7 +517,7 @@ build; ms per step, max over the cards; Qwen4 / QFN Coder):
 The build agent's cb04461 replaces the drain after each QSA block with one host wait before the head (`pf_finish`).
 So every prefill number in this section runs without the drain.
 
-**DFlash 2 lossless re-gate** (window `gw-w12`, `probe dflash`, 5 prompts x 384 tokens, depth 7, greedy):
+**DFlash 2 lossless re-gate** (`probe dflash`, 5 prompts x 384 tokens, depth 7, greedy):
 
 | prompts | gate | tokens per step | first / 2nd / 3rd position accepted | spec vs plain |
 |---|---|---|---|---|
@@ -537,14 +537,14 @@ So every prefill number in this section runs without the drain.
 - rows pf: ppl 1.3040, greedy hits 11,577.
 - Decode after prefill passes the gate.
 
-**Prefill** (window `gw-w11`, 8 slots, k4v4, no drafter, tok/s by TTFT):
+**Prefill** (8 slots, k4v4, no drafter, tok/s by TTFT):
 
 | build / flags | 27.7K | 132.7K |
 |---|---|---|
 | W4A8 blocks at 256 (default) | 4,532 | 5,200 |
 | `--prefill-moe w4a16` | 4,181 | 5,205 |
 | `--prefill-graphs 1` | 4,144 | 5,335 |
-| segment kernels, NODRAIN (window 10, for reference) | 4,855 | 5,042 |
+| segment kernels, NODRAIN (for reference) | 4,855 | 5,042 |
 
 - The 27.7K column swings with the cold first chunk's PLE read: 56.5K distinct rows in 0.75-1.0 s.
 - Read-ahead covers every later chunk (`XEN_PF_LOG`: 40 of 40 taken, 0 ms waited). So a smaller first chunk only
@@ -553,7 +553,7 @@ So every prefill number in this section runs without the drain.
   ~6.5K tok/s the PLE reads become the limit unless the table gets a faster home.
 - The blocks give only +3% at 128K. Graphs are within noise.
 
-**16 users at 32-row steps** (window `gw-w13`, 16 slots, `--step-rows 32 --unequal-segments 1`, the 2,097,152-token
+**16 users at 32-row steps** (16 slots, `--step-rows 32 --unequal-segments 1`, the 2,097,152-token
 pool; tok/s per request, aggregate including TTFT):
 
 | drafter | 1 user | 4 users mean / aggregate | 16 users mean / min / aggregate | tokens per step at 16 |
@@ -562,23 +562,23 @@ pool; tok/s per request, aggregate including TTFT):
 | MTP | - | 112 / 329 | 53.8 / 44.8 / 690 | 1.90 |
 | raw | - | - | 41.6 / 39.4 / 580 | - |
 
-- At 16-row steps (window 7) the same runs were: DFlash 548 aggregate at 1.03 tokens per step, MTP 632, raw 660.
+- At 16-row steps the same runs were: DFlash 548 aggregate at 1.03 tokens per step, MTP 632, raw 660.
 - The drafters only help at 16 users once the steps are 32 rows.
 - VRAM free after the bound-bucket graphs: MTP 0.05 GiB (too tight to ship), DFlash 0.72, raw 4.0.
 - The gain over raw at 16 users is x1.04-1.19: the 16-row verify step costs ~24 ms against 6.9 ms at 1 row.
 
-## Windows 15-19: FP8 control, int8-v4h, bench quick (2026-12-04)
+## FP8 control, int8-v4h, bench quick (2026-12-04)
 
-The user dropped k4v4 (quality against the FP8 reference). From here every serving number is int8-v4h (K int8 + a
+k4v4 was dropped (quality against the FP8 reference). From here every serving number is int8-v4h (K int8 + a
 scale per token, V int4 rotated per 32 dims). The earlier probe numbers (ppl / KL, `probe dflash`, `probe mtp`,
-`probe seqs`) ran int8 KV (K and V int8): the probe's default; the server numbers (launch-q4.sh) ran k4v4.
+`probe seqs`) ran int8 KV (K and V int8): the probe's default; the server numbers ran k4v4.
 
 **DFlash 2 acceptance is not a quantization artifact** (`probe dflash`, greedy, thinking on, 384 tokens a prompt):
 
 | target | 17-prompt mix | GSM8K-style | HumanEval-style |
 |---|---|---|---|
-| int4 RTN (window 15) | 2.889 | 3.27 | 3.49 |
-| FP8 control (window 18) | 2.999 | 3.30 | 3.39 |
+| int4 RTN | 2.889 | 3.27 | 3.49 |
+| FP8 control | 2.999 | 3.30 | 3.39 |
 
 - int4 at 1,536 tokens on the GSM8K-style set: 2.631 (the card's 5.80 is not a length effect either).
 - The FP8 control's lossless check failed on 2 of 17 prompts at token 0 (the FP8-expert prefill path; handed on).
@@ -587,8 +587,8 @@ scale per token, V int4 rotated per 32 dims). The earlier probe numbers (ppl / K
 
 | setup | pool | experts hot | VRAM free before / after the bound-bucket graphs |
 |---|---|---|---|
-| 8 slots, MTP (window 19) | 1,572,864 | 10,240 of 10,240 | 3.25 / 1.40 GiB |
-| 8 slots, DFlash 2 (window 19) | 1,966,080 | 10,240 of 10,240 | 1.82 / 0.94 GiB |
+| 8 slots, MTP | 1,572,864 | 10,240 of 10,240 | 3.25 / 1.40 GiB |
+| 8 slots, DFlash 2 | 1,966,080 | 10,240 of 10,240 | 1.82 / 0.94 GiB |
 
 - The graphs past 64K took 1.47 GiB (MTP, 162 graphs) and 0.68 GiB (DFlash 2, 69). `--graphs-ahead-max` (default
   65,536) now leaves those buckets to first use.
@@ -596,7 +596,7 @@ scale per token, V int4 rotated per 32 dims). The earlier probe numbers (ppl / K
   4,096-row chunks, the same bits (test-ple runs 300 rows in 128-row slices).
 - The embedding is host-resident already (`Split::host`); the PLE table is read in place from the SSD.
 
-**Bench quick** (window 19, `xenithium-bench run --suite quick`, T 0.7 / top-p 0.95 / top-k 20, thinking default,
+**Bench quick** (`xenithium-bench run --suite quick`, T 0.7 / top-p 0.95 / top-k 20, thinking default,
 seed 1, natural replies; 8 slots, int8-v4h; runs in `runs/bench/`):
 
 | metric | TP2 MTP | TP2 DFlash 2 | TP1 MTP (one B60, 2 slots) | upstream B65 TP1 MTP |

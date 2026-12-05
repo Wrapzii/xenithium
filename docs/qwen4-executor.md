@@ -2,7 +2,7 @@
 
 **Status: phase 0 (this plan and [qwen4-moe.md](qwen4-moe.md)). No engine code yet, nothing run on a GPU.** The model, its
 math, the tensor inventory, the memory plan and the component table are in `qwen4-moe.md`. This file is the build order.
-Each step lands with its gate, and GPU steps run only in a downtime window.
+Each step lands with its gate.
 
 ## Approach
 
@@ -191,11 +191,11 @@ default candidate is the 27B's recipe:
 - **MoE coverage:** at top-8 of 256, an expert sees ~1/32 of the calibration tokens on average, and the coldest far
   fewer. Use expert-balanced calibration: gptqmodel's MoE routing override (all tokens through every expert for the
   Hessian), or more samples, and log the tokens per expert with a minimum. The recipe study sets the numbers.
-- **GPU:** the run needs a downtime window, because nothing runs beside live serving on the same card.
+- **GPU:** the run needs the card to itself: nothing else runs on it meanwhile.
   - Settings as the 27B's GPTQ: `ZE_AFFINITY_MASK=0`, fp32-only linalg warmup off, CPU Cholesky / eigh.
   - The 27B body took 1.5 h of module time for 400 modules. Qwen4 has 30,720 expert modules (2048 x 512) plus ~200 dense
     ones; estimate 4-8 h on one card.
-  - **The user must approve the window** (or production moves to one card for it).
+  - The cards serve nothing else meanwhile (or serving moves to one card for it).
 - **Memory cap:** run under `systemd-run --user --scope -p MemoryMax=…`, offload to disk on the 29 GB-free SSD.
 
 **Quality gate for the int4 build** (before any serving change):
@@ -239,7 +239,7 @@ are unchanged, and their test cases run next to the Qwen4 ones in the same binar
   - It passes on the FP8 checkpoint in TP2. Both int8 (served) and bf16 dense: 707 tensors, 1413 of 1413
     (tensor, card) slices; worst matrix relative error 3.3e-7 (int8) and 5.3e-7 (bf16).
 - **G3**
-  - Passed (TP2 window): `test-head` (HC 2048 / 256 rows and combine), `test-ple` (Qwen4 dims), `test-gdn` (16 / 32
+  - Passed (TP2): `test-head` (HC 2048 / 256 rows and combine), `test-ple` (Qwen4 dims), `test-gdn` (16 / 32
     heads, TP2 card dims, the tree core) and `test-moe` (256 experts, top-8, inter 512: one card, TP, rows, a8, rotated).
   - The two-card GDN y check now uses the one-card k split, as the four-card check already did.
   - QSA (merged from feat/qwen4-qsa):
@@ -265,7 +265,7 @@ are unchanged, and their test cases run next to the Qwen4 ones in the same binar
   - `--ple-dir DIR`: the n-gram table from copies of its shard files, e.g. on an SSD. It is read in place, with
     readahead off, retried reads and slow-gather logs.
   - `xenithium-bake rtn` takes its dimensions from the config.
-  - Presets: `models/presets/qwen4-35b-a3b{,.tp2}.env`, with the Flash-Next Coder's served settings.
+  - Presets: `models/presets/qwen4-35b-a3b{,.tp2}.env`, with the Flash-Next int4 served settings.
   - Table placement: the FP8 table is in `model-00001` .. `model-00011-of-00033.safetensors`, 21.04 GB. File 11 also
     holds other tensors. Copying those 11 files to an SSD directory and passing `--ple-dir` serves the table from there.
 
@@ -273,7 +273,7 @@ are unchanged, and their test cases run next to the Qwen4 ones in the same binar
 
 1. **The n-gram table.** SSD in place (needs 20.5 GB of the 29 GB free there), or on the cards (10.24 GB per card, ~4
    slots x 70K)? Or try a 4-bit table behind its own gate?
-2. **The quantisation window.** 4-8 h of production downtime on one or both cards. Or gptqmodel vs the engine's own
+2. **The quantisation window.** 4-8 h with one or both cards busy. Or gptqmodel vs the engine's own
    AutoRound bake.
 3. **The per-tensor precision table.** Pending the recipe study: HC bf16 or int8 (0.34 GB per card), GDN int4 or int8
    (0.26 GB per card), shared expert int4 or int8.

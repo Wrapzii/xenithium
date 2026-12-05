@@ -342,7 +342,7 @@ from training. `tokenizer-compat` documents this mismatch.
   parser after `</think>`.
 - The parser is qwen3_xml. Its arguments are read as `Qwen4Detector` reads them: CRLF accepted; the schema's first type
   decides; with no schema, `json.loads`.
-- Gate: `chat_golden_qwen4.json` (`tools/gen_chat_golden/qwen4_reference.py`, the checkpoint's own encoder and
+- Gate: `chat_golden_qwen4.json` (the checkpoint's own encoder and
   detector). It holds 43 conversations, with text byte-exact and ids identical, and 9 detector parses. The Jinja
   template renders the same text for all 43.
 - Deviations, all lenient where the reference raises:

@@ -92,7 +92,7 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
   // TREE: + one saved state of the head (aux bit 48: a tree's only saved row) after the rest. Not
   // in the 16-row instance (its stage and conv rows fill the shared local memory: every saved state goes to tree_S)
   // NOSAVE (gdn_core8.cpp's core_launch8_tree_nosave, XEN_GDN_TREE_NOSAVE=1): the saved state goes to tree_S as the 16-row
-  // instance's does: the 64 KB would hold the 8-row tree core to one work-group per Xe core (the 27B production's xq.19: 8-row trees
+  // instance's does: the 64 KB would hold the 8-row tree core to one work-group per Xe core (on the 27B: 8-row trees
   // 73 -> 47 us a call at one user)
   constexpr bool kSaveSlm = TREE && KM <= 8 && !NOSAVE;
   constexpr int kSaveF = kSaveSlm ? kD * kD : 0;
