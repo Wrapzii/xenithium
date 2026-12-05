@@ -333,5 +333,9 @@ sycl::event pair_split_share(sycl::queue &q, sycl::queue *side, int card, int m,
 // rdtsc; it runs at the GT frequency, so convert with a calibration over a known span) into *at, in
 // order on q. No event or barrier is needed to read it.
 sycl::event stamp(sycl::queue &q, uint64_t *at);
+// Diagnostic: the GT-clock counter's rate. One work-item reads the counter, spins until it has advanced by `ticks`, and
+// writes [start, end] into at[0..1]; the launch's own event time over end - start is the ns per tick. Both reads are in
+// one hardware thread (stamps from different kernels may run on different cores, whose counters need not agree).
+sycl::event stamp_rate(sycl::queue &q, uint64_t *at, uint64_t ticks);
 
 }  // namespace xenithium::kernels

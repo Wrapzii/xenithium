@@ -369,6 +369,7 @@ sycl::event gdn_scan(sycl::queue &q, const GdnShape &sh, int m, int pos, const i
   // accuracy. O goes through SLM so every output row is one
   // 256-byte store.
   const float *nz = nm.z, eps = nm.eps;
+  const bf16 *nz16 = nm.z16;
   const int ldz = nm.ldz;
   const bf16 *nw = nm.w;
   const bool nswish = nm.swish;
@@ -472,7 +473,8 @@ sycl::event gdn_scan(sycl::queue &q, const GdnShape &sh, int m, int pos, const i
             const esimd::simd<float, kD> ov = orow;
             const float rr = rsqrt_ieee(esimd::reduce<float>(ov * ov, std::plus<>()) / static_cast<float>(kD) + eps);
             const esimd::simd<float, kD> wn = esimd::block_load<bf16, kD>(nw);
-            const esimd::simd<float, kD> z = round_bf16<kD>(esimd::block_load<float, kD>(nz + static_cast<size_t>(row - A) * ldz + hv * kD));
+            const size_t zat = static_cast<size_t>(row - A) * ldz + hv * kD;
+            const esimd::simd<float, kD> z = nz16 ? esimd::simd<float, kD>(esimd::block_load<bf16, kD>(nz16 + zat)) : round_bf16<kD>(esimd::block_load<float, kD>(nz + zat));
             esimd::simd<float, kD> gate = sigmoid_v<kD>(z);
             if (nswish) gate = z * gate;  // qwen35
             const esimd::simd<float, kD> yv = ov * rr * wn * gate;

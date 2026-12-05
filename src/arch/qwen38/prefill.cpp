@@ -203,7 +203,7 @@ void Model::pf_mark(int i) {
   PfRun &R = *pf_run_;
   if (pf_dprof()) R.dmarks.push_back({i, fab_.compute(0).ext_oneapi_submit_barrier()});
   if (pf_sprof() && R.stamp_n[0] < kPfStampWords) {
-    k::stamp(fab_.compute(0), pf_stamps_[0] + R.stamp_n[0]);
+    R.smark_ev.push_back(k::stamp(fab_.compute(0), pf_stamps_[0] + R.stamp_n[0]));
     R.smarks.push_back({i, R.stamp_n[0]++});
     {  // host submit time per phase (no waits; a phase whose host time exceeds its device time starves the cards)
       const auto now = std::chrono::steady_clock::now();
@@ -372,6 +372,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       R.cal_at[c][0] = R.stamp_n[c]++;
     }
     R.smarks.push_back({-1, R.cal_at[0][0]});
+    R.smark_ev.push_back(R.cal[0][0]);
   }
   R.t_sub0 = std::chrono::steady_clock::now();
   R.tick = R.t_sub0;
@@ -1650,17 +1651,36 @@ void Model::pf_finish() {
       auto end_of = [](const sycl::event &e) { return e.get_profiling_info<sycl::info::event_profiling::command_end>(); };
       const double ticks = static_cast<double>(st[c][static_cast<size_t>(R.cal_at[c][1])] - st[c][static_cast<size_t>(R.cal_at[c][0])]);
       if (fab_.profiling()) {
-        const double ns = static_cast<double>(end_of(R.cal[c][1]) - end_of(R.cal[c][0]));
-        ns_per[c] = ticks > 0 ? ns / ticks : 0;
+        // the counter's rate within one hardware thread (stamp_rate): the stamps of different launches may run on
+        // cores whose counters disagree, so only a wait kernel's own [entry, exit] is converted with it
+        uint64_t *rt = pf_stamps_[c] + kPfStampWords - 2;
+        sycl::event re = k::stamp_rate(fab_.compute(c), rt, 1ull << 21);
+        re.wait();
+        uint64_t rv[2] = {};
+        fab_.compute(c).memcpy(rv, rt, sizeof rv).wait();
+        const double rns = static_cast<double>(re.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                                               re.get_profiling_info<sycl::info::event_profiling::command_start>());
+        ns_per[c] = rv[1] > rv[0] ? rns / static_cast<double>(rv[1] - rv[0]) : 0;
+        (void)ticks;
       } else {
         ns_per[c] = 1.0 / 2.8;  // queues without event profiling (the server's): the nominal 2.8 GHz GT clock
       }
     }
     auto ms0 = [&](uint64_t a, uint64_t b) { return static_cast<double>(static_cast<int64_t>(b - a)) * ns_per[0] / 1e6; };
     double d[7] = {};
-    for (size_t i = 1; i < R.smarks.size(); ++i)
-      d[R.smarks[i].first] += ms0(st[0][static_cast<size_t>(R.smarks[i - 1].second)], st[0][static_cast<size_t>(R.smarks[i].second)]);
-    const double span = ms0(st[0][static_cast<size_t>(R.smarks.front().second)], st[0][static_cast<size_t>(R.smarks.back().second)]);
+    double span = 0;
+    if (fab_.profiling() && R.smark_ev.size() == R.smarks.size()) {  // the stamp launches' own event times (one clock)
+      auto ev_ms = [](const sycl::event &a, const sycl::event &b) {
+        return static_cast<double>(static_cast<int64_t>(b.get_profiling_info<sycl::info::event_profiling::command_end>() -
+                                                        a.get_profiling_info<sycl::info::event_profiling::command_end>())) / 1e6;
+      };
+      for (size_t i = 1; i < R.smarks.size(); ++i) d[R.smarks[i].first] += ev_ms(R.smark_ev[i - 1], R.smark_ev[i]);
+      span = ev_ms(R.smark_ev.front(), R.smark_ev.back());
+    } else {
+      for (size_t i = 1; i < R.smarks.size(); ++i)
+        d[R.smarks[i].first] += ms0(st[0][static_cast<size_t>(R.smarks[i - 1].second)], st[0][static_cast<size_t>(R.smarks[i].second)]);
+      span = ms0(st[0][static_cast<size_t>(R.smarks.front().second)], st[0][static_cast<size_t>(R.smarks.back().second)]);
+    }
     std::printf("prefill chunk %d rows at %lld, card 0 device time (stamps, GT %.2f / %.2f GHz): hc %.2f, ple %.2f, qsa %.2f, gdn %.2f, moe %.2f, head %.2f, drafter %.2f = "
                 "%.2f ms; host submit of the layers %.2f ms\n",
                 m, static_cast<long long>(pos0), ns_per[0] > 0 ? 1.0 / ns_per[0] : 0.0, ns_per[1] > 0 ? 1.0 / ns_per[1] : 0.0, d[0], d[1], d[2], d[5], d[3], d[4], d[6],
