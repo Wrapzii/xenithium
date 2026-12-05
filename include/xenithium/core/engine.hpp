@@ -32,6 +32,10 @@ class TokenConstraint {
   // Bitset over the vocabulary (bit t of word t / 64) of the tokens allowed next; null = any token.
   virtual const uint64_t* allowed() = 0;
   virtual void accept(int32_t token) = 0;
+  // false = no mask until it turns active (the engine keeps the request's draft trees, prepared rows and candidate
+  // picks meanwhile; allowed() returns null while inactive). Checked when a step is planned; a constraint turns active
+  // more than one step's rows before its first mask (think_budget.hpp).
+  virtual bool active() const { return true; }
 };
 
 // Immutable and shared by every request that uses it (the server caches compiled grammars).
@@ -61,6 +65,8 @@ struct SamplingParams {
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
+  // > 0: end the request as a length finish once its last loop_window tokens repeat (core/loop_guard.hpp; --loop-window)
+  int32_t loop_window = 0;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {

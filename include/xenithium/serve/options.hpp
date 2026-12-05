@@ -174,6 +174,8 @@ struct Options {
   // --reasoning-effort: a chat request's reasoning_effort when it sends none and does not turn thinking off; empty = the
   // chat template's own default (Qwen4: high)
   std::string reasoning_effort;
+  std::string think_budget;  // --think-budget EFFORT=TOKENS[,...] (core/think_budget.hpp); empty = none
+  int loop_window = 0;       // --loop-window N: end a request whose last N tokens repeat (core/loop_guard.hpp); 0 = off
 
   // ---- serving loop ----
   bool warmup = true;

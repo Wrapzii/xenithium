@@ -33,6 +33,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xenithium/core/think_budget.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -392,6 +393,7 @@ struct Server::Impl final : core::EventSink {
     std::vector<int32_t> prompt;
     std::string prompt_text;
     bool thinking = false, tools_on = false, no_tool_parse = false, parallel_calls = true;
+    std::string effort;  // the chat request's reasoning_effort as rendered (its own or --reasoning-effort); empty = none
     int forced = 0;
     std::string forced_name;
     Value tools_val;
@@ -462,6 +464,13 @@ struct Server::Impl final : core::EventSink {
   core::Histogram prepare_hist;  // loop thread only
 
   std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
+  // --think-budget's budget for a request's effort (medium as high, minimal as low, none = default); 0 = none
+  int32_t think_budget_for(const std::string& effort) const {
+    const std::string e = effort.empty() ? "default" : effort == "medium" ? "high" : effort == "minimal" ? "low" : effort;
+    for (const auto& [k, v] : cfg.think_budget)
+      if (k == e) return v;
+    return 0;
+  }
   std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
     std::lock_guard<std::mutex> lk(spec_mu);
     if (!cvocab) {
@@ -1393,6 +1402,7 @@ struct Server::Impl final : core::EventSink {
       if ((!opt.reasoning_effort || opt.reasoning_effort->is_null()) && !cfg.default_reasoning_effort.empty() &&
           text::flag_of(et) != text::Flag::no && text::flag_of(et) != text::Flag::other)
         opt.reasoning_effort = &default_effort;
+      p.effort = opt.reasoning_effort && opt.reasoning_effort->is_string() ? opt.reasoning_effort->str : std::string();
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
@@ -1633,6 +1643,12 @@ struct Server::Impl final : core::EventSink {
       if (!sp.constraint)
         return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
     }
+    // --think-budget: a thinking chat request's reasoning closes (</think> forced) after its effort's budget; not beside
+    // structured output (that constraint already starts after </think>)
+    if (chat && thinking && !sp.constraint && think_end >= 0 && !cfg.think_budget.empty())
+      if (const int32_t b = think_budget_for(p.effort); b > 0)
+        sp.constraint = std::make_shared<core::ThinkBudgetSpec>(think_end, b, cfg.vocab > 0 ? cfg.vocab : tok.vocab_size());
+    sp.loop_window = cfg.loop_window;  // --loop-window
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
     if (!chat && !read_bool(r, "echo", echo, err)) return send_error(err);

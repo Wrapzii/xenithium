@@ -55,6 +55,7 @@
 
 #include "xenithium/core/admission.hpp"
 #include "xenithium/core/engine.hpp"
+#include "xenithium/core/loop_guard.hpp"
 #include "xenithium/core/sampler.hpp"
 
 namespace xenithium::core {
@@ -478,6 +479,8 @@ class BatchEngine final : public Engine {
     std::vector<Sampler::Row> prep;  // its verify rows, prepared in parallel (spec_step)
     std::vector<Sampler::LpStats> prep_lp;  // their logprob statistics (host rows with logprobs)
     std::unique_ptr<TokenConstraint> constraint;
+    std::unique_ptr<LoopGuard> loop;  // params.loop_window > 0
+    bool masked() const { return constraint && constraint->active(); }  // a constraint with a mask now or soon
     int slot = -1;
     size_t prefilled = 0;              // prompt tokens on the model
     int64_t pos = 0;                   // tokens on the slot

@@ -118,6 +118,11 @@ struct Config {
   // A chat request's reasoning_effort when it sends none (top level or chat_template_kwargs) and does not set
   // enable_thinking false; empty = none (the template's default). A request's own effort always wins.
   std::string default_reasoning_effort;
+  // --think-budget: a thinking chat request's most reasoning tokens by its effort (xhigh / high / low; default = a
+  // request without one; medium counts as high, minimal as low), </think> forced past them (core/think_budget.hpp).
+  // Empty = none. --loop-window: every request ends as a length finish once its last N tokens repeat; 0 = off.
+  std::vector<std::pair<std::string, int32_t>> think_budget;
+  int32_t loop_window = 0;
 };
 
 // What --report-launch hides: util/secrets.hpp (shared with xenithium-bench, which hides the same in a run's notes).

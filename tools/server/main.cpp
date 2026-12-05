@@ -28,6 +28,7 @@
 #include "options.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/core/think_budget.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/serve/backend.hpp"
@@ -311,6 +312,15 @@ int server_main(int argc, char **argv) {
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
   scfg.default_reasoning_effort = o.reasoning_effort;  // --reasoning-effort
+  {
+    std::string tberr;
+    xenithium::core::parse_think_budget(o.think_budget, scfg.think_budget, tberr);  // (checked with the options)
+    for (const auto &[e, n] : scfg.think_budget)
+      std::fprintf(stderr, "server: thinking chat requests at effort %s close their reasoning after %d tokens (--think-budget)\n", e.c_str(), n);
+  }
+  scfg.loop_window = o.loop_window;  // --loop-window
+  if (o.loop_window > 0)
+    std::fprintf(stderr, "server: a request whose last %d tokens repeat ends as a length finish (--loop-window)\n", o.loop_window);
   if (!o.reasoning_effort.empty())
     std::fprintf(stderr, "server: chat requests that send no reasoning_effort (and do not turn thinking off) take '%s' (--reasoning-effort)\n", o.reasoning_effort.c_str());
   scfg.eos_ids = eos;

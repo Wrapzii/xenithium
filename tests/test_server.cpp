@@ -29,6 +29,8 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/core/loop_guard.hpp"
+#include "xenithium/core/think_budget.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -3847,6 +3849,59 @@ void test_default_effort(const std::string &tokdir) {
   }
 }
 
+// --loop-window (core::LoopGuard) and --think-budget (core::ThinkBudget): the loop guard fires on a repeating stretch and
+// not on varied text; the budget masks only </think> at its position, stays inactive (no mask) until a step could reach
+// it and for good after the reasoning ended; the option list parses
+void test_loop_guards() {
+  {
+    core::LoopGuard g(256);
+    bool fired = false;
+    int at = -1;
+    std::mt19937 rng(11);
+    for (int i = 0; i < 4000 && !fired; ++i) fired = g.push(static_cast<int32_t>(rng() % 50000));  // varied: never
+    expect(!fired, "loop guard: 4,000 varied tokens do not fire it");
+    for (int i = 0; i < 2000 && at < 0; ++i)
+      if (g.push(1000 + i % 17)) at = i;  // a 17-token stretch over and over
+    expect(at > 0 && at < 600, "loop guard: a repeating 17-token stretch fires it within ~2 windows (" + std::to_string(at) + ")");
+    core::LoopGuard g2(256);
+    bool f2 = false;
+    for (int i = 0; i < 3000 && !f2; ++i) f2 = g2.push(2000 + i % 400);  // a 400-token period: over window / 8 distinct
+    expect(!f2, "loop guard: a 400-token period (more than window / 8 distinct n-grams) does not fire a 256 window");
+  }
+  {
+    const int32_t end = 77;
+    core::ThinkBudgetSpec spec(end, 200, 1000);
+    auto c = spec.start();
+    bool ok = !c->active() && c->allowed() == nullptr;
+    for (int i = 0; i < 71; ++i) c->accept(5);
+    ok = ok && !c->active();  // 71 + 128 < 200
+    c->accept(5);
+    ok = ok && c->active() && c->allowed() == nullptr;  // 72 + 128 >= 200: planned constrained, no mask yet
+    for (int i = 0; i < 127; ++i) c->accept(5);
+    ok = ok && c->allowed() == nullptr;  // 199 tokens
+    c->accept(5);  // 200: the next pick may only close the reasoning
+    const uint64_t *m = c->allowed();
+    int bits = 0;
+    if (m)
+      for (int w = 0; w < (1000 + 63) / 64; ++w) bits += __builtin_popcountll(m[w]);
+    ok = ok && m && bits == 1 && ((m[end / 64] >> (end % 64)) & 1);
+    c->accept(end);
+    ok = ok && !c->active() && c->allowed() == nullptr;
+    auto c2 = spec.start();  // reasoning that ends early: never masked
+    c2->accept(end);
+    for (int i = 0; i < 500; ++i) c2->accept(5);
+    ok = ok && !c2->active() && c2->allowed() == nullptr;
+    expect(ok, "think budget: inactive until 128 tokens before it, then only </think> at the budget, off after </think>");
+    std::vector<std::pair<std::string, int32_t>> tb;
+    std::string err;
+    const bool good = core::parse_think_budget("low=16384,high=65536,default=32768", tb, err) && tb.size() == 3 && tb[0].first == "low" &&
+                      tb[0].second == 16384 && tb[2].first == "default";
+    const bool bad = !core::parse_think_budget("medium=100", tb, err) && !core::parse_think_budget("low=64", tb, err) &&
+                     !core::parse_think_budget("low=x", tb, err) && core::parse_think_budget("", tb, err) && tb.empty();
+    expect(good && bad, "think budget: --think-budget lists parse; medium, a budget under 128 and a non-number do not");
+  }
+}
+
 void test_server(const std::string &tokdir) {
   text::Tokenizer tok;
   std::string err;
@@ -5211,6 +5266,7 @@ int main() {
   test_cached_usage(dir);
   test_prepare(dir);
   test_default_effort(dir);
+  test_loop_guards();
   std::filesystem::remove_all(dir);
   std::printf("server: %d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
