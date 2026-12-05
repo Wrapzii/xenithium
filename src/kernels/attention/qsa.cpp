@@ -1727,10 +1727,13 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // tiling (pf_tiles() 1, the tests' bit contract) it runs the decode's launches per batch.
   const int tpw = pf_tiles();
   const bool split = s.kv_ways() > 1, whole = split && tpw != 1;
-  for (int b = 0; b < m; b += kQsaRowsBatch) {
-    const int rows = std::min(kQsaRowsBatch, m - b);
+  // (attention batch: rs.part_rows rows at the 8-tile tiling without the split, the selects of its 64-row batches first)
+  const int ba = tpw != 1 && !split && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
+  for (int b = 0; b < m; b += ba) {
+    const int rows = std::min(ba, m - b);
     const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};  // == pos0 + b
-    if (!owner) select_rows(b, rows);
+    if (!owner)
+      for (int sb = b; sb < b + rows; sb += kQsaRowsBatch) select_rows(sb, std::min(kQsaRowsBatch, b + rows - sb));
     if (whole) continue;
     const QsaScratch u = batch_of(b);
     e.attn = traced(QsaStage::attention, attn_kv(q, s, rows, c, pos, u, tpw));

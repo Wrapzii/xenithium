@@ -325,7 +325,11 @@ struct QsaRowsScratch {
   int32_t *sel_n = nullptr;  // [rows_max + 4]
   // per batch (reused):
   uint32_t *score = nullptr;     // [kQsaRowsBatch][qsa_score_words(cap) / 4]
-  float *part = nullptr;         // qsa_part_floats(s) / 4 x kQsaRowsBatch
+  float *part = nullptr;         // qsa_part_floats(s) / 4 x part_rows
+  // The rows `part` holds (a multiple of kQsaRowsBatch): the prefill attention's batch at the 8-tile tiling without the
+  // split (score / select stay per kQsaRowsBatch rows). A launch of 64 rows fills about one wave of the device's
+  // threads, so its time is the longest work-group's chain; more rows per launch amortise that tail. The same bits.
+  int part_rows = kQsaRowsBatch;
   PfA8 a8;                       // set = the qkv and o GEMMs run W8A8 (pf_dense.hpp; idx stays bf16)
   QsaTrace *trace = nullptr;     // prefill profiling: every launch's event by stage (stage_trace.hpp); null = none
   // The indexer by owner rows. With `between` set and sel_hi > sel_lo,
