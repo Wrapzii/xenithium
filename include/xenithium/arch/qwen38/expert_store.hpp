@@ -31,6 +31,27 @@
 
 namespace xenithium::arch::qwen38 {
 
+// EP2 placement (moe_tp off, two cards): per layer a permutation of the experts and the replicated ones. Card c holds the
+// ids [c E / 2, (c + 1) E / 2) as before (decode's EP route and blob table by id stay as they are), but id e is now
+// checkpoint expert perm[l][e]: the router's rows follow the same permutation (Model), so the route's ids are the new
+// ids. place[l][e] = 2: replicated - the other card holds a copy too, in VRAM, for prefill's EP2 MoE
+// (MoeRowsScratch::ep_place; decode reads the owner's copy only); else e's card (= e / (E / 2)). The static greedy
+// placement balances the rows per card by calibration counts; the replicas balance each call.
+// File (xenithium-xrv-moe-ep2-emu --place-out): uint32 'XEP1', int32 layers, int32 experts, then per layer int16
+// perm[experts] and int8 place[experts]. Ties in the router (equal logits) pick the lower new id, not the lower
+// checkpoint id.
+struct EpPlace {
+  int layers = 0, experts = 0;
+  std::vector<int16_t> perm;  // [layer][id] -> checkpoint expert; empty = the identity
+  std::vector<int8_t> place;  // [layer][id]
+  bool on() const { return layers > 0; }
+  int src(int l, int e) const { return perm.empty() ? e : perm[static_cast<size_t>(l) * experts + e]; }
+  int at(int l, int e) const { return place[static_cast<size_t>(l) * experts + e]; }
+};
+// Reads and checks a placement file (each layer's perm a permutation; place[e] = e's card or 2, the same number of
+// replicas on each card's ids). The identity placement (experts by id, nothing replicated) when path is empty.
+EpPlace ep_place_load(const std::string &path, int layers, int experts);
+
 struct ExpertStoreOptions {
   int64_t hot_per_card = -1;   // -1 = everything the card owns
   int pack_threads = 16;
@@ -42,6 +63,8 @@ struct ExpertStoreOptions {
   // [experts][tp stride] then card 1's, read as they are instead of read + packed from the GPTQ
   // tensors. TP over 2 cards only; empty = pack at load.
   std::string native_dir;
+  // EP only: the EP2 placement (permutation + replicas, both in VRAM: every expert hot); null = experts by id.
+  const EpPlace *ep = nullptr;
 };
 
 struct ExpertStoreStats {
@@ -90,6 +113,10 @@ class ExpertStore {
   // host pointer. `hot` reports which.
   // Under TP every card has a blob of every expert: `card` picks it (ignored under EP).
   const uint8_t *blob(int layer, int expert, bool *hot = nullptr, int card = 0) const;
+  // EP2 replicas (ExpertStoreOptions::ep): the VRAM copy of the other card's expert (layer, e) on `card`; null if none.
+  const uint8_t *replica(int layer, int expert, int card) const { return rep_.empty() ? nullptr : rep_[loc_idx(card, layer, expert)]; }
+  // Replicas on (card, layer).
+  int replica_count(int card, int layer) const { return rep_n_.empty() ? 0 : rep_n_[idx(card, layer)]; }
   // The live exchange (TP only, Model ModelOptions::exchange): expert (layer, e)'s blob on `card` is at `to` from here, in
   // VRAM (hot) or pinned host memory (cold); every card of an expert moves together (the hot flag is shared). A layer's
   // hot count stays as it was: the caller swaps a hot and a cold expert of one layer. verify() refuses after a move.
@@ -125,6 +152,10 @@ class ExpertStore {
   std::vector<uint64_t> hash_;           // [layer][expert]
   std::vector<uint8_t *> loc_;           // [card][layer][expert]: where its blob is now (load: slot_'s place)
   bool moved_ = false;                   // relocate() ran
+  const EpPlace *ep_ = nullptr;          // load()'s placement (EP2), null = by id
+  std::vector<int> rep_n_;               // [card][layer] replicas held (after the card's hot blobs in dev_)
+  std::vector<int> rep_slot_;            // [layer][expert] its index among the replicas on the non-owner card
+  std::vector<uint8_t *> rep_;           // [card][layer][expert]: the replica's VRAM blob, null if none
   ExpertStoreStats stats_;
 };
 

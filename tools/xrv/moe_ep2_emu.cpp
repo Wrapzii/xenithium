@@ -13,7 +13,11 @@
 // Routing: --trace F, a probe --pf-route-trace dump (XLA1: per call per layer xa, xm bf16 [m][hidden], ids int32
 // [m][topk]; only ids are read), or synthetic: per layer a Zipf popularity (S 1, A 20) over a random order, and per
 // chunk a log-normal drift (sigma --drift) of each expert's weight.
-// xenithium-xrv-moe-ep2-emu [--trace F] [--chunks N (8)] [--layers N (40)] [--drift S (0.7)] [--seed N]
+// --place-out F [--place-hot R (16)]: also writes the EP2 placement file (qwen38 EpPlace, ModelOptions::moe_ep_place) from
+// every call's counts per layer (synthetic: the popularity): the R hottest replicated (their primaries split R / 2 per
+// card, greedy by rows), the rest static greedy by rows with 128 - R / 2 per card; card c's ids [128 c, 128 c + 128) are
+// its experts in ascending checkpoint id. A replica costs a blob on the other card: R / 2 x 1.5 MB x layers per card.
+// xenithium-xrv-moe-ep2-emu [--trace F] [--chunks N (8)] [--layers N (40)] [--drift S (0.7)] [--seed N] [--place-out F] [--place-hot R]
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -94,6 +98,8 @@ int main(int argc, char **argv) {
   int chunks = 8, layers = 40;
   double drift = 0.7;
   uint64_t seed = 31;
+  std::string place_out;
+  int place_hot = 16;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string a = argv[i], v = argv[i + 1];
     if (a == "--trace") trace = v;
@@ -101,8 +107,10 @@ int main(int argc, char **argv) {
     else if (a == "--layers") layers = std::atoi(v.c_str());
     else if (a == "--drift") drift = std::atof(v.c_str());
     else if (a == "--seed") seed = std::strtoull(v.c_str(), nullptr, 10);
+    else if (a == "--place-out") place_out = v;
+    else if (a == "--place-hot") place_hot = std::atoi(v.c_str());
     else {
-      std::fprintf(stderr, "usage: xenithium-xrv-moe-ep2-emu [--trace F] [--chunks N] [--layers N] [--drift S] [--seed N]\n");
+      std::fprintf(stderr, "usage: xenithium-xrv-moe-ep2-emu [--trace F] [--chunks N] [--layers N] [--drift S] [--seed N] [--place-out F] [--place-hot R]\n");
       return 2;
     }
   }
@@ -235,11 +243,66 @@ int main(int argc, char **argv) {
         evaluate(6, on0);
       }
     }
+  if (!place_out.empty()) {  // the placement file (EpPlace): from every call's counts (synthetic: the popularity)
+    const int R = place_hot;
+    if (R < 0 || R % 2 || R > kE / 2) {
+      std::fprintf(stderr, "--place-hot: an even count up to %d\n", kE / 2);
+      return 2;
+    }
+    std::FILE *f = std::fopen(place_out.c_str(), "wb");
+    if (!f) {
+      std::fprintf(stderr, "cannot write %s\n", place_out.c_str());
+      return 1;
+    }
+    const uint32_t magic = 0x31504558u;  // 'XEP1'
+    const int32_t hdr[2] = {layers, kE};
+    bool ok = std::fwrite(&magic, 4, 1, f) == 1 && std::fwrite(hdr, 4, 2, f) == 2;
+    double worst = 0, sum = 0;
+    for (int l = 0; l < layers && ok; ++l) {
+      std::vector<double> cnt(kE, 0.0);
+      if (!pop.empty()) cnt = pop[l];
+      else
+        for (int c = 0; c < chunks; ++c)
+          for (int e = 0; e < kE; ++e) cnt[e] += C[c][l][e];
+      std::vector<int> ord(kE);
+      std::iota(ord.begin(), ord.end(), 0);
+      std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return cnt[x] > cnt[y]; });
+      std::vector<int> card(kE, 0);
+      std::vector<bool> hot(kE, false);
+      double ld[2] = {0, 0};
+      int n[2] = {0, 0}, nh[2] = {0, 0};
+      for (int i = 0; i < kE; ++i) {  // the hot primaries R / 2 per card, the rest (kE - R) / 2 per card, greedy by rows
+        const int e = ord[i];
+        hot[e] = i < R;
+        int *nn = hot[e] ? nh : n;
+        const int cap = hot[e] ? R / 2 : (kE - R) / 2;
+        const int to = nn[1] >= cap ? 0 : nn[0] >= cap ? 1 : ld[0] <= ld[1] ? 0 : 1;
+        card[e] = to, ++nn[to];
+        if (!hot[e]) ld[to] += cnt[e];
+      }
+      // the static loads' balance (every expert on its primary: decode, and prefill without the replicas)
+      double s0 = 0, s1 = 0;
+      for (int e = 0; e < kE; ++e) (card[e] ? s1 : s0) += cnt[e];
+      const double imb = 2 * std::max(s0, s1) / std::max(1e-9, s0 + s1);
+      worst = std::max(worst, imb), sum += imb;
+      std::vector<int16_t> perm;
+      std::vector<int8_t> pl;
+      for (int c = 0; c < 2; ++c)
+        for (int e = 0; e < kE; ++e)
+          if (card[e] == c) perm.push_back(static_cast<int16_t>(e)), pl.push_back(static_cast<int8_t>(hot[e] ? 2 : c));
+      ok = perm.size() == static_cast<size_t>(kE) && std::fwrite(perm.data(), 2, kE, f) == static_cast<size_t>(kE) && std::fwrite(pl.data(), 1, kE, f) == static_cast<size_t>(kE);
+    }
+    ok = std::fclose(f) == 0 && ok;
+    std::printf("placement %s: %d layers, the %d hottest replicated (+%.2f GB VRAM per card); rows per card by the counts, every expert on its primary: "
+                "max / mean mean %.3f, worst %.3f %s\n",
+                place_out.c_str(), layers, R, R / 2 * kEpBlobMB * layers / 1000, sum / layers, worst, ok ? "ok" : "WRITE FAILED");
+    if (!ok) return 1;
+  }
   std::printf("per chunk (%d layers), the routed experts on the slower card, max(DPAS, DRAM) per layer (estimates):\n", layers);
   for (int i = 0; i < 7; ++i) {
     std::printf("  %-36s %7.2f ms per chunk", names[i], acc[i].ms / chunks);
     if (i > 0) std::printf("   assignments max / mean: mean %.3f, worst %.3f", acc[i].sum_imb / acc[i].n, acc[i].worst);
-    if (i >= 3 && i <= 5) std::printf("   (+%.2f GB VRAM per card)", Rs[i - 2] * kEpBlobMB * layers / 1000);
+    if (i >= 3 && i <= 5) std::printf("   (+%.2f GB VRAM per card)", Rs[i - 2] / 2 * kEpBlobMB * layers / 1000);  // (R / 2 replicas per card)
     if (i == 6) std::printf("   (+%.2f GB VRAM per card)", kE / 2 * kEpBlobMB * layers / 1000);
     std::printf("\n");
   }

@@ -1145,12 +1145,18 @@ void Model::pf_layers(int count) {
       if (pf_run_->pend_seq) pf_split_wait();
       calib_capture_mix(m, cs[0], cards_[0]->pf.xm);
     }
-    if (ms_.shape.tp) {
+    if (ms_.shape.tp || (pf_ep_ && split)) {  // (EP2 prefill: the split sum's calls; shorter ones run the decode slices)
       for (int c = 0; c < nc_; ++c) {
         Card &K = *cards_[static_cast<size_t>(c)];
         k::MoeWeights w = ms_.w[c][l];
         w.blobs = K.tab + static_cast<size_t>(l) * per;
         if (K.cold) w.cold = K.cold + static_cast<size_t>(l) * per;  // cold-expert staging
+        k::MoeRowsScratch msc = K.pf.moe;
+        if (pf_ep_) {  // EP2: whole experts by global id, this layer's placement (every expert in VRAM)
+          w.blobs = K.ep_tab + static_cast<size_t>(l) * cfg_.experts;
+          w.cold = nullptr;
+          msc.ep_place = K.ep_place + static_cast<size_t>(l) * cfg_.experts;
+        }
         if (R.fetch) {  // the layer's fetched blobs (what was not fetched: its cold flag, for the in-call staging)
           const int b = l % kPfFetchBufs;
           fab_.compute(c).ext_oneapi_submit_barrier({R.fetched[c][b]});
@@ -1166,7 +1172,7 @@ void Model::pf_layers(int count) {
           mw.send = &send[c];
           mw.own_from_y = own_sum;  // the own rows' combine inside pf_split_sum's sum (XEN_MOE_PF_OWNSUM)
         }
-        const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, K.pf.moe, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
+        const auto me = k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm, w, msc, wire_of(mw), pf_moe_parity_, K.pf.ym, opt_.prefill_moe_a8);
         if (prof || pf_dprof()) (c == 0 ? R.moe_ev : R.moe_ev1).push_back(me);
         sent[c] = me.send;
       }

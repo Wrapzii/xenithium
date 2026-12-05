@@ -216,6 +216,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.moe_gu_ksplit = g_moe_gu_ks;
   mo.graphs = graphs;
   mo.moe_tp = moe_tp;
+  mo.prefill_moe_ep = g_pf_moe_ep;
+  mo.moe_ep_place = g_moe_ep_place;
   if (pf_chunk > 0) mo.prefill_chunk = pf_chunk;
   if (!hot_rank.empty()) {
     const auto mc = xenithium::model::ModelConfig::load(model);

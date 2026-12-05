@@ -201,6 +201,14 @@ struct ModelOptions {
   // layout: per-card half blobs; the default). false = EP2, each card owns half the
   // experts (needed for moe_down_bf16).
   bool moe_tp = true;
+  // EP2 (moe_tp off): the expert placement file (EpPlace, expert_store.hpp; written by xenithium-xrv-moe-ep2-emu
+  // --place-out from a route trace): per layer a static permutation (the router's rows and the blobs follow it) and the
+  // replicated experts (VRAM copies on both cards, read by the EP2 prefill only). Empty = experts by id, none replicated.
+  std::string moe_ep_place;
+  // Prefill's routed experts as EP2 (moe_tp off, two cards, prefill_moe_a8, every expert in VRAM): moe_rows over whole
+  // experts (the fused W4A8 kernel, MoeRowsScratch::ep_place) and the split sum, instead of the decode kernels per 4-row
+  // slice. Each assignment's y is one bf16 of the whole down sum (TP: two half sums): a numerics change from TP (KL).
+  bool prefill_moe_ep = false;
   // MTP drafter: the drafter checkpoint directory (runtime/mtp-int4-g32); empty = none.
   // Loaded before the hot-expert placement (its 512 experts sit in VRAM, TP-split like the target's).
   std::string mtp_dir;
@@ -995,6 +1003,8 @@ class Model {
   model::Checkpoint ck_;
   std::unique_ptr<load::DenseStore> dense_;
   std::unique_ptr<ExpertStore> experts_;
+  EpPlace ep_;          // the EP2 placement (moe_tp off); identity when no file
+  bool pf_ep_ = false;  // ModelOptions::prefill_moe_ep in force
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)

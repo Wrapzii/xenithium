@@ -238,6 +238,11 @@ void pack_dense_bf16(const uint16_t *w, int n, int k, uint16_t *out) { pack_dens
 void pack_dense_i8(const int8_t *codes, int n, int k, int8_t *out) { pack_dense(codes, n, k, 0, n, out); }
 void pack_dense_bf16_rows(const uint16_t *w, int n, int k, int r0, int r1, uint16_t *out) { pack_dense(w, n, k, r0, r1, out); }
 void pack_dense_i8_rows(const int8_t *codes, int n, int k, int r0, int r1, int8_t *out) { pack_dense(codes, n, k, r0, r1, out); }
+void dense_permute_rows_bf16(const uint16_t *in, int n, int k, const int *src, int count, uint16_t *out) {
+  std::memcpy(out, in, dense_packed_elems(n, k) * 2);
+  for (int r = 0; r < count; ++r)
+    for (int c = 0; c < k; ++c) out[dense_offset(n, k, r, c)] = in[dense_offset(n, k, src[r], c)];
+}
 
 float bf16_value(uint16_t bits) {
   const uint32_t u = static_cast<uint32_t>(bits) << 16;

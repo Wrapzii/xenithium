@@ -60,6 +60,8 @@ extern bool g_dflash_prof;  // --dflash-prof 1: the drafter's stage wall times a
 extern bool g_step_reset;  // --step-reset 1: model35 --step-ab prefills the shape's slots to --at again before every shape
 // --pf-moe-a8 0|1: ModelOptions:prefill_moe_a8 for every model command.
 extern bool g_pf_moe_a8;  // (user): W4A16 only by default
+extern bool g_pf_moe_ep;  // --pf-moe-ep 0|1: qwen38 ModelOptions:prefill_moe_ep
+extern std::string g_moe_ep_place;  // --moe-ep-place F: qwen38 ModelOptions:moe_ep_place
 // --pf-moe-fast 0|1: ModelOptions:prefill_moe_bias for every model command.
 extern bool g_pf_moe_fast;
 // --pf-dense-a8 0|1|2 (2 = per row): ModelOptions:prefill_dense_a8 (+ _row) for every model command.

@@ -49,6 +49,8 @@ struct Model::Card {
   kernels::MoeWire mw;
   const uint8_t **tab = nullptr;                                    // [layer][per_card] expert blobs
   uint8_t *cold = nullptr;                                          // [layer][per_card] 1 = cold (staging)
+  const uint8_t **ep_tab = nullptr;                                 // (EP2 prefill) [layer][experts] this card's blobs and replicas
+  int8_t *ep_place = nullptr;                                       // (EP2 prefill) [layer][experts] EpPlace::place
   kernels::GdnScratch gsc;
   std::vector<kernels::GdnState> gst;                               // [layer] (linear layers)
   float *tree_S = nullptr;  // the GDN tree core's saved states (kernels::gdn_tree_S_elems; DFlash trees)
